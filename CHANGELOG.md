@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Python 3.12 is now the minimum supported version (3.10 reached
+  end of life in October 2026); 3.10 and 3.11 users keep the last release that
+  supports them (0.3.1). CI runs on 3.12 and 3.13.
+- Lock refreshed; soupsieve 4.x (security fixes).
+
 ## [0.3.1] - 2026-12-05
 
 ### Fixed

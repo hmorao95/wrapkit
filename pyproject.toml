@@ -1,9 +1,9 @@
 [project]
 name = "wrapkit"
-version = "0.3.1"
+version = "0.4.0"
 description = "Shared infrastructure for data-API wrappers: logging with secret redaction, a disk cache, retries, tidy frames, incremental CSV updates and python-fire helpers."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Hugo Morão", email = "132693995+hmorao95@users.noreply.github.com" }]
 keywords = ["api", "wrapper", "cache", "retry", "logging", "pandas"]
@@ -87,7 +87,7 @@ ignore-overloaded-functions = true
 # ruff
 # --------------------------------------------------------------------------- #
 [tool.ruff]
-target-version = "py310"
+target-version = "py312"
 src = ["src", "tests"]
 line-length = 88
 indent-width = 4
@@ -206,9 +206,7 @@ ignore-variadic-names = true
 # --------------------------------------------------------------------------- #
 [tool.mypy]
 files = ["src", "tests"]
-# Target the interpreter mypy runs under (3.10 on CI via the lock, newer
-# locally) rather than a hard 3.10 pin. A fixed 3.10 target makes mypy reject
-# PEP 695 `type` syntax that recent numpy/pandas stubs use on Python 3.12+.
+python_version = "3.12"
 pretty = true
 strict = true
 show_error_context = true
