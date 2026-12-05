@@ -4,8 +4,11 @@ HTTP helpers: retries with backoff, a request-rate throttle, a User-Agent.
 :func:`get_with_retries` (``requests``) and :func:`aget_with_retries`
 (``httpx``) retry rate limits (429), server hiccups (500, 502, 503, 504) and
 transport failures (refused or dropped connections, timeouts, truncated
-bodies). The wait doubles each time, with jitter, and a numeric
-``Retry-After`` header on a 429 or 503 wins; any wait is capped. Every other
+bodies). The wait doubles each time, with jitter, capped at ``max_wait``. A
+numeric ``Retry-After`` header on a 429 or 503 wins and is honoured in full up
+to ``max_retry_after``; a longer one is not retried early: the answer is
+returned at once, so the client never comes back before the server allows.
+Every other
 answer is returned at once, whatever its status: the caller decides what an
 error looks like for its API.
 
@@ -111,7 +114,10 @@ class RetryPolicy:
         retry_after_statuses (frozenset[int]): Statuses whose numeric
             ``Retry-After`` header sets the wait.
         backoff (float): First wait in seconds, doubled for each further retry.
-        max_wait (float): Cap on any single wait, ``Retry-After`` included.
+        max_wait (float): Cap on any single backoff wait.
+        max_retry_after (float): Longest server ``Retry-After`` that is waited
+            out (it is not cut to ``max_wait``). A longer one ends the retries:
+            :func:`get_with_retries` returns that answer at once.
         jitter (bool): Spread waits by plus or minus 20%.
     """
 
@@ -120,7 +126,45 @@ class RetryPolicy:
     retry_after_statuses: frozenset[int] = frozenset({429, 503})
     backoff: float = 1.0
     max_wait: float = 30.0
+    max_retry_after: float = 120.0
     jitter: bool = True
+
+    def retry_after(self, status: int | None, header: str | None) -> float | None:
+        """
+        Return the server's numeric ``Retry-After`` in seconds, if it applies.
+
+        Only statuses in ``retry_after_statuses`` count. HTTP-date values,
+        negative numbers and NaN are ignored.
+
+        Args:
+            status (int | None): The HTTP status, or ``None`` for a transport
+                error.
+            header (str | None): The ``Retry-After`` header, if any.
+
+        Returns:
+            float | None: Seconds the server asks for, or ``None``.
+        """
+        if status not in self.retry_after_statuses or not header:
+            return None
+        try:
+            seconds = float(header.strip())
+        except ValueError:
+            return None
+        return seconds if seconds >= 0 else None  # also None for NaN
+
+    def gives_up(self, status: int | None, header: str | None) -> bool:
+        """
+        Tell whether the server asks for a longer wait than will be honoured.
+
+        Args:
+            status (int | None): The HTTP status.
+            header (str | None): The ``Retry-After`` header, if any.
+
+        Returns:
+            bool: True when ``Retry-After`` exceeds ``max_retry_after``.
+        """
+        seconds = self.retry_after(status, header)
+        return seconds is not None and seconds > self.max_retry_after
 
     def wait(
         self, attempt: int, status: int | None = None, retry_after: str | None = None
@@ -128,8 +172,9 @@ class RetryPolicy:
         """
         Return how long to wait after failed attempt ``attempt``.
 
-        HTTP-date ``Retry-After`` values are not parsed and fall back to the
-        backoff.
+        A numeric ``Retry-After`` on a 429 or 503 is returned as is, up to
+        ``max_retry_after``; the backoff is capped at ``max_wait``. HTTP-date
+        ``Retry-After`` values are not parsed and fall back to the backoff.
 
         Args:
             attempt (int): The attempt that just failed, starting at 1.
@@ -140,13 +185,9 @@ class RetryPolicy:
         Returns:
             float: Seconds to wait.
         """
-        if status in self.retry_after_statuses and retry_after:
-            try:
-                seconds = float(retry_after.strip())
-            except ValueError:
-                seconds = -1.0
-            if seconds >= 0:  # also False for NaN
-                return min(seconds, self.max_wait)
+        seconds = self.retry_after(status, retry_after)
+        if seconds is not None:
+            return min(seconds, self.max_retry_after)
         factor = _jitter() if self.jitter else 1.0
         return min(self.backoff * 2.0 ** (attempt - 1) * factor, self.max_wait)
 
@@ -279,6 +320,27 @@ def _log_retry(
         )
 
 
+def _log_gave_up(
+    logger: logging.Logger | None, name: str, retry_after: str | None
+) -> None:
+    """
+    Warn that a server's ``Retry-After`` is too long to wait out.
+
+    Args:
+        logger (logging.Logger | None): The logger; nothing is logged when
+            ``None``.
+        name (str): Secret-free name of the request.
+        retry_after (str | None): The ``Retry-After`` header.
+    """
+    if logger is not None:
+        logger.warning(
+            "%s: server asks to retry after %ss, longer than the retry policy "
+            "allows; not retrying",
+            name,
+            retry_after,
+        )
+
+
 def get_with_retries(
     session: requests.Session,
     url: str,
@@ -341,6 +403,9 @@ def get_with_retries(
                     time.monotonic() - started,
                 )
             if attempt >= attempts or resp.status_code not in policy.statuses:
+                return resp
+            if policy.gives_up(resp.status_code, resp.headers.get("Retry-After")):
+                _log_gave_up(logger, name, resp.headers.get("Retry-After"))
                 return resp
             reason = f"HTTP {resp.status_code}"
             wait = policy.wait(
@@ -411,6 +476,9 @@ async def aget_with_retries(
                     time.monotonic() - started,
                 )
             if attempt >= attempts or resp.status_code not in policy.statuses:
+                return resp
+            if policy.gives_up(resp.status_code, resp.headers.get("Retry-After")):
+                _log_gave_up(logger, name, resp.headers.get("Retry-After"))
                 return resp
             reason = f"HTTP {resp.status_code}"
             wait = policy.wait(

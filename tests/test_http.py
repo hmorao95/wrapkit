@@ -111,9 +111,12 @@ def test_wait_backoff_doubles_and_caps() -> None:
 
 
 def test_wait_retry_after() -> None:
-    """A numeric Retry-After on 429/503 wins, capped; others fall back."""
+    """A numeric Retry-After on 429/503 wins in full up to its own cap."""
     assert EXACT.wait(1, 429, "5") == 5.0
-    assert EXACT.wait(1, 503, "120") == 30.0
+    assert EXACT.wait(1, 503, "60") == 60.0  # not cut to max_wait (30)
+    assert EXACT.wait(1, 503, "120") == 120.0
+    assert EXACT.wait(1, 503, "600") == 120.0
+    assert EXACT.wait(1, 429, "-3") == 1.0
     assert EXACT.wait(2, 429, "Wed, 21 Oct 2015 07:28:00 GMT") == 2.0
     assert EXACT.wait(1, 429, "nan") == 1.0
     assert EXACT.wait(1, 500, "5") == 1.0
@@ -358,3 +361,44 @@ def test_async_throttle_serves_several_event_loops() -> None:
 
     asyncio.run(_burst())
     asyncio.run(_burst())
+
+
+def test_get_gives_up_on_long_retry_after(
+    sleeps: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Retry-After beyond max_retry_after returns the answer, no early retry."""
+    session: Any = _Session([_Resp(429, "3600"), _Resp(200)])
+    lg = logging.getLogger("wrapkit_http_test")
+    with caplog.at_level(logging.WARNING, logger="wrapkit_http_test"):
+        resp = http.get_with_retries(session, "u", logger=lg, label="lbl")
+    assert resp.status_code == 429
+    assert sleeps == []
+    assert len(session.calls) == 1
+    assert "lbl: server asks to retry after 3600s" in caplog.text
+
+
+def test_get_waits_out_retry_after_above_max_wait(sleeps: list[float]) -> None:
+    """A 60 s Retry-After is waited in full, not cut to max_wait."""
+    session: Any = _Session([_Resp(429, "60"), _Resp(200)])
+    assert http.get_with_retries(session, "u").status_code == 200
+    assert sleeps == [60.0]
+
+
+def test_aget_gives_up_on_long_retry_after(sleeps: list[float]) -> None:
+    """The async twin also returns at once on a too-long Retry-After."""
+    client: Any = _AsyncSession([_Resp(503, "500"), _Resp(200)])
+    resp = asyncio.run(http.aget_with_retries(client, "u"))
+    assert resp.status_code == 503
+    assert sleeps == []
+
+
+def test_retry_after_helpers() -> None:
+    """retry_after parses only applicable numeric values; gives_up compares."""
+    policy = http.RetryPolicy(max_retry_after=10.0)
+    assert policy.retry_after(429, " 7 ") == 7.0
+    assert policy.retry_after(500, "7") is None
+    assert policy.retry_after(429, None) is None
+    assert policy.retry_after(429, "nan") is None
+    assert policy.gives_up(429, "11")
+    assert not policy.gives_up(429, "10")
+    assert not policy.gives_up(500, "999")
