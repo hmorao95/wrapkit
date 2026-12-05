@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A server's `Retry-After` is no longer cut to `max_wait` (30 s), which made
+  clients retry before the server allowed: a 60-second block (GIE, FRED, SSB)
+  was retried after 30 s, restarting the block. `RetryPolicy` gains
+  `max_retry_after` (default 120 s): a numeric `Retry-After` on a 429 or 503 is
+  waited out in full up to that value. A longer one ends the retries:
+  `get_with_retries` and `aget_with_retries` return that answer at once and log
+  a warning, instead of coming back early. `max_wait` now caps only the
+  backoff. New helpers `RetryPolicy.retry_after` and `RetryPolicy.gives_up`.
+
 ## [0.2.10] - 2026-11-18
 
 ### Fixed
