@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
 ### Added
 
 - `RateLimit`: a provider's published request limit (`requests_per_second`,
@@ -267,7 +269,8 @@ All notable changes to this project are documented here. The format follows
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.2.10...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hmorao95/wrapkit/compare/v0.2.10...v0.3.0
 [0.2.10]: https://github.com/hmorao95/wrapkit/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/hmorao95/wrapkit/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/hmorao95/wrapkit/compare/v0.2.7...v0.2.8
