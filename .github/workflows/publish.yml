@@ -1,0 +1,35 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for PyPI Trusted Publishing (OIDC)
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: Version consistency (tag == pyproject == __version__)
+        if: github.event_name == 'release'
+        run: |
+          pyproject=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          module=$(grep -m1 '^__version__ = ' src/wrapkit/__init__.py | sed -E 's/^__version__ = "([^"]+)".*/\1/')
+          tag="${GITHUB_REF_NAME#v}"
+          echo "pyproject=$pyproject module=$module tag=$tag"
+          test "$pyproject" = "$module" && test "$pyproject" = "$tag"
+
+      - name: Build
+        run: uv build
+
+      - name: Publish to PyPI
+        run: uv publish

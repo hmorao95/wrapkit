@@ -7,6 +7,18 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Hugo Morão", email = "132693995+hmorao95@users.noreply.github.com" }]
 keywords = ["api", "wrapper", "cache", "retry", "logging", "pandas"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
 dependencies = [
     "pandas>=2.2",
     "requests>=2.28",
@@ -23,6 +35,8 @@ polars = ["polars>=1.0"]
 [project.urls]
 Homepage = "https://github.com/hmorao95/wrapkit"
 Repository = "https://github.com/hmorao95/wrapkit"
+Changelog = "https://github.com/hmorao95/wrapkit/blob/main/CHANGELOG.md"
+Issues = "https://github.com/hmorao95/wrapkit/issues"
 
 [dependency-groups]
 dev = [

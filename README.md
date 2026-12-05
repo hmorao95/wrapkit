@@ -11,14 +11,19 @@ parsing and each wrapper's public API stay in the wrapper.
 
 ## Install
 
-wrapkit is installed from GitHub, pinned to a release tag (no credentials
-needed):
+From PyPI:
 
 ```bash
-pip install "wrapkit @ git+https://github.com/hmorao95/wrapkit@v0.3.1"
+pip install wrapkit
 ```
 
 In a wrapper's `pyproject.toml`:
+
+```toml
+dependencies = ["wrapkit>=0.4,<0.5"]
+```
+
+Releases before 0.4.0 exist only as git tags; a pinned tag still works:
 
 ```toml
 dependencies = ["wrapkit @ git+https://github.com/hmorao95/wrapkit@v0.3.1"]
@@ -26,6 +31,9 @@ dependencies = ["wrapkit @ git+https://github.com/hmorao95/wrapkit@v0.3.1"]
 [tool.hatch.metadata]
 allow-direct-references = true
 ```
+
+A package that depends on wrapkit by git URL cannot be uploaded to PyPI (PyPI
+rejects direct references); depend on the PyPI release instead.
 
 wrapkit requires Python 3.12 or newer. In a clone, `uv sync` uses Python 3.12,
 set in `.python-version` (uv downloads it if needed).
