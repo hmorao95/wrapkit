@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `RateLimit`: a provider's published request limit (`requests_per_second`,
+  `per_minute`, `per_hour`, `per_day`) and its `source`. Its `interval` is the
+  strictest spacing of the first three, so no window can be exceeded;
+  `describe()` renders it for READMEs and errors.
+- `Throttle(..., limit=, key=, ledger_dir=)` and `AsyncThrottle` enforce a
+  `RateLimit` strictly: `requests_per_second` may only slow the client down
+  (asking for more raises the new `RateLimitError`), and `None` or `0` means
+  the limit's own rate instead of no throttle. Throttles with the same `key`
+  share one request history across instances and threads (now thread-safe).
+  `per_day` is a rolling 24-hour count kept in
+  `~/.cache/wrapkit/rate_limits/<key>.json`; once used up the throttle raises
+  the new `QuotaExhausted` before any request is sent. Without `limit`,
+  `Throttle` behaves as before.
+
 ### Fixed
 
 - A server's `Retry-After` is no longer cut to `max_wait` (30 s), which made
