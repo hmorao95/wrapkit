@@ -22,7 +22,7 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import logging
@@ -63,9 +63,8 @@ class DefaultCacheDir(enum.Enum):
 #: Default value of a ``cache_dir`` argument: cache in ``~/.cache/<package>``.
 DEFAULT_CACHE_DIR = DefaultCacheDir.DEFAULT_CACHE_DIR
 
-#: What a ``cache_dir`` argument accepts. ``Union`` keeps it valid at runtime on
-#: Python 3.10.
-CacheDir = Union[str, Path, DefaultCacheDir, None]  # ruff: ignore[non-pep604-annotation-union]
+#: What a ``cache_dir`` argument accepts.
+CacheDir = str | Path | DefaultCacheDir | None
 
 
 def resolve_cache_dir(value: CacheDir, package: str) -> Path | None:
