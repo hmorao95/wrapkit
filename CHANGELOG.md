@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+### Added
+
+- Published on PyPI (`pip install wrapkit`), through a release-triggered
+  Trusted Publishing workflow. Package metadata gained classifiers and
+  changelog/issues links.
+
 ### Changed
 
 - **Breaking:** Python 3.12 is now the minimum supported version (3.10 reached
@@ -288,7 +296,8 @@ All notable changes to this project are documented here. The format follows
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/hmorao95/wrapkit/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hmorao95/wrapkit/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hmorao95/wrapkit/compare/v0.2.10...v0.3.0
 [0.2.10]: https://github.com/hmorao95/wrapkit/compare/v0.2.9...v0.2.10

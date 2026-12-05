@@ -62,6 +62,9 @@ Do not weaken the gate to make it pass.
   in `pyproject.toml` and `src/wrapkit/__init__.py`, `uv lock`, merge, then
   `git tag -a vX.Y.Z` and `gh release create vX.Y.Z`. Wrappers then bump their
   pin, one PR each.
-- wrapkit is not on PyPI. A wrapper that depends on it by git URL cannot be
-  uploaded to PyPI (PyPI rejects direct references); publish wrapkit to PyPI
-  first if that is ever needed.
+- Publishing: a published GitHub release triggers
+  `.github/workflows/publish.yml` (uv build + `uv publish` via PyPI Trusted
+  Publishing, environment `pypi`, no token). It checks that the tag,
+  `pyproject.toml` and `__version__` agree before uploading. wrapkit is on PyPI
+  from 0.4.0; wrappers may depend on `wrapkit>=X.Y,<X.(Y+1)` instead of a git
+  tag, which is what lets a wrapper itself go on PyPI.
