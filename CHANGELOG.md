@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-05
+
+### Fixed
+
+- Two `AsyncThrottle`s with the same `key` in one event loop each had their
+  own asyncio lock, so two clients of one provider could send at the same
+  instant. The lock now lives in the key's shared state, one per loop.
+- Two throttles with the same `key` and a `per_day` limit each loaded their
+  own daily ledger, so they counted separately and overwrote each other's
+  file. The key now has one ledger; if their daily limits differ, the
+  stricter one applies.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
@@ -269,7 +281,8 @@ All notable changes to this project are documented here. The format follows
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/hmorao95/wrapkit/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hmorao95/wrapkit/compare/v0.2.10...v0.3.0
 [0.2.10]: https://github.com/hmorao95/wrapkit/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/hmorao95/wrapkit/compare/v0.2.8...v0.2.9

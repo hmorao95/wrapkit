@@ -288,6 +288,32 @@ class _SharedState:
         """Start with no request recorded."""
         self.last: float | None = None
         self.lock = threading.Lock()
+        # One daily ledger per key, so every client counts against one quota.
+        self.ledger: _DayLedger | None = None
+        # One asyncio lock per event loop, shared by every AsyncThrottle of
+        # the key, so two clients in one loop cannot send at the same instant.
+        self.async_locks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+
+    def async_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        """
+        Return the key's asyncio lock for ``loop``, creating it once.
+
+        Args:
+            loop (asyncio.AbstractEventLoop): The running loop.
+
+        Returns:
+            asyncio.Lock: The lock every throttle of this key uses in ``loop``.
+        """
+        with self.lock:
+            entry = self.async_locks.get(id(loop))
+            if entry is None or entry[0] is not loop:
+                # Drop locks of closed loops so the map does not grow.
+                self.async_locks = {
+                    k: v for k, v in self.async_locks.items() if not v[0].is_closed()
+                }
+                entry = (loop, asyncio.Lock())
+                self.async_locks[id(loop)] = entry
+            return entry[1]
 
 
 #: One state per throttle key, so every client of a provider in this process
@@ -448,10 +474,32 @@ class Throttle:
         self.logger = logger
         self._state = _shared_state(key)
         self._ledger = (
-            _DayLedger(limit.per_day, _ledger_path(key, ledger_dir))
+            self._shared_ledger(limit.per_day, _ledger_path(key, ledger_dir))
             if limit is not None and limit.per_day
             else None
         )
+
+    def _shared_ledger(self, per_day: int, path: Path | None) -> _DayLedger:
+        """
+        Return the key's daily ledger, creating it on first use.
+
+        Every throttle of a key counts against one ledger; if two of them
+        state different daily limits, the stricter one applies.
+
+        Args:
+            per_day (int): Most requests in any 24 hours.
+            path (Path | None): The ledger file.
+
+        Returns:
+            _DayLedger: The shared ledger.
+        """
+        with self._state.lock:
+            ledger = self._state.ledger
+            if ledger is None:
+                ledger = self._state.ledger = _DayLedger(per_day, path)
+            else:
+                ledger.limit = min(ledger.limit, per_day)
+            return ledger
 
     def _shortfall(self) -> float:
         """
@@ -505,7 +553,8 @@ class AsyncThrottle(Throttle):
     The async twin of :class:`Throttle`; its waits do not block the loop.
 
     One throttle can serve several event loops in turn (one ``asyncio.run`` per
-    call, for example): its lock is made for the loop that is running.
+    call, for example): its lock is made for the loop that is running, and
+    shared by every throttle with the same key in that loop.
     """
 
     def __init__(
@@ -531,8 +580,6 @@ class AsyncThrottle(Throttle):
         super().__init__(
             requests_per_second, logger, limit=limit, key=key, ledger_dir=ledger_dir
         )
-        self._lock: asyncio.Lock | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def await_turn(self) -> None:
         """
@@ -543,11 +590,9 @@ class AsyncThrottle(Throttle):
         """
         if not self.interval and self._ledger is None:
             return
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._loop is not loop:
-            # A lock that once had a waiter belongs to that loop for good.
-            self._lock, self._loop = asyncio.Lock(), loop
-        async with self._lock:
+        # The key's lock for this loop: every AsyncThrottle of the key queues
+        # on it. A lock that once had a waiter belongs to that loop for good.
+        async with self._state.async_lock(asyncio.get_running_loop()):
             if self._ledger is not None:
                 self._ledger.check()
             wait = self._shortfall()
