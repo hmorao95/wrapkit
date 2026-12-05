@@ -20,10 +20,15 @@ the query string cannot leak through them.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import random
 import ssl
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -36,6 +41,9 @@ __all__ = [
     "ASYNC_RETRY_ERRORS",
     "RETRY_ERRORS",
     "AsyncThrottle",
+    "QuotaExhausted",
+    "RateLimit",
+    "RateLimitError",
     "RetryPolicy",
     "Throttle",
     "aget_with_retries",
@@ -192,30 +200,258 @@ class RetryPolicy:
         return min(self.backoff * 2.0 ** (attempt - 1) * factor, self.max_wait)
 
 
+class RateLimitError(ValueError):
+    """A caller asked for a faster rate than the provider's limit allows."""
+
+
+class QuotaExhausted(RuntimeError):  # ruff: ignore[error-suffix-on-exception-name] - reads as a state, like StopIteration
+    """A provider's daily request quota is used up; no request was sent."""
+
+
+@dataclass(frozen=True)
+class RateLimit:
+    """
+    A provider's published request limit, enforced by :class:`Throttle`.
+
+    The spacing between requests is the strictest of ``requests_per_second``,
+    ``per_minute`` and ``per_hour`` (``per_hour=1000`` means one request every
+    3.6 s), so no window can ever be exceeded. ``per_day`` is a rolling 24-hour
+    count: when it is reached the throttle raises :class:`QuotaExhausted`
+    instead of sleeping for hours.
+
+    Attributes:
+        requests_per_second (float | None): Fastest rate allowed.
+        per_minute (int | None): Most requests in any 60 seconds.
+        per_hour (int | None): Most requests in any hour.
+        per_day (int | None): Most requests in any 24 hours.
+        source (str): Where the limit is stated (a URL, a robots.txt
+            ``Crawl-delay``, or "no published limit" for a chosen default).
+    """
+
+    requests_per_second: float | None = None
+    per_minute: int | None = None
+    per_hour: int | None = None
+    per_day: int | None = None
+    source: str = ""
+
+    def __post_init__(self) -> None:
+        """
+        Reject non-positive limits.
+
+        Raises:
+            ValueError: If any given limit is zero or negative.
+        """
+        for name in ("requests_per_second", "per_minute", "per_hour", "per_day"):
+            value = getattr(self, name)
+            if value is not None and not value > 0:
+                msg = f"RateLimit.{name} must be positive, got {value!r}."
+                raise ValueError(msg)
+
+    @property
+    def interval(self) -> float:
+        """
+        Minimum seconds between two requests (``0.0`` for no spacing).
+
+        Returns:
+            float: The strictest spacing implied by the per-second, per-minute
+            and per-hour limits.
+        """
+        gaps = [0.0]
+        if self.requests_per_second:
+            gaps.append(1.0 / self.requests_per_second)
+        if self.per_minute:
+            gaps.append(60.0 / self.per_minute)
+        if self.per_hour:
+            gaps.append(3600.0 / self.per_hour)
+        return max(gaps)
+
+    def describe(self) -> str:
+        """
+        Return the limit in words, for README tables and error messages.
+
+        Returns:
+            str: For example ``"1 request every 2 s; 25 per day"``.
+        """
+        parts = []
+        if self.interval:
+            parts.append(f"1 request every {self.interval:g} s")
+        if self.per_day:
+            parts.append(f"{self.per_day} per day")
+        text = "; ".join(parts) or "no limit"
+        return f"{text} ({self.source})" if self.source else text
+
+
+class _SharedState:
+    """Request history shared by every throttle with the same key."""
+
+    def __init__(self) -> None:
+        """Start with no request recorded."""
+        self.last: float | None = None
+        self.lock = threading.Lock()
+
+
+#: One state per throttle key, so every client of a provider in this process
+#: (and every thread) draws on the same budget.
+_SHARED: dict[str, _SharedState] = {}
+_SHARED_LOCK = threading.Lock()
+
+
+def _shared_state(key: str | None) -> _SharedState:
+    """
+    Return the state for ``key``, or a private one when ``key`` is ``None``.
+
+    Args:
+        key (str | None): Throttle key, usually the provider's host.
+
+    Returns:
+        _SharedState: The state to use.
+    """
+    if key is None:
+        return _SharedState()
+    with _SHARED_LOCK:
+        return _SHARED.setdefault(key, _SharedState())
+
+
+class _DayLedger:
+    """
+    Rolling 24-hour request count, kept on disk so it survives restarts.
+
+    The file holds the epoch times of the requests of the last 24 hours. It is
+    rewritten atomically after each request. Processes running at the same time
+    do not lock it, so they can undercount; the in-process count stays exact.
+    """
+
+    def __init__(self, limit: int, path: Path | None) -> None:
+        """
+        Load the times still inside the window.
+
+        Args:
+            limit (int): Most requests in any 24 hours.
+            path (Path | None): The ledger file, or ``None`` to keep the count
+                in memory only.
+        """
+        self.limit = limit
+        self.path = path
+        self.times: list[float] = []
+        if path is not None and path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                self.times = [float(t) for t in raw]
+            except (ValueError, TypeError, OSError):
+                self.times = []  # an unreadable ledger starts afresh
+        self._prune()
+
+    def _prune(self) -> None:
+        """Drop times older than 24 hours."""
+        cutoff = time.time() - _DAY
+        self.times = [t for t in self.times if t > cutoff]
+
+    def check(self) -> None:
+        """
+        Raise when the quota is used up.
+
+        Raises:
+            QuotaExhausted: If ``limit`` requests were made in the last 24 h.
+        """
+        self._prune()
+        if len(self.times) >= self.limit:
+            free_in = self.times[0] + _DAY - time.time()
+            msg = (
+                f"Daily quota of {self.limit} requests used up; the next "
+                f"request is allowed in {free_in / 3600:.1f} h."
+            )
+            raise QuotaExhausted(msg)
+
+    def record(self) -> None:
+        """Add a request now and save the ledger."""
+        self.times.append(time.time())
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(self.times, fh)
+        Path(tmp).replace(self.path)
+
+
+_DAY = 86400.0
+
+
+def _ledger_path(key: str | None, ledger_dir: Path | None) -> Path | None:
+    """
+    Return where a key's daily ledger lives.
+
+    Args:
+        key (str | None): Throttle key; without one the count stays in memory.
+        ledger_dir (Path | None): Directory; ``~/.cache/wrapkit/rate_limits``
+            when ``None``.
+
+    Returns:
+        Path | None: The ledger file, or ``None`` when there is no key.
+    """
+    if key is None:
+        return None
+    base = ledger_dir or Path.home() / ".cache" / "wrapkit" / "rate_limits"
+    safe = "".join(c if c.isalnum() or c in "-._" else "_" for c in key)
+    return base / f"{safe}.json"
+
+
 class Throttle:
     """
-    Keep at least ``1 / requests_per_second`` seconds between requests.
+    Keep requests within a rate, and within a provider's limit if one is given.
 
     Call :meth:`wait` right before each network request (never for cache hits).
     The first request never waits.
+
+    Without ``limit`` it keeps ``1 / requests_per_second`` seconds between
+    requests, and ``None`` or ``0`` turns it off. With ``limit`` the provider's
+    limit is a hard ceiling: ``requests_per_second`` may only slow it down,
+    ``None`` or ``0`` means "as fast as the limit allows", and asking for more
+    raises :class:`RateLimitError`. Throttles built with the same ``key`` share
+    one request history in this process, across instances and threads.
     """
 
     def __init__(
         self,
-        requests_per_second: float | None,
+        requests_per_second: float | None = None,
         logger: logging.Logger | None = None,
+        *,
+        limit: RateLimit | None = None,
+        key: str | None = None,
+        ledger_dir: Path | None = None,
     ) -> None:
         """
         Set the rate.
 
         Args:
-            requests_per_second (float | None): The cap, or ``None`` (or ``0``)
-                for no throttle.
+            requests_per_second (float | None): The caller's rate; ``None`` or
+                ``0`` for no throttle (or, with ``limit``, the limit's rate).
             logger (logging.Logger | None): Receives a DEBUG line per sleep.
+            limit (RateLimit | None): The provider's limit, never exceeded.
+            key (str | None): Shares the request history (and the daily
+                ledger) with every throttle of the same key.
+            ledger_dir (Path | None): Where daily ledgers are kept.
+
+        Raises:
+            RateLimitError: If ``requests_per_second`` is faster than
+                ``limit`` allows.
         """
-        self.interval = 1.0 / requests_per_second if requests_per_second else 0.0
+        asked = 1.0 / requests_per_second if requests_per_second else 0.0
+        if limit is not None and asked and asked < limit.interval - 1e-9:
+            msg = (
+                f"requests_per_second={requests_per_second} exceeds the "
+                f"provider's limit: {limit.describe()}."
+            )
+            raise RateLimitError(msg)
+        self.limit = limit
+        self.interval = max(asked, limit.interval if limit else 0.0)
         self.logger = logger
-        self._last: float | None = None
+        self._state = _shared_state(key)
+        self._ledger = (
+            _DayLedger(limit.per_day, _ledger_path(key, ledger_dir))
+            if limit is not None and limit.per_day
+            else None
+        )
 
     def _shortfall(self) -> float:
         """
@@ -224,9 +460,10 @@ class Throttle:
         Returns:
             float: Seconds still to wait.
         """
-        if not self.interval or self._last is None:
+        last = self._state.last
+        if not self.interval or last is None:
             return 0.0
-        return self.interval - (time.monotonic() - self._last)
+        return self.interval - (time.monotonic() - last)
 
     def _log(self, wait: float) -> None:
         """
@@ -238,15 +475,29 @@ class Throttle:
         if self.logger is not None:
             self.logger.debug("Throttling: sleeping %.3fs", wait)
 
+    def _admit(self) -> None:
+        """Record the request in the shared history and the daily ledger."""
+        if self._ledger is not None:
+            self._ledger.record()
+        self._state.last = time.monotonic()
+
     def wait(self) -> None:
-        """Sleep just enough to respect the rate, then record the request time."""
-        if not self.interval:
+        """
+        Sleep just enough to respect the rate, then record the request.
+
+        When a daily quota is used up, :class:`QuotaExhausted` propagates from
+        the ledger and nothing is recorded or sent.
+        """
+        if not self.interval and self._ledger is None:
             return
-        wait = self._shortfall()
-        if wait > 0:
-            self._log(wait)
-            time.sleep(wait)
-        self._last = time.monotonic()
+        with self._state.lock:
+            if self._ledger is not None:
+                self._ledger.check()
+            wait = self._shortfall()
+            if wait > 0:
+                self._log(wait)
+                time.sleep(wait)
+            self._admit()
 
 
 class AsyncThrottle(Throttle):
@@ -259,35 +510,51 @@ class AsyncThrottle(Throttle):
 
     def __init__(
         self,
-        requests_per_second: float | None,
+        requests_per_second: float | None = None,
         logger: logging.Logger | None = None,
+        *,
+        limit: RateLimit | None = None,
+        key: str | None = None,
+        ledger_dir: Path | None = None,
     ) -> None:
         """
         Set the rate.
 
         Args:
-            requests_per_second (float | None): The cap, or ``None`` (or ``0``)
-                for no throttle.
+            requests_per_second (float | None): As for :class:`Throttle`.
             logger (logging.Logger | None): Receives a DEBUG line per sleep.
+            limit (RateLimit | None): The provider's limit, never exceeded.
+            key (str | None): Shares the request history with every throttle
+                of the same key.
+            ledger_dir (Path | None): Where daily ledgers are kept.
         """
-        super().__init__(requests_per_second, logger)
+        super().__init__(
+            requests_per_second, logger, limit=limit, key=key, ledger_dir=ledger_dir
+        )
         self._lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def await_turn(self) -> None:
-        """Sleep just enough to respect the rate; concurrent callers queue up."""
-        if not self.interval:
+        """
+        Sleep just enough to respect the rate; concurrent callers queue up.
+
+        When a daily quota is used up, :class:`QuotaExhausted` propagates from
+        the ledger and nothing is recorded or sent.
+        """
+        if not self.interval and self._ledger is None:
             return
         loop = asyncio.get_running_loop()
         if self._lock is None or self._loop is not loop:
             # A lock that once had a waiter belongs to that loop for good.
             self._lock, self._loop = asyncio.Lock(), loop
         async with self._lock:
+            if self._ledger is not None:
+                self._ledger.check()
             wait = self._shortfall()
             if wait > 0:
                 self._log(wait)
                 await asyncio.sleep(wait)
-            self._last = time.monotonic()
+            self._admit()
 
 
 def _log_retry(

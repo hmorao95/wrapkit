@@ -42,7 +42,7 @@ affected.
 |---|---|
 | `wrapkit.log` | `package_logger`, `configure_logging` (colored stderr console, plain DEBUG log file), `PlainFormatter`, `RedactFilter` (masks a key's query parameter and registered secrets on the `urllib3`/`httpcore`/`httpx` loggers), `loggable` |
 | `wrapkit.cache` | the `DEFAULT_CACHE_DIR` sentinel, `resolve_cache_dir` (`None` or `""` = no cache), `cache_path` and `DiskCache` (JSON files named by a digest that leaves secrets out, written through an exclusive temp file) |
-| `wrapkit.http` | `RetryPolicy` (429/5xx and transport errors, doubling backoff with jitter, numeric `Retry-After` honoured in full up to `max_retry_after`, then no early retry; capped backoff), `get_with_retries` (requests), `aget_with_retries` (httpx), `Throttle` / `AsyncThrottle`, `user_agent` |
+| `wrapkit.http` | `RetryPolicy` (429/5xx and transport errors, doubling backoff with jitter, numeric `Retry-After` honoured in full up to `max_retry_after`, then no early retry; capped backoff), `get_with_retries` (requests), `aget_with_retries` (httpx), `RateLimit` (a provider's published limit and its source), `Throttle` / `AsyncThrottle` (strict: never faster than a `RateLimit`, shared by key across clients and threads, rolling daily quota kept on disk), `RateLimitError`, `QuotaExhausted`, `user_agent` |
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` (an end at year, quarter or month precision, such as `2024`, `2024-Q2`, `2024-06` or `Jun 2024`, covers the whole period) |
 | `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv` |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension) |
@@ -66,8 +66,29 @@ class Client:
             hidden=["api_key"],
             logger=_log,
         )
-        self.throttle = http.Throttle(5.0, _log)
+        self.throttle = http.Throttle(
+            requests_per_second, _log, limit=LIMIT, key="api.example.org"
+        )
+
+
+# The provider's published limit, with where it is stated. A caller may slow
+# down (requests_per_second=0.5) but never go faster: that raises
+# RateLimitError, and None means "as fast as the limit allows". Every client
+# with the same key shares one budget. per_day raises QuotaExhausted once used
+# up, counted over a rolling 24 hours in ~/.cache/wrapkit/rate_limits.
+LIMIT = http.RateLimit(
+    per_minute=30, per_day=500, source="https://api.example.org/docs/limits"
+)
 ```
+
+### Request limits
+
+Every wrapper defines its provider's limit as a `RateLimit` and passes it to
+its `Throttle`, so the code enforces what its README states. Where a provider
+publishes no number, the wrapper picks a conservative rate and says so in
+`source` ("no published limit"). A robots.txt `Crawl-delay` counts as a limit.
+The ledger of daily quotas is not locked between processes running at the same
+time; within one process the count is exact.
 
 ## Versioning
 

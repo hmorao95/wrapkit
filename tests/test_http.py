@@ -402,3 +402,152 @@ def test_retry_after_helpers() -> None:
     assert policy.gives_up(429, "11")
     assert not policy.gives_up(429, "10")
     assert not policy.gives_up(500, "999")
+
+
+# --------------------------------------------------------------------------- #
+# Provider limits (RateLimit) enforced by Throttle
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """
+    Fake monotonic and wall clocks that sleeps advance.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Patches ``time`` and ``asyncio``.
+
+    Returns:
+        dict[str, Any]: ``t`` (the clock) and ``sleeps`` (recorded waits).
+    """
+    state: dict[str, Any] = {"t": 1_000_000.0, "sleeps": []}
+    monkeypatch.setattr(time, "monotonic", lambda: state["t"])
+    monkeypatch.setattr(time, "time", lambda: state["t"])
+
+    def _sleep(seconds: float) -> None:
+        state["sleeps"].append(seconds)
+        state["t"] += seconds
+
+    async def _asleep(seconds: float) -> None:
+        _sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", _sleep)
+    monkeypatch.setattr(asyncio, "sleep", _asleep)
+    monkeypatch.setattr(http, "_SHARED", {})
+    return state
+
+
+def test_rate_limit_interval_is_strictest_window() -> None:
+    """Spacing comes from the strictest of second, minute and hour limits."""
+    assert http.RateLimit(requests_per_second=2.0).interval == 0.5
+    assert http.RateLimit(per_minute=30).interval == 2.0
+    assert http.RateLimit(requests_per_second=5, per_hour=1000).interval == 3.6
+    assert http.RateLimit(per_day=25).interval == 0.0
+    assert http.RateLimit().describe() == "no limit"
+    text = http.RateLimit(per_minute=30, per_day=25, source="https://x").describe()
+    assert text == "1 request every 2 s; 25 per day (https://x)"
+
+
+@pytest.mark.parametrize("field", ["requests_per_second", "per_minute", "per_day"])
+def test_rate_limit_rejects_non_positive(field: str) -> None:
+    """A zero or negative limit is a mistake."""
+    with pytest.raises(ValueError, match=field):
+        http.RateLimit(**cast("dict[str, Any]", {field: 0}))
+
+
+def test_throttle_refuses_faster_than_limit(clock: dict[str, Any]) -> None:
+    """Asking for more than the provider allows raises; slower is fine."""
+    limit = http.RateLimit(requests_per_second=1.0, source="docs")
+    with pytest.raises(http.RateLimitError, match="exceeds the provider's limit"):
+        http.Throttle(2.0, limit=limit)
+    assert http.Throttle(0.5, limit=limit).interval == 2.0
+    assert http.Throttle(1.0, limit=limit).interval == 1.0
+
+
+def test_throttle_limit_cannot_be_disabled(clock: dict[str, Any]) -> None:
+    """With a limit, None or 0 means "the limit's rate", never "no throttle"."""
+    limit = http.RateLimit(per_minute=60)
+    for rate in (None, 0):
+        throttle = http.Throttle(rate, limit=limit)
+        throttle.wait()
+        throttle.wait()
+    assert clock["sleeps"] == [1.0, 1.0]
+
+
+def test_throttles_with_one_key_share_the_budget(clock: dict[str, Any]) -> None:
+    """Two clients of one provider never send faster than the limit together."""
+    limit = http.RateLimit(requests_per_second=1.0)
+    first = http.Throttle(limit=limit, key="host")
+    second = http.Throttle(limit=limit, key="host")
+    other = http.Throttle(limit=limit, key="other-host")
+    first.wait()
+    second.wait()
+    other.wait()
+    assert clock["sleeps"] == [1.0]
+
+
+def test_daily_quota_raises_and_persists(clock: dict[str, Any], tmp_path: Any) -> None:
+    """The quota raises before sending, survives a restart, and rolls over."""
+    limit = http.RateLimit(per_day=2)
+    throttle = http.Throttle(limit=limit, key="bls", ledger_dir=tmp_path)
+    throttle.wait()
+    throttle.wait()
+    with pytest.raises(http.QuotaExhausted, match="quota of 2 requests"):
+        throttle.wait()
+    assert (tmp_path / "bls.json").exists()
+    restarted = http.Throttle(limit=limit, key="bls", ledger_dir=tmp_path)
+    with pytest.raises(http.QuotaExhausted):
+        restarted.wait()
+    clock["t"] += 86400.0
+    restarted.wait()
+
+
+def test_daily_quota_in_memory_without_key(clock: dict[str, Any]) -> None:
+    """Without a key the count is kept in memory only."""
+    throttle = http.Throttle(limit=http.RateLimit(per_day=1))
+    throttle.wait()
+    with pytest.raises(http.QuotaExhausted):
+        throttle.wait()
+
+
+def test_unreadable_ledger_starts_afresh(clock: dict[str, Any], tmp_path: Any) -> None:
+    """A corrupt ledger file is ignored rather than blocking requests."""
+    (tmp_path / "k.json").write_text("not json", encoding="utf-8")
+    throttle = http.Throttle(
+        limit=http.RateLimit(per_day=1), key="k", ledger_dir=tmp_path
+    )
+    throttle.wait()
+
+
+def test_ledger_default_dir_and_safe_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default ledger lives under ~/.cache/wrapkit; keys are sanitised."""
+    path = http._ledger_path("api.x.org/v1", None)
+    assert path is not None
+    assert path.parent.parts[-3:] == (".cache", "wrapkit", "rate_limits")
+    assert path.name == "api.x.org_v1.json"
+    assert http._ledger_path(None, None) is None
+
+
+def test_async_throttle_enforces_limit_and_quota(clock: dict[str, Any]) -> None:
+    """The async twin keeps the spacing and the daily quota."""
+    limit = http.RateLimit(requests_per_second=0.5, per_day=2)
+    throttle = http.AsyncThrottle(limit=limit)
+
+    async def _run() -> None:
+        await throttle.await_turn()
+        await throttle.await_turn()
+        with pytest.raises(http.QuotaExhausted):
+            await throttle.await_turn()
+
+    asyncio.run(_run())
+    assert clock["sleeps"] == [2.0]
+    with pytest.raises(http.RateLimitError):
+        http.AsyncThrottle(1.0, limit=limit)
+
+
+def test_quota_only_limit_does_not_sleep(clock: dict[str, Any]) -> None:
+    """A per-day limit alone counts requests but never spaces them."""
+    throttle = http.Throttle(limit=http.RateLimit(per_day=5))
+    throttle.wait()
+    throttle.wait()
+    assert clock["sleeps"] == []
