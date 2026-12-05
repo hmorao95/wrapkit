@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from typing import Any, cast
@@ -551,3 +552,38 @@ def test_quota_only_limit_does_not_sleep(clock: dict[str, Any]) -> None:
     throttle.wait()
     throttle.wait()
     assert clock["sleeps"] == []
+
+
+def test_async_throttles_with_one_key_queue_together(clock: dict[str, Any]) -> None:
+    """Two AsyncThrottles of one key in one loop never send at the same instant."""
+    limit = http.RateLimit(requests_per_second=1.0)
+    first = http.AsyncThrottle(limit=limit, key="host")
+    second = http.AsyncThrottle(limit=limit, key="host")
+    sent: list[float] = []
+
+    async def _one(throttle: http.AsyncThrottle) -> None:
+        await throttle.await_turn()
+        sent.append(clock["t"])
+
+    async def _run() -> None:
+        await asyncio.gather(_one(first), _one(second), _one(first), _one(second))
+
+    asyncio.run(_run())
+    assert sent == sorted(sent)
+    assert [b - a for a, b in itertools.pairwise(sent)] == [1.0, 1.0, 1.0]
+    asyncio.run(_run())  # a new loop gets a new lock; the history carries on
+    assert len(sent) == 8
+
+
+def test_clients_of_one_key_share_the_daily_quota(
+    clock: dict[str, Any], tmp_path: Any
+) -> None:
+    """Two clients of one key count against one quota; the stricter one wins."""
+    first = http.Throttle(limit=http.RateLimit(per_day=3), key="q", ledger_dir=tmp_path)
+    second = http.Throttle(
+        limit=http.RateLimit(per_day=2), key="q", ledger_dir=tmp_path
+    )
+    first.wait()
+    second.wait()
+    with pytest.raises(http.QuotaExhausted, match="quota of 2"):
+        first.wait()
