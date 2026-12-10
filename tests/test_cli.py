@@ -110,6 +110,20 @@ class _Remote:
         resp.url = prepared.url or ""
         resp.raise_for_status()
 
+    @staticmethod
+    def crash() -> None:
+        """
+        Fail with an error the CLI does not expect, caused by a keyed one.
+
+        Raises:
+            RuntimeError: Always, from a ``requests.ConnectionError``.
+        """
+        try:
+            raise requests.ConnectionError(_REFUSED)  # ruff: ignore[raise-within-try]
+        except requests.ConnectionError as exc:
+            msg = "could not read the answer"
+            raise RuntimeError(msg) from exc
+
 
 @pytest.fixture
 def keyed_logger() -> Iterator[logging.Logger]:
@@ -269,6 +283,55 @@ def test_run_masks_a_key_in_a_requests_error(
     assert err.strip() == "Error: " + _REFUSED.replace(_KEY, "***")
     assert _KEY not in caplog.text
     assert "api_key=***" in caplog.text
+
+
+def test_run_masks_the_traceback_of_an_unexpected_error(
+    keyed_logger: logging.Logger,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An error outside ``expected`` prints its whole traceback, masked; exit 1."""
+    with (
+        caplog.at_level(logging.DEBUG, logger=keyed_logger.name),
+        pytest.raises(SystemExit) as info,
+    ):
+        cli.run(
+            _Remote,
+            name="tool",
+            logger=keyed_logger,
+            expected=(ValueError,),
+            argv=["crash"],
+        )
+    assert info.value.code == 1
+    err = capsys.readouterr().err
+    assert _KEY not in err
+    assert "Traceback (most recent call last)" in err
+    assert "url: /v2?api_key=*** (Caused by" in err
+    assert err.rstrip().endswith("RuntimeError: could not read the answer")
+    assert _KEY not in caplog.text
+    assert "Command failed" in caplog.text
+
+
+def test_run_lets_keyboard_interrupt_through(keyed_logger: logging.Logger) -> None:
+    """Ctrl+C is not an error to report: it propagates unchanged."""
+
+    class _Interrupted:
+        """A CLI whose command is interrupted."""
+
+        @staticmethod
+        def go() -> None:
+            """
+            Stop as Ctrl+C does.
+
+            Raises:
+                KeyboardInterrupt: Always.
+            """
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        cli.run(
+            _Interrupted, name="tool", logger=keyed_logger, expected=(), argv=["go"]
+        )
 
 
 def test_run_masks_with_the_filters_of_an_adapters_logger(

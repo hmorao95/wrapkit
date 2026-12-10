@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- `write_frame` stored Excel text that starts with `=` as a live formula
+  (openpyxl, and xlsxwriter when installed, both do this), so a value from an
+  API such as `=HYPERLINK(...)` would run when the file was opened. Such text
+  is now stored as text, in cells and headers. The Excel engine is fixed to
+  openpyxl, a dependency; pandas no longer switches to xlsxwriter when it is
+  installed.
+- `configure_logging`'s console and file handlers now apply the package
+  logger's `RedactFilter`s themselves. A logger's filters skip records from its
+  child loggers, so a key logged on `<package>.client` reached `--log-file`
+  and the console unmasked.
+- `cli.run` now also catches errors outside `expected` (not `SystemExit` or
+  `KeyboardInterrupt`): it logs the traceback at DEBUG, prints it to stderr
+  masked like the log, and exits 1. Before, such an error reached Python's own
+  handler, which printed any key in its URL in clear. **Behaviour change:**
+  `run` now raises `SystemExit(1)` for these errors instead of letting the
+  original exception propagate; the process exit code is 1 either way.
+- The publish workflow runs only for a published release: the manual trigger,
+  which could upload from any branch and skipped the version check, is gone.
+  Both workflows pin their actions to commit SHAs instead of movable tags.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added

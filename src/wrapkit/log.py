@@ -15,7 +15,10 @@ masks the key's query parameter by pattern and every registered secret wherever
 it appears, without dropping any record. A logger's filters only see records
 created on that logger, not those its children pass up, so :data:`HTTP_LOGGERS`
 names each module logger that writes them rather than a parent such as
-``urllib3``.
+``urllib3``. For the same reason, the handlers :func:`configure_logging`
+attaches apply the package logger's own :class:`RedactFilter` instances
+themselves, so a record from a child logger (``<package>.client``) reaches the
+console and the log file masked too.
 """
 
 from __future__ import annotations
@@ -204,6 +207,44 @@ class RedactFilter(logging.Filter):
         return self
 
 
+class _HandlerRedaction(logging.Filter):
+    """
+    Apply a logger's :class:`RedactFilter` instances on a handler.
+
+    A logger's filters do not run on records its child loggers pass up, but a
+    handler's filters run on every record it emits. Attached to the handlers
+    of a package logger, this masks the records of ``<package>.client`` and
+    other children as the package logger's own filters mask its records. The
+    filters are looked up on each record, so one installed after the handlers
+    applies as well.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """
+        Remember whose filters to apply.
+
+        Args:
+            logger (logging.Logger): The logger the handler is attached to.
+        """
+        super().__init__()
+        self.logger = logger
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """
+        Redact the record with each of the logger's redaction filters.
+
+        Args:
+            record (logging.LogRecord): The record about to be emitted.
+
+        Returns:
+            bool: Always ``True``: the record is kept, only its text changes.
+        """
+        for flt in list(self.logger.filters):
+            if isinstance(flt, RedactFilter):
+                flt.filter(record)
+        return True
+
+
 def loggable(params: Sequence[tuple[str, str]], hidden: Iterable[str]) -> str:
     """
     Render request parameters for a log line, leaving secret ones out.
@@ -265,8 +306,11 @@ def configure_logging(
     console handler writes colored records to stderr, so stdout keeps only the
     command's output and can still be piped. The file handler, when requested,
     appends every record down to DEBUG with full timestamps, whatever the
-    console level. Calling it again replaces the handlers it added earlier
-    (those carrying the ``flag`` attribute) rather than stacking duplicates.
+    console level. Both handlers apply the :class:`RedactFilter` instances
+    attached to ``logger`` to every record they write, the records of its
+    child loggers included. Calling it again replaces the handlers it added
+    earlier (those carrying the ``flag`` attribute) rather than stacking
+    duplicates.
 
     Args:
         logger (logging.Logger): The package logger.
@@ -321,6 +365,8 @@ def configure_logging(
 
     for handler in handlers:
         setattr(handler, flag, True)
+        # A child logger's records skip the logger's own filters; mask them here.
+        handler.addFilter(_HandlerRedaction(logger))
         logger.addHandler(handler)
     # The logger must pass the most verbose level any handler wants.
     logger.setLevel(logging.DEBUG if log_file else console_level)
