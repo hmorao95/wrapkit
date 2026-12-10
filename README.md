@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/hmorao95/wrapkit/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/wrapkit/actions/workflows/ci.yml)
 
-Shared infrastructure for my data-API wrappers (`eia-api`, `entsoe-api`,
-`ine-pt-api` and the rest). Each wrapper used to carry its own copy of the same
-plumbing; `wrapkit` holds it once, so a fix lands in one place.
+Shared infrastructure for my data-API wrappers (`pyeia-client`, `entsoe-api`,
+`ine-client` and [the rest](#wrappers-built-on-wrapkit)). Each wrapper used to
+carry its own copy of the same plumbing; `wrapkit` holds it once, so a fix lands
+in one place.
 
 It holds only generic, secret-free code. Endpoints, request building, response
 parsing and each wrapper's public API stay in the wrapper.
@@ -91,6 +92,69 @@ publishes no number, the wrapper picks a conservative rate and says so in
 `source` ("no published limit"). A robots.txt `Crawl-delay` counts as a limit.
 The ledger of daily quotas is not locked between processes running at the same
 time; within one process the count is exact.
+
+## Wrappers built on wrapkit
+
+Each of these depends on wrapkit. [`pyeia-client`](https://github.com/hmorao95/pyeia-client)
+is public; the others are private repositories for now.
+
+### Energy
+
+- `dgeg-fuel-api`: DGEG fuel prices (Portugal)
+- `entsoe-api`: ENTSO-E Transparency Platform (European electricity)
+- `entsog-api`: ENTSOG Transparency Platform (European gas)
+- `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
+- `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
+  National Access Point)
+- `pyeia-client`: U.S. Energy Information Administration, API v2
+- `pyelexon-client`: Elexon Insights Solution (GB electricity)
+- `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
+- `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
+- `pyomie-client`: OMIE (Iberian electricity market)
+- `pysmard-client`: SMARD, Bundesnetzagentur (German electricity market)
+- `ree-apidatos-api`: REE apidatos (Spanish power system)
+- `ren-datahub-api`: REN Data Hub (Portuguese electricity and gas)
+- `tankerkoenig-api`: Tankerkönig fuel prices (Germany)
+
+### Official statistics
+
+- `cbs-odata-client`: CBS StatLine (Statistics Netherlands)
+- `datagovsg-client`: data.gov.sg (Singapore)
+- `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
+- `eurostat-client`: Eurostat
+- `ine-client`: Statistics Portugal
+- `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
+- `pyabs-client`: Australian Bureau of Statistics
+- `pybea-client`: U.S. Bureau of Economic Analysis
+- `pybls-client`: U.S. Bureau of Labor Statistics
+- `pyoecd-client`: OECD Data Explorer
+- `pystatcan-client`: Statistics Canada (Web Data Service)
+- `ssb-api-client`: Statistics Norway (SSB)
+
+### Central banks and markets
+
+- `bpstat-client`: Banco de Portugal BPstat
+- `pybis-client`: Bank for International Settlements
+- `pycftc-client`: CFTC Commitments of Traders
+- `pyecb-client`: ECB Data Portal
+- `pyfred-client`: FRED and ALFRED (St. Louis Fed)
+
+### Trade, commodities and transport
+
+- `census-trade-client`: U.S. Census Bureau international trade
+- `comtrade-api`: UN Comtrade
+- `imf-commodities-api`: IMF Primary Commodity Prices
+- `pegelonline-client`: PEGELONLINE (German river gauge levels)
+- `portwatch-api`: IMF PortWatch (port calls and chokepoint transits)
+- `unctadstat-client`: UNCTADstat
+- `usda-grain-freight-api`: USDA AgTransport grain freight rates
+- `wits-api`: World Bank WITS (tariffs)
+
+### Agriculture
+
+- `pyagrifood-client`: European Commission Agri-food Data Portal
+- `pynass-client`: USDA NASS Quick Stats
+- `pypsd-client`: USDA FAS PSD (supply and use balances)
 
 ## Versioning
 
