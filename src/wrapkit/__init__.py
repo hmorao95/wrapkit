@@ -14,6 +14,9 @@ The modules, each importable on its own:
   ``new_observations`` and ``update_csv``.
 * :mod:`wrapkit.io`: write a frame to CSV, Excel, Parquet or JSON by extension.
 * :mod:`wrapkit.cli`: python-fire helpers and the error-handling runner.
+* :mod:`wrapkit.sdmx`: SDMX parsing: period labels, dataflow references and
+  keys, SDMX-ML and SDMX-JSON structure messages, SDMX-CSV long frames and
+  their wide and tidy reshapes.
 """
 
 from __future__ import annotations
