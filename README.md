@@ -7,8 +7,9 @@ Shared infrastructure for my data-API wrappers (`pyeia-client`, `entsoe-api`,
 carry its own copy of the same plumbing; `wrapkit` holds it once, so a fix lands
 in one place.
 
-It holds only generic, secret-free code. Endpoints, request building, response
-parsing and each wrapper's public API stay in the wrapper.
+It holds only generic, secret-free code. Endpoints, request building, parsing
+of a single source's formats and each wrapper's public API stay in the
+wrapper; parsing of a standard many sources share (SDMX) lives here.
 
 ## Install
 
@@ -50,6 +51,7 @@ set in `.python-version` (uv downloads it if needed).
 | `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv` |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension) |
 | `wrapkit.cli` | `resolve_out`, `as_text`, `bind_bool_flags`, `literal_keeping_codes`, `set_parse_fns`, and `run` (short `Error: ...` line, masked by the logger's `RedactFilter`, and exit 1 for expected errors) |
+| `wrapkit.sdmx` | SDMX parsing without requests: period labels, `FlowRef` / `parse_flow` / `build_key`, SDMX-ML and SDMX-JSON structure messages (`parse_structure_xml` / `parse_structure_json`, with availability from the "actual" content constraint), SDMX-CSV 1.0 and 2.0 to a typed long frame (`typed_frame`, attribute rows spread over observations, deletions kept), and `to_tidy` / `to_wide`. Errors use the caller's exception class and name the service |
 
 ## Example
 

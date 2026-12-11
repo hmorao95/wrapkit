@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `wrapkit.sdmx`: the SDMX parsing the ECB, BIS and OECD wrappers each
+  carried. Period labels (`period_start`, `parse_period`, `period_after`,
+  `period_bound`), dataflow references and keys (`FlowRef`, `parse_flow`,
+  `build_key`, `key_text`), structure messages in SDMX-ML 2.1 and SDMX-JSON
+  (`parse_dataflows_xml`/`_json`, `parse_structure_xml`/`_json`, `Structure`,
+  `Component`, `Availability`, `concept_name`), SDMX-CSV 1.0 and 2.0
+  (`read_csv`, `csv_columns`, `typed_frame`, `spread_attributes`,
+  `with_dates`) and the reshapes (`to_tidy`, `to_wide`, `deleted`, `live`,
+  `unit_label`). It sends no request. Errors name the service and use the
+  caller's exception class when given (`source=`, `error=`). On the saved
+  answers in the three wrappers' test fixtures it gives the same frames and
+  structures as their own code.
+
 ## [0.4.1] - 2026-12-11
 
 ### Security
