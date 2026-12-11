@@ -1,9 +1,10 @@
 name: Publish
 
+# Only a published release publishes, from its tag. There is no manual
+# trigger: it could run from any branch and upload whatever is there.
 on:
   release:
     types: [published]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,13 +15,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to a commit, not a tag: this job can upload to PyPI,
+      # and a tag can be moved to other code. Dependabot keeps the pins current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Version consistency (tag == pyproject == __version__)
-        if: github.event_name == 'release'
         run: |
           pyproject=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/^version = "([^"]+)".*/\1/')
           module=$(grep -m1 '^__version__ = ' src/wrapkit/__init__.py | sed -E 's/^__version__ = "([^"]+)".*/\1/')

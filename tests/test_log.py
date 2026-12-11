@@ -319,6 +319,36 @@ def test_filter_redacts_tracebacks_in_the_log_file(
         logging.getLogger(name).removeFilter(flt)
 
 
+def test_cli_handlers_mask_records_of_child_loggers(
+    logger: logging.Logger, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A child logger's records reach the console and file masked."""
+    path = tmp_path / "run.log"
+    log.configure_logging(logger, "WARNING", str(path))
+    # Installed after the handlers: they look the filters up on each record.
+    flt = log.RedactFilter(["api_key"]).install(logger.name)
+    flt.register(SECRET)
+    child = logging.getLogger(f"{logger.name}.client")
+    child.debug("GET %s", URL)
+    child.warning("slow answer from %s", URL)
+    try:
+        msg = f"Max retries exceeded with url: {URL}"
+        raise ConnectionError(msg)  # ruff: ignore[raise-within-try]
+    except ConnectionError:
+        child.debug("Command failed", exc_info=True)
+    for handler in logger.handlers:
+        handler.flush()
+    text = path.read_text("utf-8")
+    err = capsys.readouterr().err
+    for name in log.HTTP_LOGGERS:
+        logging.getLogger(name).removeFilter(flt)
+    assert SECRET not in text
+    assert SECRET not in err
+    assert "GET https://h:443/v2/x?api_key=***&y=1" in text
+    assert "ConnectionError: Max retries exceeded with url:" in text
+    assert "slow answer from https://h:443/v2/x?api_key=***&y=1" in err
+
+
 def test_filter_keeps_clean_tracebacks_structured() -> None:
     """A traceback without a secret keeps its exc_info for other handlers."""
     flt = log.RedactFilter(["api_key"])

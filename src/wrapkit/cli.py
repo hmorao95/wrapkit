@@ -11,8 +11,9 @@ but a few of its habits need correcting in every wrapper:
   :func:`literal_keeping_codes`, :func:`set_parse_fns`).
 
 :func:`run` wraps the Fire call itself: expected errors print a short
-``Error: ...`` line and exit 1, with the traceback sent to the log. The line is
-masked by the logger's :class:`~wrapkit.log.RedactFilter`, as the log is.
+``Error: ...`` line and exit 1, with the traceback sent to the log; any other
+error prints its full traceback and exits 1. Both are masked by the logger's
+:class:`~wrapkit.log.RedactFilter`, as the log is.
 :func:`resolve_out` routes bare output file names into ``outputs/``.
 """
 
@@ -21,6 +22,7 @@ from __future__ import annotations
 import inspect
 import re
 import sys
+import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -216,9 +218,14 @@ def run(
     ``requests`` error quotes the request URL, so with the usual
     ``RedactFilter(["api_key"]).install(package)`` and that package's logger
     passed here, the line shows ``api_key=***``, as the log does. A filter on
-    a parent logger or on a handler is not used (logging does not apply a
-    parent logger's filters to the record either), so attach it to
-    ``logger``. A message with no secret is printed unchanged.
+    a parent logger or on a handler is not used, so attach it to ``logger``.
+    A message with no secret is printed unchanged.
+
+    Any other error (not ``SystemExit`` or ``KeyboardInterrupt``) would
+    otherwise reach Python's own handler, which prints its traceback, URLs
+    and all, with no masking. It is caught too: the traceback goes to the log
+    at DEBUG and is printed to stderr, masked the same way, and the exit code
+    is 1, as Python's would be.
 
     Args:
         cli (type): The CLI class (Fire instantiates it with the global flags).
@@ -242,8 +249,8 @@ def run(
         has already printed it).
 
     Raises:
-        SystemExit: With code 1 after an expected error; Fire also raises it
-            for usage errors.
+        SystemExit: With code 1 after any error the command raised; Fire also
+            raises it for usage errors.
     """
     import fire
 
@@ -255,4 +262,11 @@ def run(
         # A requests error quotes the URL, key included: mask it as the log does.
         message = _masked(str(exc), logger)
         print(f"{error_prefix}: {message}", file=sys.stderr)  # ruff: ignore[print]
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        logger.debug(failure_message, exc_info=True)
+        # Unexpected, so the whole traceback, as Python would print it, but
+        # masked: an httpx or urllib3 error deep in the chain quotes the URL.
+        trace = "".join(traceback.format_exception(exc))
+        print(_masked(trace, logger), end="", file=sys.stderr)  # ruff: ignore[print]
         raise SystemExit(1) from exc
