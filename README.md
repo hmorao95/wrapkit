@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/license/mit)
 
 Shared infrastructure for my data-API wrappers (`pyeia-client`, `entsoe-api`,
-`ine-client` and [the rest](#wrappers-built-on-wrapkit)). Each wrapper used to
+`ine-pt-client` and [the rest](#wrappers-built-on-wrapkit)). Each wrapper used to
 carry its own copy of the same plumbing; `wrapkit` holds it once, so a fix lands
 in one place.
 
@@ -132,7 +132,7 @@ is public; the others are private repositories for now.
 - `datagovsg-client`: data.gov.sg (Singapore)
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
 - `eurostat-client`: Eurostat
-- `ine-client`: Statistics Portugal
+- `ine-pt-client`: Statistics Portugal
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
