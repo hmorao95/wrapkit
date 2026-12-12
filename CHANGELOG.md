@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - README: the layout every wrapper follows, all 57 wrappers (the 56 built
-  on wrapkit and `worldbank-commodities-api`, which shares their layout),
+  on wrapkit and `worldbank-commodities-client`, which shares their layout),
   with links to the public ones, and Docs and zizmor badges. The versioning
   note now describes the PyPI minor range wrappers depend on, not git tags.
 - Pre-commit hooks are pinned to commit SHAs, with ruff and codespell at the
