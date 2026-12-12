@@ -2,11 +2,13 @@
 
 [![PyPI](https://img.shields.io/pypi/v/wrapkit.svg)](https://pypi.org/project/wrapkit/)
 [![CI](https://github.com/hmorao95/wrapkit/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/wrapkit/actions/workflows/ci.yml)
+[![Docs](https://github.com/hmorao95/wrapkit/actions/workflows/docs.yml/badge.svg)](https://github.com/hmorao95/wrapkit/actions/workflows/docs.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://img.shields.io/badge/mypy-checked-2a6db2.svg)](https://mypy-lang.org/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![zizmor](https://img.shields.io/badge/%F0%9F%8C%88-zizmor-white?labelColor=white)](https://zizmor.sh/)
 [![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg)](https://keepachangelog.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/license/mit)
 
@@ -19,7 +21,11 @@ It holds only generic, secret-free code. Endpoints, request building, parsing
 of a single source's formats and each wrapper's public API stay in the
 wrapper; parsing of a standard many sources share (SDMX) lives here.
 
+Documentation: <https://hmorao95.github.io/wrapkit/>
+
 ## Install
+
+<!-- docs-install-start -->
 
 From PyPI:
 
@@ -48,7 +54,11 @@ rejects direct references); depend on the PyPI release instead.
 wrapkit requires Python 3.12 or newer. In a clone, `uv sync` uses Python 3.12,
 set in `.python-version` (uv downloads it if needed).
 
+<!-- docs-install-end -->
+
 ## Modules
+
+<!-- docs-modules-start -->
 
 | Module | What it gives a wrapper |
 |---|---|
@@ -61,7 +71,11 @@ set in `.python-version` (uv downloads it if needed).
 | `wrapkit.cli` | `resolve_out`, `as_text`, `bind_bool_flags`, `literal_keeping_codes`, `set_parse_fns`, and `run` (short `Error: ...` line, masked by the logger's `RedactFilter`, and exit 1 for expected errors) |
 | `wrapkit.sdmx` | SDMX parsing without requests: period labels, `FlowRef` / `parse_flow` / `build_key`, SDMX-ML and SDMX-JSON structure messages (`parse_structure_xml` / `parse_structure_json`, with availability from the "actual" content constraint), SDMX-CSV 1.0 and 2.0 to a typed long frame (`typed_frame`, attribute rows spread over observations, deletions kept), and `to_tidy` / `to_wide`. Errors use the caller's exception class and name the service |
 
+<!-- docs-modules-end -->
+
 ## Example
+
+<!-- docs-usage-start -->
 
 ```python
 from wrapkit import cache, http, log
@@ -103,10 +117,55 @@ publishes no number, the wrapper picks a conservative rate and says so in
 The ledger of daily quotas is not locked between processes running at the same
 time; within one process the count is exact.
 
+<!-- docs-usage-end -->
+
+## Wrapper layout
+
+<!-- docs-layout-start -->
+
+Every wrapper built on wrapkit uses the same layout, so moving between them
+needs no relearning:
+
+```text
+src/<pkg>/
+  __init__.py     public API (re-exports) and __version__
+  __main__.py     only runs cli.cli, for `python -m <pkg>`
+  cli.py          the python-fire CLI and the console-script entry point cli()
+  client.py       the client class; the only module that makes HTTP requests
+  exceptions.py   the wrapper's exception classes
+  models.py       dataclasses and typed records, where the package has any
+  <topic>.py      pure helpers without HTTP, named for what they do
+                  (periods.py, parsing.py, frames.py, incremental.py, ...)
+tests/
+  conftest.py     shared fixtures; HTTP is stubbed, tests never hit the network
+  test_<module>.py  one file per module above
+  test_live.py    live checks against the real service, deselected by default
+  fixtures/       recorded or synthetic answers, with NOTICE.md on their source
+docs/             Sphinx site: index, installation, usage, api, changelog
+```
+
+- The console script targets `<pkg>.cli:cli`. `cli()` returns `None`, so the
+  console-script wrapper never passes a return value to `sys.exit`.
+- `client.py` may import `exceptions`, `models` and the topic modules, never
+  `cli`.
+- A bare `--out` writes to `outputs/` (`wrapkit.cli.resolve_out`); older
+  wrappers keep the output location they shipped with.
+- Every repository has the same tooling: `CLAUDE.md` pointing at `AGENTS.md`,
+  `.editorconfig`, `.gitattributes`, SHA-pinned pre-commit hooks (ruff,
+  codespell, mypy, validate-pyproject, uv-lock, zizmor, actionlint,
+  check-github-workflows) and a pull request template.
+
+wrapkit itself is a single package, `src/wrapkit/`, with one module per area
+(see the Modules section) and one test file per module in `tests/`.
+
+<!-- docs-layout-end -->
+
 ## Wrappers built on wrapkit
 
-Each of these depends on wrapkit. [`pyeia-client`](https://github.com/hmorao95/pyeia-client)
-is public; the others are private repositories for now.
+<!-- docs-wrappers-start -->
+
+Each of these 56 wrappers depends on wrapkit. The linked ones are public;
+the others are private repositories for now.
 
 ### Energy
 
@@ -116,7 +175,7 @@ is public; the others are private repositories for now.
 - `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
-- `pyeia-client`: U.S. Energy Information Administration, API v2
+- [`pyeia-client`](https://github.com/hmorao95/pyeia-client): U.S. Energy Information Administration, API v2
 - `pyelexon-client`: Elexon Insights Solution (GB electricity)
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
@@ -129,11 +188,18 @@ is public; the others are private repositories for now.
 ### Official statistics
 
 - `cbs-odata-client`: CBS StatLine (Statistics Netherlands)
+- [`cso-client`](https://github.com/hmorao95/cso-client): CSO PxStat (Central Statistics Office Ireland)
 - `datagovsg-client`: data.gov.sg (Singapore)
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
+- [`dst-client`](https://github.com/hmorao95/dst-client): StatBank (Statistics Denmark)
 - `eurostat-client`: Eurostat
+- [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client): Local Data Bank, BDL (Statistics Poland)
+- [`ine-es-client`](https://github.com/hmorao95/ine-es-client): INE JSON API (Statistics Spain)
 - `ine-pt-client`: Statistics Portugal
+- [`insee-client`](https://github.com/hmorao95/insee-client): INSEE BDM macro-economic series, SDMX (France)
+- [`istat-client`](https://github.com/hmorao95/istat-client): IstatData, SDMX (Italy)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
+- [`pxweb-client`](https://github.com/hmorao95/pxweb-client): PxWeb databases, with presets for the Nordic statistics offices
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
@@ -143,11 +209,17 @@ is public; the others are private repositories for now.
 
 ### Central banks and markets
 
+- [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client): Banca d'Italia statistical database (BDS)
+- [`bde-client`](https://github.com/hmorao95/bde-client): Banco de España statistics
 - `bpstat-client`: Banco de Portugal BPstat
+- [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client): Deutsche Bundesbank time-series database, SDMX
+- [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
 - `pycftc-client`: CFTC Commitments of Traders
 - `pyecb-client`: ECB Data Portal
 - `pyfred-client`: FRED and ALFRED (St. Louis Fed)
+- [`riksbank-client`](https://github.com/hmorao95/riksbank-client): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
+- [`snb-client`](https://github.com/hmorao95/snb-client): Swiss National Bank data portal
 
 ### Trade, commodities and transport
 
@@ -166,10 +238,17 @@ is public; the others are private repositories for now.
 - `pynass-client`: USDA NASS Quick Stats
 - `pypsd-client`: USDA FAS PSD (supply and use balances)
 
+### Web archives
+
+- [`arquivo-client`](https://github.com/hmorao95/arquivo-client): Arquivo.pt, the Portuguese web archive
+
+<!-- docs-wrappers-end -->
+
 ## Versioning
 
-Semantic versioning. Wrappers pin a tag, so a new wrapkit release only reaches
-a wrapper when its pin is bumped.
+Semantic versioning. Wrappers depend on a minor range such as
+`wrapkit>=0.5,<0.6`, so a new minor release only reaches a wrapper when its
+range is bumped.
 
 ## License
 

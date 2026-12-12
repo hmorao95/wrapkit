@@ -41,7 +41,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Codespell
-        run: uv run codespell src tests README.md CHANGELOG.md
+        run: uv run codespell src tests docs README.md CHANGELOG.md
 
       - name: Deptry
         run: uv run deptry src

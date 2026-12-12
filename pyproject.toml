@@ -57,6 +57,11 @@ typing = [
     "types-openpyxl>=3.1",
     "types-requests>=2.32",
 ]
+docs = [
+    "sphinx>=7.3",
+    "pydata-sphinx-theme>=0.15",
+    "myst-parser>=3.0",
+]
 
 [tool.uv]
 default-groups = ["dev", "typing"]
@@ -81,8 +86,9 @@ DEP002 = ["openpyxl", "pyarrow"]
 # --------------------------------------------------------------------------- #
 [tool.codespell]
 skip = "*.lock,.git,.venv,*.csv,*.xlsx"
-# "unparseable" is an accepted spelling variant here, not a typo.
-ignore-words-list = "unparseable"
+# "unparseable" is an accepted spelling variant here, not a typo. "INE" is the
+# Spanish and Portuguese statistics institutes' acronym, in the wrapper list.
+ignore-words-list = "unparseable,ine"
 
 # --------------------------------------------------------------------------- #
 # interrogate (docstring coverage)
