@@ -164,7 +164,8 @@ wrapkit itself is a single package, `src/wrapkit/`, with one module per area
 
 <!-- docs-wrappers-start -->
 
-Each of these 56 wrappers depends on wrapkit. The linked ones are public;
+These are the 57 wrappers. All but `worldbank-commodities-api` depend on
+wrapkit, and that one follows the same layout. The linked ones are public;
 the others are private repositories for now.
 
 ### Energy
@@ -231,6 +232,7 @@ the others are private repositories for now.
 - `unctadstat-client`: UNCTADstat
 - `usda-grain-freight-api`: USDA AgTransport grain freight rates
 - `wits-api`: World Bank WITS (tariffs)
+- [`worldbank-commodities-api`](https://github.com/hmorao95/worldbank-commodities-api): World Bank Commodity Price Data (the Pink Sheet)
 
 ### Agriculture
 
