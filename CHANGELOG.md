@@ -6,8 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Documentation site built with Sphinx (`docs/`): installation, modules,
+  usage, the wrapper layout, the list of wrappers, the API reference and this
+  changelog. A Docs workflow builds it on every push and pull request, with
+  warnings as errors, and publishes it to GitHub Pages from `main`.
+
 ### Changed
 
+- README: the layout every wrapper follows, all 56 wrappers built on wrapkit
+  (with links to the public ones), and Docs and zizmor badges. The versioning
+  note now describes the PyPI minor range wrappers depend on, not git tags.
 - Pre-commit hooks are pinned to commit SHAs, with ruff and codespell at the
   versions in `uv.lock`. The mypy hook now runs `uv run mypy` in the project
   environment; the isolated hook environment lacked pytest and failed on the

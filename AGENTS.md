@@ -6,13 +6,18 @@ Instructions for AI coding agents working in this repository.
 
 `wrapkit` is the shared infrastructure of the data-API wrappers in
 `github.com/hmorao95` (logging and redaction, disk cache, retries and throttle,
-tidy frames, incremental updates, file output, python-fire helpers). The
-wrappers depend on it by git tag. The repository is public: it must only hold
+tidy frames, incremental updates, file output, python-fire helpers, SDMX
+parsing). The wrappers depend on its PyPI release by minor range
+(`wrapkit>=0.5,<0.6`). The repository is public: it must only hold
 generic code, never a key, token, endpoint secret or anything specific to one
 data source.
 
 Layout: `src/wrapkit/` (one module per area, see the README), `tests/`
-(network-free pytest suite).
+(network-free pytest suite, one file per module), `docs/` (Sphinx site). The
+docs pages include sections of `README.md` between `<!-- docs-...-start -->`
+and `<!-- docs-...-end -->` markers, so edit that text in the README and keep
+the markers. The README also describes the layout every wrapper follows; keep
+it and the wrapper list current when a wrapper is added or changes shape.
 
 ## Setup
 
@@ -32,13 +37,22 @@ CI runs exactly these on Python 3.12 and 3.13:
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-uv run codespell src tests README.md CHANGELOG.md
+uv run codespell src tests docs README.md CHANGELOG.md
 uv run deptry src
 uv run interrogate -c pyproject.toml src tests
 uv run mypy
 uv run ty check
 uv run pytest            # coverage >= 95%
 ```
+
+The Docs workflow builds the site with warnings as errors:
+
+```bash
+uv sync --group docs
+uv run sphinx-build -W --keep-going -b html docs docs/_build/html
+```
+
+It publishes to GitHub Pages on pushes to `main`.
 
 Do not weaken the gate to make it pass.
 
