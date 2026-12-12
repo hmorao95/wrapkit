@@ -193,7 +193,7 @@ public; the others are private repositories for now.
 - `datagovsg-client`: data.gov.sg (Singapore)
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
 - [`dst-client`](https://github.com/hmorao95/dst-client): StatBank (Statistics Denmark)
-- `eurostat-client`: Eurostat
+- [`eurostat-client`](https://github.com/hmorao95/eurostat-client): Eurostat
 - [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client): Local Data Bank, BDL (Statistics Poland)
 - [`ine-es-client`](https://github.com/hmorao95/ine-es-client): INE JSON API (Statistics Spain)
 - `ine-pt-client`: Statistics Portugal
@@ -212,13 +212,13 @@ public; the others are private repositories for now.
 
 - [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client): Banca d'Italia statistical database (BDS)
 - [`bde-client`](https://github.com/hmorao95/bde-client): Banco de España statistics
-- `bpstat-client`: Banco de Portugal BPstat
+- [`bpstat-client`](https://github.com/hmorao95/bpstat-client): Banco de Portugal BPstat
 - [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client): Deutsche Bundesbank time-series database, SDMX
 - [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
 - `pycftc-client`: CFTC Commitments of Traders
-- `pyecb-client`: ECB Data Portal
-- `pyfred-client`: FRED and ALFRED (St. Louis Fed)
+- [`pyecb-client`](https://github.com/hmorao95/pyecb-client): ECB Data Portal
+- [`pyfred-client`](https://github.com/hmorao95/pyfred-client): FRED and ALFRED (St. Louis Fed)
 - [`riksbank-client`](https://github.com/hmorao95/riksbank-client): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
 - [`snb-client`](https://github.com/hmorao95/snb-client): Swiss National Bank data portal
 
