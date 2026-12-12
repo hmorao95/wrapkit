@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Pre-commit hooks are pinned to commit SHAs, with ruff and codespell at the
+  versions in `uv.lock`. The mypy hook now runs `uv run mypy` in the project
+  environment; the isolated hook environment lacked pytest and failed on the
+  tests. New hooks check `pyproject.toml` (validate-pyproject), that `uv.lock`
+  is current (uv-lock) and the GitHub workflows (zizmor, actionlint,
+  check-github-workflows).
+- `.gitattributes` keeps line endings LF in the repository; `.editorconfig`
+  and a pull-request template are added.
+
+### Security
+
+- The workflows' `actions/checkout` steps no longer leave the job's GitHub
+  token in the checkout (`persist-credentials: false`); no job pushes. CI's
+  token is read-only (`permissions: contents: read`), and
+  `astral-sh/setup-uv` is pinned to the v10.4.2 commit.
+- Dependabot proposes only releases at least seven days old (`cooldown`);
+  security updates are not delayed.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
