@@ -22,6 +22,18 @@ The modules, each importable on its own:
 * :mod:`wrapkit.sdmx`: SDMX parsing: period labels, dataflow references and
   keys, SDMX-ML and SDMX-JSON structure messages, SDMX-CSV long frames and
   their wide and tidy reshapes.
+* :mod:`wrapkit.statsuite`: requests to SDMX REST services on the .Stat Suite
+  NSI web service: checked URLs and query parameters, ``Accept`` headers and
+  the reading of its "no data" and "too large" answers.
+* :mod:`wrapkit.odata`: OData 2, 3 and 4 JSON: system query options, ``$filter``
+  literals and expressions, pages in any JSON shape and error payloads.
+* :mod:`wrapkit.ckan`: CKAN's Action API and DataStore: action URLs, the
+  answer envelope, search parameters, SQL quoting and typed DataStore frames.
+* :mod:`wrapkit.opendatasoft`: Opendatasoft's Explore API v2.1: endpoint URLs,
+  records and exports parameters, ODSQL quoting, paging and typed frames.
+
+The SDMX and platform modules send no request; a wrapper fetches the answers
+with :mod:`wrapkit.http`.
 """
 
 from __future__ import annotations

@@ -60,3 +60,27 @@ API reference
 
 .. automodule:: wrapkit.sdmx
    :members:
+
+``wrapkit.statsuite``
+---------------------
+
+.. automodule:: wrapkit.statsuite
+   :members:
+
+``wrapkit.odata``
+-----------------
+
+.. automodule:: wrapkit.odata
+   :members:
+
+``wrapkit.ckan``
+----------------
+
+.. automodule:: wrapkit.ckan
+   :members:
+
+``wrapkit.opendatasoft``
+------------------------
+
+.. automodule:: wrapkit.opendatasoft
+   :members:
