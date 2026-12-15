@@ -35,7 +35,8 @@ def frame_format(path: str | Path) -> FrameFormat:
 
     Returns:
         FrameFormat: ``excel`` for ``.xlsx``/``.xls``, ``parquet`` for
-        ``.parquet``, ``json`` for ``.json``, otherwise ``csv``.
+        ``.parquet``, ``json`` for ``.json``, otherwise ``csv``. A ``.xls``
+        name is still refused when written (see :func:`write_frame`).
     """
     suffix = Path(path).suffix.lower()
     if suffix in {".xlsx", ".xls"}:
@@ -61,9 +62,20 @@ def write_frame(
 
     Returns:
         Path: The path written.
+
+    Raises:
+        ValueError: For Excel output to a ``.xls`` name. The file would be
+            written as ``.xlsx`` (the only Excel format openpyxl writes), and
+            Excel warns about such a file when it is opened.
     """
     path = Path(path)
     kind = fmt or frame_format(path)
+    if kind == "excel" and path.suffix.lower() == ".xls":
+        msg = (
+            f"Cannot write {path.name}: Excel output is written in the .xlsx "
+            "format; use a .xlsx file name."
+        )
+        raise ValueError(msg)
     if kind == "excel":
         out = frame.copy()
         for col in out.columns:

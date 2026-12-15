@@ -6,8 +6,13 @@ The modules, each importable on its own:
 * :mod:`wrapkit.log`: package logger, CLI log handlers, secret redaction.
 * :mod:`wrapkit.cache`: the ``DEFAULT_CACHE_DIR`` sentinel and an on-disk JSON
   cache whose file names never contain a secret.
-* :mod:`wrapkit.http`: retries with backoff and ``Retry-After``, a request-rate
-  throttle (sync and async), the User-Agent pattern.
+* :mod:`wrapkit.http`: retries with backoff and ``Retry-After`` for any
+  method, a request-rate throttle (sync and async), urllib3 adapter retries
+  through the same throttle, the User-Agent pattern.
+* :mod:`wrapkit.client`: ``BaseClient`` and ``AsyncBaseClient``, the session,
+  key, throttle, cache and request plumbing of a wrapper client.
+* :mod:`wrapkit.testing`: pytest fixtures and fakes for wrapper test suites
+  (needs pytest; never imported by wrapkit itself).
 * :mod:`wrapkit.frames`: the tidy output shape, polars conversion, period
   start/end parsing.
 * :mod:`wrapkit.incremental`: new/revised-row selection and upserts for

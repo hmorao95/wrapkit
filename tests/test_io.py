@@ -84,3 +84,11 @@ def test_write_explicit_format(tmp_path: Path) -> None:
     """An explicit format overrides the extension."""
     path = io.write_frame(_frame(), tmp_path / "a.dat", "json")
     assert json.loads(path.read_text("utf-8"))[1]["value"] == 2.0
+
+
+@pytest.mark.parametrize("name", ["a.xls", "A.XLS"])
+def test_write_frame_refuses_xls(tmp_path: Path, name: str) -> None:
+    """Excel output to a ``.xls`` name is refused, and nothing is written."""
+    with pytest.raises(ValueError, match=r"\.xlsx"):
+        io.write_frame(pd.DataFrame({"a": [1]}), tmp_path / name)
+    assert not (tmp_path / name).exists()
