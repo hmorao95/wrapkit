@@ -31,6 +31,8 @@ dependencies = [
 
 [project.optional-dependencies]
 polars = ["polars>=1.0"]
+# wrapkit.testing (fixtures and fakes for the wrappers' test suites).
+testing = ["pytest>=8.1"]
 
 [project.urls]
 Homepage = "https://github.com/hmorao95/wrapkit"

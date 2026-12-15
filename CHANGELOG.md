@@ -12,6 +12,43 @@ All notable changes to this project are documented here. The format follows
   usage, the wrapper layout, the list of wrappers, the API reference and this
   changelog. A Docs workflow builds it on every push and pull request, with
   warnings as errors, and publishes it to GitHub Pages from `main`.
+- `wrapkit.client`: `BaseClient` and `AsyncBaseClient`, the client plumbing
+  the 57 wrappers each wrote by hand. A subclass declares its distribution,
+  project URL, rate limit, retry policy, logger, error class and key variables
+  as class attributes, and gets: session ownership (`close`, `with`, only a
+  session it created is closed); a User-Agent from the installed version, sent
+  per request, so a caller's session gets it too; the throttle; an API key
+  from the argument or the environment, registered with a `RedactFilter`,
+  hidden in `repr` and masked in transport errors; an opt-in disk cache for
+  GET; and `_send`, `_json` and an overridable `_check` that raises the error
+  class with the service's message. `retries="session"` serves clients whose
+  session retries through a urllib3 adapter. `error_text` and `is_challenge`
+  are usable on their own. Wrappers adopt it one by one; nothing changes for
+  wrappers that do not.
+- `wrapkit.testing`: pytest fixtures and fakes for wrapper test suites, loaded
+  with `pytest_plugins = ["wrapkit.testing"]` (the new `testing` extra installs
+  pytest): fresh throttle state, recorded sleeps with a clock that advances,
+  an isolated home folder, CLI logger resets, and `FakeResponse` /
+  `FakeSession`. Test suites patched wrapkit's private names
+  (`wrapkit.http._SHARED`, `wrapkit.http.time`) to do this, which tied 48
+  suites to wrapkit's internals.
+- `wrapkit.http`:
+  - `request_with_retries` and `arequest_with_retries`, the retry loop for any
+    HTTP method; `get_with_retries` and `aget_with_retries` now call them, with
+    the same behaviour and log lines. Wrappers that POST had copied the loop.
+  - `RetryPolicy.default_retry_after`, the wait for a retryable status that
+    came without a usable `Retry-After` (off by default).
+  - `Retry-After` values with a unit word (`30 sec`, `5s`, `10 seconds`) are
+    read as seconds; they were ignored.
+  - `ThrottledRetry` and `adapter_session`, for clients whose `requests`
+    session retries through a urllib3 adapter: the retries follow a
+    `RetryPolicy` and wait through a wrapkit `Throttle`.
+
+### Fixed
+
+- `write_frame` refuses Excel output to a `.xls` name with a `ValueError`.
+  Since 0.4.1 it wrote an `.xlsx` workbook under that name, which Excel warns
+  about when the file is opened; before 0.4.1, pandas refused the name.
 
 ### Changed
 

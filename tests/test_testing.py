@@ -1,0 +1,355 @@
+"""Tests for :mod:`wrapkit.testing` (its fixtures run here as a wrapper uses them)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - runs this Python with a fixed argv
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import requests
+from requests.adapters import HTTPAdapter
+
+from wrapkit import http
+from wrapkit.testing import (
+    FakeResponse,
+    FakeSession,
+    reset_cli_logger,
+    reset_throttles,
+)
+
+pytest_plugins = ["wrapkit.testing", "pytester"]
+
+
+def test_importing_wrapkit_does_not_import_pytest() -> None:
+    """Only wrapkit.testing needs pytest; the runtime modules never load it."""
+    code = (
+        "import sys\n"
+        "import wrapkit, wrapkit.cache, wrapkit.cli, wrapkit.http, wrapkit.log\n"
+        "print('pytest' in sys.modules)\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {**os.environ, "PYTHONPATH": src}
+    out = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed argv, no shell
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    assert out.stdout.strip() == "False"
+
+
+# --------------------------------------------------------------------------- #
+# Throttle state
+# --------------------------------------------------------------------------- #
+
+
+def test_reset_throttles_forgets_shared_history() -> None:
+    """A throttle built after the reset does not wait on an earlier request."""
+    http.Throttle(1.0, key="reset.example").wait()
+    assert "reset.example" in http._SHARED
+    reset_throttles()
+    assert http._SHARED == {}
+
+
+def test_fresh_throttles_keeps_ledgers_under_tmp_path(
+    wrapkit_fresh_throttles: None, tmp_path: Path
+) -> None:
+    """Default ledgers go to tmp_path; an explicit ledger_dir is kept."""
+    assert http._SHARED == {}
+    limit = http.RateLimit(per_day=5)
+    http.Throttle(limit=limit, key="ledger.example").wait()
+    assert json.loads((tmp_path / "rate_limits" / "ledger.example.json").read_text())
+    own = tmp_path / "own"
+    assert http._ledger_path("k", own) == own / "k.json"
+    assert http._ledger_path(None, None) is None
+
+
+# --------------------------------------------------------------------------- #
+# Sleeps and the clock
+# --------------------------------------------------------------------------- #
+
+
+def test_sleeps_make_retry_loop_instant(wrapkit_sleeps: list[float]) -> None:
+    """A real retry loop records exact, jitter-free waits and never sleeps."""
+    session = FakeSession(FakeResponse(503), FakeResponse(500), FakeResponse(200))
+    started = time.perf_counter()
+    resp = http.get_with_retries(session, "https://example.test/data")
+    assert resp.status_code == 200
+    assert wrapkit_sleeps == [1.0, 2.0]
+    assert time.perf_counter() - started < 1.0
+
+
+def _patched_time() -> Any:
+    """
+    Return what :mod:`wrapkit.http` currently uses as its ``time`` module.
+
+    Returns:
+        Any: The module, or the stand-in ``wrapkit_sleeps`` put there.
+    """
+    return vars(http)["time"]
+
+
+def test_sleeps_move_the_throttle_clock(wrapkit_sleeps: list[float]) -> None:
+    """A throttle waits exactly its interval, and the clock moves by the wait."""
+    clock = _patched_time()
+    before = clock.monotonic(), clock.time()
+    throttle = http.Throttle(0.5)
+    for _ in range(3):
+        throttle.wait()
+    assert wrapkit_sleeps == [2.0, 2.0]
+    assert clock.monotonic() == before[0] + 4.0
+    assert clock.time() == before[1] + 4.0
+    # Everything else in the module is the real one.
+    assert clock.perf_counter is time.perf_counter
+
+
+def test_sleeps_ignore_negative_waits(wrapkit_sleeps: list[float]) -> None:
+    """A negative sleep is recorded but does not move the clock back."""
+    clock = _patched_time()
+    before = clock.monotonic()
+    clock.sleep(-1.0)
+    assert wrapkit_sleeps == [-1.0]
+    assert clock.monotonic() == before
+
+
+def test_sleeps_async(wrapkit_sleeps: list[float]) -> None:
+    """Async retries and throttles record their waits too."""
+    answers = [httpx.Response(429, headers={"Retry-After": "7"}), httpx.Response(200)]
+    throttle = http.AsyncThrottle(0.5)
+
+    async def _run() -> list[int]:
+        """Retry once, then take the throttle's next turn."""
+        transport = httpx.MockTransport(lambda _request: answers.pop(0))
+        async with httpx.AsyncClient(transport=transport) as client:
+            first = await http.aget_with_retries(
+                client, "https://example.test/", throttle=throttle
+            )
+            await throttle.await_turn()
+        return [first.status_code]
+
+    assert asyncio.run(_run()) == [200]
+    # The retry waits out Retry-After; the next turn waits the rest of 2 s.
+    assert wrapkit_sleeps == [7.0, 2.0]
+
+
+def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
+    """
+    Run a small suite set up the way a wrapper's conftest uses the module.
+
+    The conftest imports names before ``pytest_plugins`` loads the module
+    (no rewrite warning, even with warnings as errors) and builds the CLI
+    logger fixture; a ``live`` test keeps the real clock, sleeps and jitter.
+    """
+    pytester.makeini(
+        "[pytest]\nfilterwarnings =\n    error\n"
+        "markers =\n    live: hits the real API\n"
+    )
+    pytester.makeconftest(
+        """
+        from wrapkit.testing import cli_logger_fixture
+
+        pytest_plugins = ["wrapkit.testing"]
+
+        _reset_cli_logger = cli_logger_fixture("demo_cli")
+        """
+    )
+    pytester.makepyfile(
+        """
+        import logging
+        import time
+
+        import pytest
+
+        from wrapkit import http
+        from wrapkit.log import CLI_HANDLER_FLAG
+
+
+        @pytest.mark.live
+        def test_live(wrapkit_sleeps):
+            assert http.time is time
+            assert wrapkit_sleeps == []
+
+
+        def test_offline(wrapkit_sleeps):
+            assert http.time is not time
+            assert http._jitter() == 1.0
+
+
+        def test_cli_run_adds_handler():
+            handler = logging.NullHandler()
+            setattr(handler, CLI_HANDLER_FLAG, True)
+            logging.getLogger("demo_cli").addHandler(handler)
+            logging.getLogger("demo_cli").setLevel(logging.DEBUG)
+
+
+        def test_cli_logger_was_reset():
+            assert logging.getLogger("demo_cli").handlers == []
+            assert logging.getLogger("demo_cli").level == logging.NOTSET
+        """
+    )
+    result = pytester.runpytest_inprocess("-p", "no:cov", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=4)
+
+
+# --------------------------------------------------------------------------- #
+# CLI logger and home
+# --------------------------------------------------------------------------- #
+
+
+def _add_handlers(logger: logging.Logger, flag: str) -> logging.Handler:
+    """
+    Attach a flagged handler and a plain one, as a CLI run would.
+
+    Args:
+        logger (logging.Logger): The logger.
+        flag (str): The flag attribute to set on the first handler.
+
+    Returns:
+        logging.Handler: The plain handler, which must survive a reset.
+    """
+    flagged = logging.StreamHandler()
+    setattr(flagged, flag, True)
+    plain = logging.NullHandler()
+    logger.addHandler(flagged)
+    logger.addHandler(plain)
+    logger.setLevel(logging.DEBUG)
+    return plain
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+def test_reset_cli_logger(by_name: bool) -> None:
+    """Flagged handlers go, others stay, and the level is reset."""
+    logger = logging.getLogger("wrapkit_testing_demo")
+    plain = _add_handlers(logger, "_custom_flag")
+    reset_cli_logger(logger.name if by_name else logger, "_custom_flag")
+    assert logger.handlers == [plain]
+    assert logger.level == logging.NOTSET
+    logger.removeHandler(plain)
+
+
+def test_isolated_home(isolated_home: Path, tmp_path: Path) -> None:
+    """``~`` resolves to an empty directory under tmp_path."""
+    assert isolated_home == tmp_path / "home"
+    assert list(isolated_home.iterdir()) == []
+    assert os.environ["HOME"] == os.environ["USERPROFILE"] == str(isolated_home)
+    assert Path("~").expanduser() == isolated_home
+
+
+# --------------------------------------------------------------------------- #
+# FakeResponse
+# --------------------------------------------------------------------------- #
+
+
+def test_fake_response_json() -> None:
+    """A JSON body decodes, with a JSON content type and the status phrase."""
+    resp = FakeResponse(json={"a": [1, 2]})
+    assert resp.json() == {"a": [1, 2]}
+    assert resp.ok
+    assert resp.reason == "OK"
+    assert resp.headers["content-type"] == "application/json"
+    assert resp.encoding == "utf-8"
+    assert FakeResponse(json=None).json() is None
+
+
+def test_fake_response_text_and_errors() -> None:
+    """A non-JSON body raises ValueError; an error status raises HTTPError."""
+    resp = FakeResponse(503, text="<html>Down</html>", headers={"Retry-After": "5"})
+    assert resp.text == "<html>Down</html>"
+    assert resp.content == b"<html>Down</html>"
+    assert resp.headers["retry-after"] == "5"
+    assert not resp.ok
+    with pytest.raises(ValueError, match="Expecting value"):
+        resp.json()
+    with pytest.raises(
+        requests.HTTPError, match="503 Server Error: Service Unavailable"
+    ):
+        resp.raise_for_status()
+
+
+def test_fake_response_content_reason_and_encoding() -> None:
+    """Raw bytes, an unknown status, a custom reason and URL are kept."""
+    resp = FakeResponse(299, content=b"\x00\x01", url="https://example.test/f")
+    assert resp.content == b"\x00\x01"
+    assert not resp.reason
+    assert resp.url == "https://example.test/f"
+    assert FakeResponse(404, reason="Nope").reason == "Nope"
+    assert FakeResponse().content == b""
+    latin = FakeResponse(text="é", encoding="latin-1")
+    assert latin.content == b"\xe9"
+    assert latin.text == "é"
+    assert FakeResponse(text="é", encoding=None).content == "é".encode()
+
+
+def test_fake_response_rejects_two_bodies() -> None:
+    """Only one of json, text and content may be given."""
+    with pytest.raises(ValueError, match="at most one"):
+        FakeResponse(json={}, text="x")
+
+
+# --------------------------------------------------------------------------- #
+# FakeSession
+# --------------------------------------------------------------------------- #
+
+
+def test_fake_session_answers_in_order_and_records() -> None:
+    """Positional answers are used once each; calls are recorded as given."""
+    first, second = FakeResponse(json=1), FakeResponse(json=2)
+    session = FakeSession(first, second, requests.ConnectionError("down"))
+    assert session.get("https://e.test/a", params={"q": "1"}) is first
+    assert session.post("https://e.test/b", {"k": "v"}, timeout=5) is second
+    with pytest.raises(requests.ConnectionError, match="down"):
+        session.request(b"put", b"https://e.test/c", None, "body")
+    assert session.calls == [
+        ("GET", "https://e.test/a", {"params": {"q": "1"}}),
+        ("POST", "https://e.test/b", {"timeout": 5, "data": {"k": "v"}}),
+        ("PUT", "https://e.test/c", {"params": None, "data": "body"}),
+    ]
+    with pytest.raises(
+        AssertionError, match=r"no answer left for HEAD https://e\.test/d"
+    ):
+        session.head("https://e.test/d")
+
+
+def test_fake_session_routes() -> None:
+    """Routes answer by URL substring: fixed answers repeat, lists run out."""
+    meta = FakeResponse(json={"name": "x"})
+    page1, page2, fallback = FakeResponse(json=1), FakeResponse(json=2), FakeResponse()
+    session = FakeSession(
+        fallback,
+        routes={"/meta": meta, "/data": [page1, page2], "/never": FakeResponse()},
+    )
+    assert session.get("https://e.test/meta") is meta
+    assert session.get("https://e.test/meta", {"p": 1}) is meta
+    assert session.get("https://e.test/data") is page1
+    assert session.get("https://e.test/data") is page2
+    assert session.get("https://e.test/data") is fallback
+    assert session.calls[1] == ("GET", "https://e.test/meta", {"params": {"p": 1}})
+
+
+def test_fake_session_send_headers_mount_close() -> None:
+    """send() is answered too; headers, mount and close act as a real session."""
+    session = FakeSession(FakeResponse(204), FakeResponse(200))
+    prepared = requests.Request("DELETE", "https://e.test/x").prepare()
+    assert session.send(prepared, timeout=3).status_code == 204
+    assert session.calls == [("DELETE", "https://e.test/x", {"timeout": 3})]
+    bare = requests.PreparedRequest()
+    assert session.send(bare).status_code == 200
+    assert session.calls[-1] == ("GET", "", {})
+    assert "python-requests" in str(session.headers["user-agent"])
+    adapter = HTTPAdapter()
+    session.mount("https://e.test/", adapter)
+    assert session.get_adapter("https://e.test/y") is adapter
+    assert not session.closed
+    with session:
+        pass
+    assert session.closed
+    assert isinstance(session, requests.Session)

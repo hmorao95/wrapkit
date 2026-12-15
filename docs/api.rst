@@ -19,6 +19,18 @@ API reference
 .. automodule:: wrapkit.http
    :members:
 
+``wrapkit.client``
+------------------
+
+.. automodule:: wrapkit.client
+   :members:
+
+``wrapkit.testing``
+-------------------
+
+.. automodule:: wrapkit.testing
+   :members:
+
 ``wrapkit.frames``
 ------------------
 
