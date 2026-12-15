@@ -17,9 +17,11 @@ Shared infrastructure for my data-API wrappers (`pyeia-client`, `entsoe-api`,
 carry its own copy of the same plumbing; `wrapkit` holds it once, so a fix lands
 in one place.
 
-It holds only generic, secret-free code. Endpoints, request building, parsing
-of a single source's formats and each wrapper's public API stay in the
-wrapper; parsing of a standard many sources share (SDMX) lives here.
+It holds only generic, secret-free code. Endpoints, parsing of a single
+source's formats and each wrapper's public API stay in the wrapper. What many
+sources share lives here: the SDMX standard, and the request building and
+answer parsing of the platforms they publish on (.Stat Suite, OData, CKAN,
+Opendatasoft), never the requests themselves.
 
 Documentation: <https://hmorao95.github.io/wrapkit/>
 
@@ -71,7 +73,18 @@ set in `.python-version` (uv downloads it if needed).
 | `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv` |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension) |
 | `wrapkit.cli` | `resolve_out`, `as_text`, `bind_bool_flags`, `literal_keeping_codes`, `set_parse_fns`, and `run` (short `Error: ...` line, masked by the logger's `RedactFilter`, and exit 1 for expected errors) |
-| `wrapkit.sdmx` | SDMX parsing without requests: period labels, `FlowRef` / `parse_flow` / `build_key`, SDMX-ML and SDMX-JSON structure messages (`parse_structure_xml` / `parse_structure_json`, with availability from the "actual" content constraint), SDMX-CSV 1.0 and 2.0 to a typed long frame (`typed_frame`, attribute rows spread over observations, deletions kept), and `to_tidy` / `to_wide`. Errors use the caller's exception class and name the service |
+| `wrapkit.sdmx` | SDMX parsing without requests: period labels, `FlowRef` / `parse_flow` / `build_key`, SDMX-ML and SDMX-JSON structure messages (`parse_structure_xml` / `parse_structure_json`, with availability from the "actual" content constraint), SDMX-CSV 1.0 and 2.0 to a typed long frame (`typed_frame`, attribute rows spread over observations, deletions kept), and `to_tidy` / `to_wide` |
+| `wrapkit.statsuite` | Requests to SDMX REST services on the .Stat Suite NSI web service (OECD, ABS, Istat), built on `wrapkit.sdmx`: checked data, structure, dataflow-list and `availableconstraint` URLs (`data_url`, `structure_url`, `dataflows_url`, `availability_url`), checked query parameters (`data_params`, `structure_params`, `availability_params`), the `Accept` headers, the 404 `NoRecordsFound` ("no data") and 413 ("too large") answers (`answer_text`, `no_data`, `too_large`, `error_text`), and the actual content constraint in force (`current_constraint_json`) |
+| `wrapkit.odata` | OData 2, 3 and 4 JSON without requests: system query options as (name, value) pairs (`query`, `next_page` for `$top`/`$skip` paging), `$filter` building with literals quoted for the version and property paths checked (`literal`, `path`, `compare`, `one_of`, `contains`, `all_of` / `any_of`), one page in any JSON shape (`parse_page`: rows, next link, count), rows without metadata (`strip_metadata`, `to_frame`) and error payloads (`error_message`) |
+| `wrapkit.ckan` | CKAN Action API and DataStore without requests: `action_url`, `unwrap` (the `success`/`result`/`error` envelope), `package_search_params` / `datastore_params` (limits checked against `MAX_ROWS` / `MAX_LIMIT`), `page_offsets`, `sql_literal` / `sql_identifier` (PostgreSQL quoting for `datastore_search_sql`), `packages_frame` / `resources_frame`, and `parse_datastore` (a `DatastorePage` with a frame typed from the declared field types, the total, the next link and SQL truncation) |
+| `wrapkit.opendatasoft` | Opendatasoft Explore API v2.1 portals without requests: catalog, dataset, records and exports URLs, `records_params` / `export_params` from a `Query` (checked against the documented limits), ODSQL quoting (`field`, `literal`, `date_range`), records paging within the 10,000-row window (`pages`, `needs_export`), and parsers of records, catalog pages, JSON exports (typed by `field_types`) and error payloads (`raise_for_error`) |
+
+The SDMX and platform modules (`sdmx`, `statsuite`, `odata`, `ckan`,
+`opendatasoft`) send no request: a wrapper builds the URL and parameters with
+them, fetches the answer with `wrapkit.http` and hands it back to be parsed.
+They know no service's address, quote every value that goes into a URL or a
+query language, so a user's input cannot change a query, and raise errors with
+the wrapper's own exception class, naming its service.
 
 <!-- docs-modules-end -->
 

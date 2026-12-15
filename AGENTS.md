@@ -7,8 +7,9 @@ Instructions for AI coding agents working in this repository.
 `wrapkit` is the shared infrastructure of the data-API wrappers in
 `github.com/hmorao95` (logging and redaction, disk cache, retries and throttle,
 tidy frames, incremental updates, file output, python-fire helpers, SDMX
-parsing). The wrappers depend on its PyPI release by minor range
-(`wrapkit>=0.5,<0.6`). The repository is public: it must only hold
+parsing, and request building and parsing for the .Stat Suite, OData, CKAN
+and Opendatasoft platforms). The wrappers depend on its PyPI release by minor
+range (`wrapkit>=0.5,<0.6`). The repository is public: it must only hold
 generic code, never a key, token, endpoint secret or anything specific to one
 data source.
 

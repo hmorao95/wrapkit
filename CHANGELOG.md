@@ -43,6 +43,34 @@ All notable changes to this project are documented here. The format follows
   - `ThrottledRetry` and `adapter_session`, for clients whose `requests`
     session retries through a urllib3 adapter: the retries follow a
     `RetryPolicy` and wait through a wrapkit `Throttle`.
+- Four modules for the data platforms many sources publish on. Like
+  `wrapkit.sdmx`, they send no request: they build URLs and query parameters,
+  quote every value that goes into a URL or a query language so a user's input
+  cannot change a query, and parse the answers into pandas frames, raising
+  errors with the caller's exception class.
+  - `wrapkit.statsuite`: SDMX REST services on the .Stat Suite NSI web service
+    (OECD, ABS, Istat). Data, structure, dataflow-list and `availableconstraint`
+    URLs; checked data, structure and availability parameters (`format` asks
+    for SDMX-CSV with labels); `Accept` headers; a 404 `NoRecordsFound` read as
+    "no data" and a 413 as "too large"; and the actual content constraint in
+    force (`current_constraint_json`).
+  - `wrapkit.odata`: OData 2, 3 and 4 JSON. System query options (`query`,
+    `next_page`); `$filter` literals per version and checked property paths
+    (`literal`, `path`, `compare`, `one_of`, `contains`, `all_of`, `any_of`);
+    pages in the v4, v3 JSON light and v2/v3 verbose shapes (`parse_page`);
+    `strip_metadata`, `to_frame` and `error_message`.
+  - `wrapkit.ckan`: CKAN's Action API and DataStore. `action_url`, `unwrap`,
+    `package_search_params` and `datastore_params` (checked against `MAX_ROWS`
+    and `MAX_LIMIT`), `page_offsets`, PostgreSQL quoting for
+    `datastore_search_sql` (`sql_literal`, `sql_identifier`), `packages_frame`,
+    `resources_frame`, and `parse_datastore`, which types the columns from
+    their declared types.
+  - `wrapkit.opendatasoft`: Opendatasoft's Explore API v2.1. Catalog, dataset,
+    records and exports URLs; `records_params` and `export_params` from a
+    `Query`, checked against the documented limits; ODSQL quoting (`field`,
+    `literal`, `date_range`); paging within the records endpoint's
+    10,000-row window (`pages`, `needs_export`); and parsers of records,
+    catalog pages, JSON exports and error payloads.
 
 ### Fixed
 
