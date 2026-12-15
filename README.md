@@ -181,7 +181,8 @@ wrapkit itself is a single package, `src/wrapkit/`, with one module per area
 
 These are the 57 wrappers. All but `worldbank-commodities-client` depend
 on wrapkit, and that one follows the same layout. The linked ones are
-public; the others are private repositories for now.
+public, each with a documentation site; the others are private repositories
+for now.
 
 ### Energy
 
@@ -191,7 +192,7 @@ public; the others are private repositories for now.
 - `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
-- [`pyeia-client`](https://github.com/hmorao95/pyeia-client): U.S. Energy Information Administration, API v2
+- [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/)): U.S. Energy Information Administration, API v2
 - `pyelexon-client`: Elexon Insights Solution (GB electricity)
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
@@ -204,18 +205,18 @@ public; the others are private repositories for now.
 ### Official statistics
 
 - `cbs-odata-client`: CBS StatLine (Statistics Netherlands)
-- [`cso-client`](https://github.com/hmorao95/cso-client): CSO PxStat (Central Statistics Office Ireland)
+- [`cso-client`](https://github.com/hmorao95/cso-client) ([docs](https://hmorao95.github.io/cso-client/)): CSO PxStat (Central Statistics Office Ireland)
 - `datagovsg-client`: data.gov.sg (Singapore)
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
-- [`dst-client`](https://github.com/hmorao95/dst-client): StatBank (Statistics Denmark)
-- [`eurostat-client`](https://github.com/hmorao95/eurostat-client): Eurostat
-- [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client): Local Data Bank, BDL (Statistics Poland)
-- [`ine-es-client`](https://github.com/hmorao95/ine-es-client): INE JSON API (Statistics Spain)
+- [`dst-client`](https://github.com/hmorao95/dst-client) ([docs](https://hmorao95.github.io/dst-client/)): StatBank (Statistics Denmark)
+- [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/)): Eurostat
+- [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client) ([docs](https://hmorao95.github.io/gus-bdl-client/)): Local Data Bank, BDL (Statistics Poland)
+- [`ine-es-client`](https://github.com/hmorao95/ine-es-client) ([docs](https://hmorao95.github.io/ine-es-client/)): INE JSON API (Statistics Spain)
 - `ine-pt-client`: Statistics Portugal
-- [`insee-client`](https://github.com/hmorao95/insee-client): INSEE BDM macro-economic series, SDMX (France)
-- [`istat-client`](https://github.com/hmorao95/istat-client): IstatData, SDMX (Italy)
+- [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
+- [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/)): IstatData, SDMX (Italy)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
-- [`pxweb-client`](https://github.com/hmorao95/pxweb-client): PxWeb databases, with presets for the Nordic statistics offices
+- [`pxweb-client`](https://github.com/hmorao95/pxweb-client) ([docs](https://hmorao95.github.io/pxweb-client/)): PxWeb databases, with presets for the Nordic statistics offices
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
@@ -225,17 +226,17 @@ public; the others are private repositories for now.
 
 ### Central banks and markets
 
-- [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client): Banca d'Italia statistical database (BDS)
-- [`bde-client`](https://github.com/hmorao95/bde-client): Banco de España statistics
-- [`bpstat-client`](https://github.com/hmorao95/bpstat-client): Banco de Portugal BPstat
-- [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client): Deutsche Bundesbank time-series database, SDMX
-- [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client): Norges Bank open data, SDMX
+- [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client) ([docs](https://hmorao95.github.io/bancaditalia-client/)): Banca d'Italia statistical database (BDS)
+- [`bde-client`](https://github.com/hmorao95/bde-client) ([docs](https://hmorao95.github.io/bde-client/)): Banco de España statistics
+- [`bpstat-client`](https://github.com/hmorao95/bpstat-client) ([docs](https://hmorao95.github.io/bpstat-client/)): Banco de Portugal BPstat
+- [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
+- [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/)): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
 - `pycftc-client`: CFTC Commitments of Traders
-- [`pyecb-client`](https://github.com/hmorao95/pyecb-client): ECB Data Portal
-- [`pyfred-client`](https://github.com/hmorao95/pyfred-client): FRED and ALFRED (St. Louis Fed)
-- [`riksbank-client`](https://github.com/hmorao95/riksbank-client): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
-- [`snb-client`](https://github.com/hmorao95/snb-client): Swiss National Bank data portal
+- [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/)): ECB Data Portal
+- [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
+- [`riksbank-client`](https://github.com/hmorao95/riksbank-client) ([docs](https://hmorao95.github.io/riksbank-client/)): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
+- [`snb-client`](https://github.com/hmorao95/snb-client) ([docs](https://hmorao95.github.io/snb-client/)): Swiss National Bank data portal
 
 ### Trade, commodities and transport
 
@@ -247,7 +248,7 @@ public; the others are private repositories for now.
 - `unctadstat-client`: UNCTADstat
 - `usda-grain-freight-api`: USDA AgTransport grain freight rates
 - `wits-api`: World Bank WITS (tariffs)
-- [`worldbank-commodities-client`](https://github.com/hmorao95/worldbank-commodities-client): World Bank Commodity Price Data (the Pink Sheet)
+- [`worldbank-commodities-client`](https://github.com/hmorao95/worldbank-commodities-client) ([docs](https://hmorao95.github.io/worldbank-commodities-client/)): World Bank Commodity Price Data (the Pink Sheet)
 
 ### Agriculture
 
@@ -257,7 +258,7 @@ public; the others are private repositories for now.
 
 ### Web archives
 
-- [`arquivo-client`](https://github.com/hmorao95/arquivo-client): Arquivo.pt, the Portuguese web archive
+- [`arquivo-client`](https://github.com/hmorao95/arquivo-client) ([docs](https://hmorao95.github.io/arquivo-client/)): Arquivo.pt, the Portuguese web archive
 
 <!-- docs-wrappers-end -->
 

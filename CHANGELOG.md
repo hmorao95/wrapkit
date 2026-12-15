@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- README: each public wrapper in the list links to its documentation site.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added
