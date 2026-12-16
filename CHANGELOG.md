@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
 Moving three wrappers onto `BaseClient` (a JSON-RPC client with no key, a POST
 client with a streamed download, and a client with a key sent in a header)
 showed that each still had to override private methods to keep its own
@@ -499,7 +501,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/hmorao95/wrapkit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hmorao95/wrapkit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hmorao95/wrapkit/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/hmorao95/wrapkit/compare/v0.4.0...v0.4.1
