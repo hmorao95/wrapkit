@@ -9,7 +9,9 @@ client is built (never at import, so a changed home directory is honoured).
 A :class:`DiskCache` stores one JSON file per request. The file name is a
 SHA-256 digest of the endpoint and the sorted request parameters with the secret
 ones left out, so a key never reaches a file name and two callers with
-different keys share one cached answer.
+different keys share one cached answer. A caller that keys its entries
+another way (a POST body, say) passes its own ``key`` to :meth:`DiskCache.get`
+and :meth:`DiskCache.put`; :func:`cache_key` gives the default one.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import enum
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -33,6 +36,7 @@ __all__ = [
     "CacheDir",
     "DefaultCacheDir",
     "DiskCache",
+    "cache_key",
     "cache_path",
     "resolve_cache_dir",
 ]
@@ -66,6 +70,9 @@ DEFAULT_CACHE_DIR = DefaultCacheDir.DEFAULT_CACHE_DIR
 #: What a ``cache_dir`` argument accepts.
 CacheDir = str | Path | DefaultCacheDir | None
 
+# What a cache key may look like: it becomes a file name in the directory.
+_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}")
+
 
 def resolve_cache_dir(value: CacheDir, package: str) -> Path | None:
     """
@@ -85,6 +92,58 @@ def resolve_cache_dir(value: CacheDir, package: str) -> Path | None:
     if isinstance(value, DefaultCacheDir):
         return Path.home() / ".cache" / package
     return Path(value) if value else None
+
+
+def cache_key(
+    endpoint: str,
+    params: Iterable[tuple[str, Any]] | None,
+    *,
+    hidden: Iterable[str] = (),
+) -> str:
+    """
+    Return the default key of a request: a SHA-256 digest, in hex.
+
+    The digest covers the endpoint and the sorted request parameters, with the
+    secret ones left out.
+
+    Args:
+        endpoint (str): The path or URL being requested.
+        params (Iterable[tuple[str, Any]] | None): Request parameters as
+            (name, value) pairs.
+        hidden (Iterable[str]): Names of secret parameters, left out of the
+            digest so a key never influences (or reaches) the file name.
+
+    Returns:
+        str: The key, 64 hex digits.
+    """
+    skip = set(hidden)
+    signature = sorted((str(k), str(v)) for k, v in params or () if k not in skip)
+    blob = json.dumps([endpoint, signature], separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _checked_key(key: str) -> str:
+    """
+    Return a caller's cache key once it is known to be a safe file name.
+
+    Args:
+        key (str): The key.
+
+    Returns:
+        str: The same key.
+
+    Raises:
+        ValueError: If the key is empty, longer than 200 characters, starts
+            with a dot or holds anything but ASCII letters, digits, ``.``,
+            ``_`` and ``-`` (it could then leave the cache directory).
+    """
+    if not _KEY_PATTERN.fullmatch(key):
+        msg = (
+            "A cache key must be 1 to 200 ASCII letters, digits, '.', '_' or '-',"
+            f" not starting with '.'; got {key!r}."
+        )
+        raise ValueError(msg)
+    return key
 
 
 def cache_path(
@@ -108,15 +167,12 @@ def cache_path(
         suffix (str): File-name extension.
 
     Returns:
-        Path | None: The cache file path, or ``None`` if caching is disabled.
+        Path | None: The cache file path (named by :func:`cache_key`), or
+        ``None`` if caching is disabled.
     """
     if not cache_dir:
         return None
-    skip = set(hidden)
-    signature = sorted((str(k), str(v)) for k, v in params or () if k not in skip)
-    blob = json.dumps([endpoint, signature], separators=(",", ":"))
-    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
-    return cache_dir / f"{digest}{suffix}"
+    return cache_dir / f"{cache_key(endpoint, params, hidden=hidden)}{suffix}"
 
 
 class DiskCache:
@@ -154,8 +210,25 @@ class DiskCache:
         if directory:
             directory.mkdir(parents=True, exist_ok=True)
 
+    def key(self, endpoint: str, params: Sequence[tuple[str, Any]] | None) -> str:
+        """
+        Return the default key of a request (see :func:`cache_key`).
+
+        Args:
+            endpoint (str): The path or URL being requested.
+            params (Sequence[tuple[str, Any]] | None): Request parameters.
+
+        Returns:
+            str: The key, with this cache's secret parameters left out.
+        """
+        return cache_key(endpoint, params, hidden=self.hidden)
+
     def path(
-        self, endpoint: str, params: Sequence[tuple[str, Any]] | None
+        self,
+        endpoint: str,
+        params: Sequence[tuple[str, Any]] | None,
+        *,
+        key: str | None = None,
     ) -> Path | None:
         """
         Return the cache file for a request (see :func:`cache_path`).
@@ -163,21 +236,38 @@ class DiskCache:
         Args:
             endpoint (str): The path or URL being requested.
             params (Sequence[tuple[str, Any]] | None): Request parameters.
+            key (str | None): The entry's key, which names the file; the
+                default key of ``endpoint`` and ``params`` when ``None``.
 
         Returns:
             Path | None: The cache file, or ``None`` if caching is disabled.
-        """
-        return cache_path(self.directory, endpoint, params, hidden=self.hidden)
+
+        Raises:
+            ValueError: If ``key`` is not a safe file name (ASCII letters,
+                digits, ``.``, ``_`` and ``-``, not starting with a dot, at
+                most 200 characters).
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _checked_key
+        if key is None:
+            return cache_path(self.directory, endpoint, params, hidden=self.hidden)
+        name = _checked_key(key)
+        return self.directory / f"{name}.json" if self.directory else None
 
     def get(
-        self, endpoint: str, params: Sequence[tuple[str, Any]] | None
+        self,
+        endpoint: str,
+        params: Sequence[tuple[str, Any]] | None,
+        *,
+        key: str | None = None,
     ) -> tuple[bool, Any]:
         """
         Look up a fresh cached answer.
 
         Args:
-            endpoint (str): The path or URL being requested.
+            endpoint (str): The path or URL being requested, also named in
+                the DEBUG lines.
             params (Sequence[tuple[str, Any]] | None): Request parameters.
+            key (str | None): The entry's key (see :meth:`path`); the default
+                key of ``endpoint`` and ``params`` when ``None``.
 
         Returns:
             tuple[bool, Any]: ``(True, payload)`` on a fresh hit, otherwise
@@ -187,7 +277,7 @@ class DiskCache:
             directory), which is never followed or opened. An entry whose file
             time is ahead of the clock is expired.
         """
-        file = self.path(endpoint, params)
+        file = self.path(endpoint, params, key=key)
         if file is None:
             return False, None
         try:
@@ -220,7 +310,12 @@ class DiskCache:
         return True, payload
 
     def put(
-        self, endpoint: str, params: Sequence[tuple[str, Any]] | None, payload: object
+        self,
+        endpoint: str,
+        params: Sequence[tuple[str, Any]] | None,
+        payload: object,
+        *,
+        key: str | None = None,
     ) -> None:
         """
         Store an answer (a no-op when caching is off).
@@ -236,8 +331,10 @@ class DiskCache:
             endpoint (str): The path or URL that was requested.
             params (Sequence[tuple[str, Any]] | None): Request parameters.
             payload (object): A JSON-serialisable answer.
+            key (str | None): The entry's key (see :meth:`path`); the default
+                key of ``endpoint`` and ``params`` when ``None``.
         """
-        file = self.path(endpoint, params)
+        file = self.path(endpoint, params, key=key)
         if file is None:
             return
         # Encode first: an answer JSON cannot encode raises before any file

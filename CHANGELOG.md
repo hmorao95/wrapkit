@@ -6,9 +6,69 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Moving three wrappers onto `BaseClient` (a JSON-RPC client with no key, a POST
+client with a streamed download, and a client with a key sent in a header)
+showed that each still had to override private methods to keep its own
+behaviour. These hooks and settings let such a client declare it instead.
+
+### Added
+
+- `BaseClient` / `AsyncBaseClient` settings:
+  - `key_header`: send the API key in this request header (the key is still
+    registered with the `RedactFilter` and masked in logs and errors).
+  - `force_user_agent`: send the client's User-Agent even when the caller's
+    session has its own (by default the caller's is kept, as in 0.6).
+- `BaseClient` / `AsyncBaseClient` hooks, each documented with when to
+  override it:
+  - `_rate_limit`: the `RateLimit` for this instance. The API key is resolved
+    before the throttle is built, so a client can pick a different limit when
+    it has a key; `requests_per_second` is checked against that limit.
+  - `_repr_fields`: the fields `repr` shows.
+  - `_cache_key` and `_cacheable`: the cache key of a request, and whether an
+    answer that passed `_check` is stored (to skip empty answers, say).
+  - `_announce` is now a documented hook and receives the request body.
+- `_send` options:
+  - `throttle`: the throttle for this one request, for APIs that serve
+    methods with different limits from one URL.
+  - `log_label`: the name in the request log line; `label` still names the
+    retry and answer lines.
+  - `stream` (sync only): passes `stream=True` to requests, for downloads
+    read in chunks; it cannot be combined with `cache`.
+- `wrapkit.cache.cache_key`, `DiskCache.key`, and a `key=` argument on
+  `DiskCache.path`, `get` and `put` for callers that build their own keys
+  (checked so a key cannot leave the cache folder).
+- Docstrings (`#:`) on the client settings attributes, so they read sensibly
+  on a wrapper's API page.
+
 ### Changed
 
 - README: each public wrapper in the list links to its documentation site.
+- `cache=True` now caches any HTTP method, keyed by method, URL, parameters
+  and body. In 0.6 it was ignored for anything but GET. GET keys are the same
+  as in 0.6, so existing caches still hit.
+- **Breaking** (for `BaseClient` subclasses):
+  - `_json` is renamed `_decode_json`, with no alias. The short name clashed
+    with helpers the wrappers already have.
+  - `_check`, `_decode_json` and `_cacheable` take `requests.Response` on
+    `BaseClient` and `httpx.Response` on `AsyncBaseClient`, so a sync client
+    needs no httpx import or cast.
+  - `_announce` overrides must accept the new `body` argument.
+- `repr` shows `api_key=` only for clients that declare a key (`key_env`,
+  `key_params` or `key_header`).
+- Headers passed to `_send` replace the client's own whatever their case; a
+  lowercase `user-agent` used to be sent next to the client's.
+- `request_with_retries` closes a streamed answer it discards before a retry,
+  so its connection is not held until garbage collection.
+
+### Fixed
+
+- The client cache no longer stores `Set-Cookie` or `Set-Cookie2` response
+  headers, and drops them from entries written by 0.6, so session cookies are
+  not kept on disk.
+- The client cache stored each answer's URL as sent, so a key sent as a query
+  parameter (`key_params`) was written to disk. The stored URL now leaves the
+  key parameters out. Entries written by 0.6 keep theirs until they expire or
+  the cache folder is cleared.
 
 ## [0.6.0] - 2026-12-15
 
