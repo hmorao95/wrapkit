@@ -1004,3 +1004,24 @@ def test_throttled_retry_sleep_waits_on_the_throttle(sleeps: list[float]) -> Non
     assert waits == ["wait"]
     http.ThrottledRetry.from_policy().sleep()
     assert waits == ["wait"]
+
+
+class _ClosingResp(_Resp):
+    """A :class:`_Resp` that records whether it was closed."""
+
+    closed = False
+
+    def close(self) -> None:
+        """Record the close."""
+        self.closed = True
+
+
+def test_streamed_answer_is_closed_before_a_retry(sleeps: list[float]) -> None:
+    """A streamed answer that is retried is closed; the one returned stays open."""
+    first, last = _ClosingResp(503), _ClosingResp(200)
+    session: Any = _Session([first, last])
+    resp = http.request_with_retries(session, "GET", "u", policy=EXACT, stream=True)
+    assert resp.status_code == 200
+    assert first.closed
+    assert not last.closed
+    assert session.calls[0] == ("u", {"stream": True})

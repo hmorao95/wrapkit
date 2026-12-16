@@ -823,6 +823,9 @@ def request_with_retries(
             if pause is None:
                 return resp
             reason, wait = f"HTTP {resp.status_code}", pause
+            if kwargs.get("stream"):
+                # A streamed answer holds its connection until read or closed.
+                resp.close()
         attempt += 1
         _log_retry(logger, verb, name, wait, attempt, attempts, reason)
         time.sleep(wait)

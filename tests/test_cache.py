@@ -323,3 +323,33 @@ def test_disk_cache_just_written_entry_is_a_hit(tmp_path: Path) -> None:
     for i in range(500):
         store.put("e", [("i", str(i))], i)
         assert store.get("e", [("i", str(i))]) == (True, i)
+
+
+def test_cache_key_names_the_default_file(tmp_path: Path) -> None:
+    """cache_key is the stem of cache_path's file, and pinned since 0.6."""
+    key = cache.cache_key("e", [("a", "1"), ("k", "s")], hidden=["k"])
+    assert key == "b05411dc85d4f235447dcdea082b070333f1c0a4fdb095e5a8af11ecd4d8eea3"
+    assert cache.cache_path(tmp_path, "e", [("a", 1)]) == tmp_path / f"{key}.json"
+    store = cache.DiskCache(tmp_path, 60.0, hidden=["k"])
+    assert store.key("e", [("k", "x"), ("a", "1")]) == key
+
+
+def test_disk_cache_with_a_given_key(tmp_path: Path) -> None:
+    """A caller's key names the entry instead of the endpoint and parameters."""
+    store = cache.DiskCache(tmp_path, 60.0)
+    store.put("e", [], {"a": 1}, key="post-abc_1.0")
+    assert (tmp_path / "post-abc_1.0.json").is_file()
+    assert store.get("other", [("x", "y")], key="post-abc_1.0") == (True, {"a": 1})
+    assert store.get("e", []) == (False, None)
+    assert cache.DiskCache(None, 60.0).path("e", [], key="abc") is None
+
+
+@pytest.mark.parametrize("key", ["", "../up", ".hidden", "a/b", "a\\b", "é", "x" * 201])
+def test_disk_cache_refuses_unsafe_keys(tmp_path: Path, key: str) -> None:
+    """A key that is not a plain file name is refused before any file is touched."""
+    store = cache.DiskCache(tmp_path, 60.0)
+    with pytest.raises(ValueError, match="cache key must be"):
+        store.put("e", [], {"a": 1}, key=key)
+    with pytest.raises(ValueError, match="cache key must be"):
+        store.get("e", [], key=key)
+    assert list(tmp_path.iterdir()) == []

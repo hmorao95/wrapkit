@@ -7,7 +7,7 @@ import io
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 
 import httpx
 import pytest
@@ -332,7 +332,7 @@ def test_send_logs_without_the_key(caplog: pytest.LogCaptureFixture) -> None:
         resp = client._send(
             "get", "series", params={"code": "X", "api_key": KEY}, label="series X"
         )
-    assert client._json(resp, "series X") == {"ok": True}
+    assert client._decode_json(resp, "series X") == {"ok": True}
     assert "GET series X code=X" in caplog.text
     assert KEY not in caplog.text
     method, url, kwargs = session.calls[0]
@@ -446,13 +446,13 @@ def test_error_status_raises_the_error_class() -> None:
 
 
 def test_json_rejects_non_json() -> None:
-    """_json raises the error class for an answer that is not JSON."""
+    """_decode_json raises the error class for an answer that is not JSON."""
     client = Example(session=_session(_resp(200, "<html>oops</html>")))
     resp = client._send("GET", "x")
     with pytest.raises(
         ExampleError, match="Answer for x is not JSON: <html>oops</html>"
     ):
-        client._json(resp, "x")
+        client._decode_json(resp, "x")
 
 
 def test_encoding_can_be_left_alone() -> None:
@@ -486,8 +486,6 @@ def test_cache_serves_get_answers(tmp_path: Path) -> None:
     session = _session(
         _resp(200, "é", headers={"Content-Type": "text/plain"}),
         _resp(200, "fresh"),
-        _resp(200, "posted"),
-        _resp(200, "posted"),
     )
     client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
     params = [("code", "X"), ("api_key", KEY)]
@@ -499,9 +497,7 @@ def test_cache_serves_get_answers(tmp_path: Path) -> None:
     assert second.url == "https://api.example.org/v1/x"
     assert len(session.calls) == 1
     assert client._send("GET", "x", params=params).text == "fresh"
-    client._send("POST", "x", cache=True)
-    client._send("POST", "x", cache=True)
-    assert len(session.calls) == 4
+    assert len(session.calls) == 2
     files = list(tmp_path.iterdir())
     assert len(files) == 1
     assert KEY not in files[0].read_text(encoding="utf-8")
@@ -640,7 +636,7 @@ def test_async_send_mirrors_the_sync_client(caplog: pytest.LogCaptureFixture) ->
                 resp = await client._send(
                     "GET", "series", params=[("api_key", KEY), ("q", "1")]
                 )
-            return client._json(resp, "series")
+            return client._decode_json(resp, "series")
 
     assert asyncio.run(_run()) == {"ok": 1}
     assert str(seen[0].url) == f"https://api.example.org/v1/series?api_key={KEY}&q=1"
@@ -747,3 +743,535 @@ def test_subclasses_share_one_filter_per_logger() -> None:
     assert _Probe._redact is Example._redact
     assert AsyncExample._redact is Example._redact
     assert wk.BaseClient._redact is not Example._redact
+
+
+# --------------------------------------------------------------------------- #
+# 0.7 hooks
+# --------------------------------------------------------------------------- #
+
+#: The cache key wrapkit 0.6 gave GET x?code=X (with the key left out).
+GET_KEY_06 = "ca8a4e5d776994bc83b6f2049495c367f4e47451b5475895fd12cc3ad8da66b1"
+
+
+class Keyless(wk.BaseClient):
+    """A client of an API without keys."""
+
+    default_base_url = "https://api.example.org/v1"
+    logger = package_logger(LOGGER)
+    error_class = ExampleError
+
+
+class HeaderKey(wk.BaseClient):
+    """Sends its optional key in a header."""
+
+    default_base_url = "https://api.example.org/v1"
+    logger = package_logger(LOGGER)
+    error_class = ExampleError
+    key_env: ClassVar[str | tuple[str, ...]] = "WK_TEST_KEY"
+    key_header = "X-ClientId"
+
+
+class AsyncHeaderKey(wk.AsyncBaseClient):
+    """The async twin of :class:`HeaderKey`."""
+
+    default_base_url = "https://api.example.org/v1"
+    logger = package_logger(LOGGER)
+    error_class = ExampleError
+    key_header = "X-ClientId"
+
+
+class Typed(wk.BaseClient):
+    """A sync subclass typed against requests alone: no httpx, no cast."""
+
+    default_base_url = "https://api.example.org/v1"
+    logger = package_logger(LOGGER)
+    error_class = ExampleError
+
+    @override
+    def _check(self, resp: requests.Response, label: str) -> None:
+        """
+        Raise for an answer that is not ok.
+
+        Args:
+            resp (requests.Response): The answer.
+            label (str): Name of the request.
+
+        Raises:
+            ExampleError: If the answer is not ok.
+        """
+        if not resp.ok:
+            msg = f"{label} failed: {resp.reason}"
+            raise ExampleError(msg)
+
+    @override
+    def _cacheable(self, resp: requests.Response) -> bool:
+        """
+        Keep ``null`` answers out of the cache.
+
+        Args:
+            resp (requests.Response): The answer.
+
+        Returns:
+            bool: Whether it is worth caching.
+        """
+        return resp.content != b"null"
+
+    def value(self, name: str) -> object:
+        """
+        Read one value.
+
+        Args:
+            name (str): The value's name.
+
+        Returns:
+            object: The value.
+        """
+        resp = self._send(
+            "GET", "values", params={"name": name}, label=name, cache=True
+        )
+        decoded: dict[str, object] | None = self._decode_json(resp, name)
+        return None if decoded is None else decoded["value"]
+
+
+class AsyncTyped(wk.AsyncBaseClient):
+    """An async subclass typed against httpx alone."""
+
+    error_class = ExampleError
+
+    @override
+    def _check(self, resp: httpx.Response, label: str) -> None:
+        """
+        Raise for an answer that is not a success.
+
+        Args:
+            resp (httpx.Response): The answer.
+            label (str): Name of the request.
+
+        Raises:
+            ExampleError: If the answer is not a success.
+        """
+        if not resp.is_success:
+            msg = f"{label} failed: {resp.reason_phrase}"
+            raise ExampleError(msg)
+
+
+def test_repr_with_and_without_a_key() -> None:
+    """The repr names the key state only for classes that declare a key."""
+    assert repr(Keyless()) == "Keyless(timeout=30.0)"
+    assert repr(Keyless(timeout=2.5)) == "Keyless(timeout=2.5)"
+    assert repr(HeaderKey(api_key=KEY)) == "HeaderKey(api_key=set, timeout=30.0)"
+    assert repr(AsyncHeaderKey()) == "AsyncHeaderKey(api_key=unset, timeout=30.0)"
+
+    class Lang(Keyless):
+        """Shows a setting of its own."""
+
+        def _repr_fields(self) -> dict[str, object]:
+            """
+            Add the language.
+
+            Returns:
+                dict[str, object]: The fields.
+            """
+            return {**super()._repr_fields(), "lang": "pt"}
+
+    assert repr(Lang()) == "Lang(timeout=30.0, lang='pt')"
+
+
+def test_force_user_agent() -> None:
+    """force_user_agent replaces a session's own agent; caller headers still win."""
+
+    class Forced(Example):
+        """Always sends its own User-Agent."""
+
+        force_user_agent = True
+
+    session = _session(_resp(), _resp(), agent="mine/1")
+    client = Forced(session=session)
+    client._send("GET", "x")
+    client._send("GET", "x", headers={"user-agent": "caller/3"})
+    assert session.calls[0][2]["headers"] == {"User-Agent": client.user_agent}
+    assert session.calls[1][2]["headers"] == {"user-agent": "caller/3"}
+    plain = _session(_resp(), agent="mine/1")
+    Example(session=plain)._send("GET", "x")
+    assert "headers" not in plain.calls[0][2]
+
+
+def test_typed_sync_subclass(tmp_path: Path) -> None:
+    """A subclass typed against requests checks, decodes and filters the cache."""
+    session = _session(
+        _resp(200, '{"value": 7}'),
+        _resp(200, "null"),
+        _resp(200, "null"),
+        _resp(404, reason="Not Found"),
+    )
+    client = Typed(session=session, cache_dir=tmp_path)
+    assert client.value("a") == 7
+    assert client.value("a") == 7  # cached
+    assert client.value("b") is None
+    assert client.value("b") is None  # null answers are not cached
+    assert len(session.calls) == 3
+    assert len(list(tmp_path.iterdir())) == 1
+    with pytest.raises(ExampleError, match="c failed: Not Found"):
+        client.value("c")
+    assert not hasattr(wk.BaseClient, "_json")
+
+
+def test_typed_async_subclass() -> None:
+    """An async subclass's _check takes an httpx answer."""
+    session, _ = _transport(httpx.Response(404))
+    client = AsyncTyped(session=session)
+    with pytest.raises(ExampleError, match="x failed: Not Found"):
+        asyncio.run(client._send("GET", "https://api.example.org/x", label="x"))
+
+
+def test_header_key_is_sent_and_masked(caplog: pytest.LogCaptureFixture) -> None:
+    """key_header carries the key; caller headers win; logs and errors mask it."""
+    body = json.dumps({"message": f"bad client id {KEY}"})
+    session = _session(_resp(200, "{}"), _resp(200, "{}"), _resp(403, body))
+    client = HeaderKey(session=session, api_key=KEY)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        client._send("GET", "x")
+        client._send("GET", "x", headers={"x-clientid": "other"})
+        with pytest.raises(ExampleError) as caught:
+            client._send("GET", "x")
+        client.logger.warning("key was %s", KEY)
+    assert session.calls[0][2]["headers"] == {
+        "User-Agent": client.user_agent,
+        "X-ClientId": KEY,
+    }
+    assert session.calls[1][2]["headers"] == {
+        "User-Agent": client.user_agent,
+        "x-clientid": "other",
+    }
+    assert str(caught.value) == "HTTP 403 for x: bad client id ***"
+    assert KEY not in caplog.text
+    assert "key was ***" in caplog.text
+    keyless = _session(_resp())
+    HeaderKey(session=keyless)._send("GET", "x")
+    assert keyless.calls[0][2]["headers"] == {"User-Agent": HeaderKey().user_agent}
+    mine = _session(_resp(), agent="mine/1")
+    HeaderKey(session=mine, api_key=KEY)._send("GET", "x")
+    assert mine.calls[0][2]["headers"] == {"X-ClientId": KEY}
+
+
+def test_async_header_key() -> None:
+    """The async client sends the key header too."""
+    session, seen = _transport(httpx.Response(200))
+    asyncio.run(AsyncHeaderKey(session=session, api_key=KEY)._send("GET", "x"))
+    assert seen[0].headers["X-ClientId"] == KEY
+
+
+class Tiered(Example):
+    """Has a higher limit, and its own budget, for callers with a key."""
+
+    def _rate_limit(self) -> http.RateLimit | None:
+        """
+        Choose the limit by the key.
+
+        Returns:
+            http.RateLimit | None: The limit.
+        """
+        rate = 5.0 if self._api_key else 1.0
+        return http.RateLimit(requests_per_second=rate)
+
+    def _throttle_key(self) -> str | None:
+        """
+        Keep keyed and anonymous callers apart.
+
+        Returns:
+            str | None: The throttle key.
+        """
+        return "tiered-key" if self._api_key else "tiered-anon"
+
+
+class AsyncTiered(AsyncExample):
+    """The async twin of :class:`Tiered`."""
+
+    def _rate_limit(self) -> http.RateLimit | None:
+        """
+        Choose the limit by the key.
+
+        Returns:
+            http.RateLimit | None: The limit.
+        """
+        return http.RateLimit(requests_per_second=5.0 if self._api_key else 1.0)
+
+
+def test_rate_limit_per_instance() -> None:
+    """_rate_limit and _throttle_key see the key; requests_per_second obeys it."""
+    keyed = Tiered(api_key=KEY)
+    anonymous = Tiered()
+    assert keyed._throttle.interval == 0.2
+    assert anonymous._throttle.interval == 1.0
+    assert keyed._throttle._state is http._SHARED["tiered-key"]
+    assert anonymous._throttle._state is http._SHARED["tiered-anon"]
+    assert Tiered(api_key=KEY, requests_per_second=2.0)._throttle.interval == 0.5
+    with pytest.raises(http.RateLimitError):
+        Tiered(requests_per_second=2.0)
+    assert AsyncTiered(api_key=KEY)._throttle.interval == 0.2
+    with pytest.raises(http.RateLimitError):
+        AsyncTiered(requests_per_second=2.0)
+
+
+class _CountingThrottle(http.AsyncThrottle):
+    """A throttle that counts its turns, sync and async."""
+
+    def __init__(self) -> None:
+        """Start with no turn."""
+        super().__init__(None)
+        self.turns = 0
+
+    def wait(self) -> None:
+        """Count a sync turn."""
+        self.turns += 1
+
+    async def await_turn(self) -> None:
+        """Count an async turn."""
+        self.turns += 1
+
+
+def test_per_request_throttle() -> None:
+    """A throttle passed to _send replaces _throttle_for's for that request."""
+    session = _session(_resp(), _resp())
+    own = _CountingThrottle()
+    default = _CountingThrottle()
+    client = Example(session=session, throttle=default)
+    client._send("GET", "x", throttle=own)
+    client._send("GET", "x")
+    assert (own.turns, default.turns) == (1, 1)
+    transport, _ = _transport(httpx.Response(200), httpx.Response(200))
+    other = _CountingThrottle()
+    async_default = _CountingThrottle()
+    async_client = AsyncExample(session=transport, throttle=async_default)
+
+    async def _run() -> None:
+        await async_client._send("GET", "x", throttle=other)
+        await async_client._send("GET", "x")
+
+    asyncio.run(_run())
+    assert (other.turns, async_default.turns) == (1, 1)
+
+
+def test_stream_passes_through_and_refuses_cache(tmp_path: Path) -> None:
+    """stream=True reaches requests, leaves the body unread and cannot cache."""
+    session = _session(_resp(200, b"chunk"), _resp(200), _resp(404, "gone"))
+    client = Example(session=session, cache_dir=tmp_path)
+    resp = client._send("GET", "file", stream=True)
+    assert session.calls[0][2]["stream"] is True
+    assert resp.__dict__["_content"] is False  # _check did not read the body
+    assert b"".join(resp.iter_content(2)) == b"chunk"
+    client._send("GET", "file")
+    assert "stream" not in session.calls[1][2]
+    with pytest.raises(ValueError, match="stream=True cannot be combined"):
+        client._send("GET", "file", stream=True, cache=True)
+    assert len(session.calls) == 2
+    with pytest.raises(ExampleError, match="HTTP 404 for file: gone"):
+        client._send("GET", "file", stream=True)
+
+
+def test_get_cache_keys_are_those_of_0_6(tmp_path: Path) -> None:
+    """A GET entry keeps the file name wrapkit 0.6 gave it."""
+    session = _session(_resp(200, "1"))
+    client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
+    url = "https://api.example.org/v1/x"
+    pairs = [("code", "X"), ("api_key", KEY)]
+    assert client._cache_key("GET", url, pairs, None) == GET_KEY_06
+    assert client._cache_key("GET", url, pairs, b"ignored") == GET_KEY_06
+    client._send("GET", "x", params=pairs, cache=True)
+    assert [f.name for f in tmp_path.iterdir()] == [f"{GET_KEY_06}.json"]
+
+
+def test_post_cache_is_keyed_by_the_body(tmp_path: Path) -> None:
+    """A POST is cached per method, URL, parameters and body, without the key."""
+    session = _session(*(_resp(200, str(n)) for n in range(6)))
+    client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
+    assert client._send("POST", "q", json={"a": 1, "b": 2}, cache=True).text == "0"
+    hit = client._send("POST", "q", json={"b": 2, "a": 1}, cache=True)
+    assert hit.text == "0"
+    keyed = client._send("POST", "q", json={"a": 1, "b": 2, "api_key": KEY}, cache=True)
+    assert keyed.text == "0"
+    assert client._send("POST", "q", json={"a": 2}, cache=True).text == "1"
+    assert client._send("PUT", "q", json={"a": 2}, cache=True).text == "2"
+    assert client._send("POST", "q", data="a=2", cache=True).text == "3"
+    assert client._send("POST", "q", data=b"a=2", cache=True).text == "4"
+    assert client._send("POST", "q", data=b"a=2", cache=True).text == "4"
+    assert client._send("POST", "q", cache=True).text == "5"
+    assert len(session.calls) == 6
+    assert all(KEY not in f.read_text("utf-8") for f in tmp_path.iterdir())
+    with pytest.raises(ValueError, match="got object"):
+        client._send("POST", "q", data=object(), cache=True)
+    assert len(session.calls) == 6
+
+
+def test_cache_key_hook_runs_only_with_a_cache(tmp_path: Path) -> None:
+    """_cache_key is not called without a cache; a key it returns is checked."""
+
+    class Unsafe(Example):
+        """Returns a key that would leave the directory."""
+
+        @override
+        def _cache_key(
+            self,
+            method: str,
+            url: str,
+            pairs: list[tuple[str, Any]],
+            body: object,
+        ) -> str:
+            """
+            Return a path.
+
+            Args:
+                method (str): Ignored.
+                url (str): Ignored.
+                pairs (list[tuple[str, Any]]): Ignored.
+                body (object): Ignored.
+
+            Returns:
+                str: A bad key.
+            """
+            del method, url, pairs, body
+            return "../escape"
+
+    assert Unsafe(session=_session(_resp()))._send("GET", "x", cache=True)
+    with pytest.raises(ValueError, match="cache key must be"):
+        Unsafe(session=_session(), cache_dir=tmp_path)._send("GET", "x", cache=True)
+
+
+def test_set_cookie_is_never_cached(tmp_path: Path) -> None:
+    """Set-Cookie headers are not stored, and are dropped from 0.6 entries."""
+    cookies = {"Set-Cookie": "s=1", "set-cookie2": "t=2", "X-A": "1"}
+    session = _session(_resp(200, "fresh", headers=cookies))
+    client = Example(session=session, cache_dir=tmp_path)
+    assert client._send("GET", "x", cache=True).headers["Set-Cookie"] == "s=1"
+    stored = next(tmp_path.iterdir()).read_text("utf-8")
+    assert "cookie" not in stored.lower()
+    again = client._send("GET", "x", cache=True)
+    assert dict(again.headers) == {"X-A": "1"}
+    assert client._cache is not None
+    old = {
+        "status": 200,
+        "headers": {"SET-COOKIE": "old=1", "Content-Type": "text/plain"},
+        "content": "b2xk",
+        "url": "https://api.example.org/v1/y",
+    }
+    client._cache.put("https://api.example.org/v1/y", [], old)
+    from_06 = client._send("GET", "y", cache=True)
+    assert from_06.text == "old"
+    assert dict(from_06.headers) == {"Content-Type": "text/plain"}
+    async_client = AsyncExample(session=_transport()[0], cache_dir=tmp_path)
+    async_old = asyncio.run(async_client._send("GET", "y", cache=True))
+    assert async_old.text == "old"
+    assert "set-cookie" not in async_old.headers
+
+
+def test_cached_url_drops_the_key_parameter(tmp_path: Path) -> None:
+    """A key sent as a query parameter is not written to the cache with the URL."""
+    answer = _resp(200, "fresh")
+    answer.url = "https://api.example.org/v1/x?code=A&api_key=s3cret-key&lang=en"
+    session = _session(answer)
+    client = Example(session=session, cache_dir=tmp_path)
+    client._send("GET", "x", params=[("code", "A")], cache=True)
+    stored = next(tmp_path.iterdir()).read_text("utf-8")
+    assert "s3cret-key" not in stored
+    assert "code=A&lang=en" in stored
+    again = client._send("GET", "x", params=[("code", "A")], cache=True)
+    assert again.url == "https://api.example.org/v1/x?code=A&lang=en"
+
+
+def test_url_without_key_parameters_is_unchanged() -> None:
+    """A URL with none of the key parameters comes back as it was."""
+    url = "https://api.example.org/v1/x?a=1&b=%20"
+    assert wk._without_params(url, ("api_key",)) == url
+    assert wk._without_params(url, ()) == url
+
+
+def test_async_post_cache(tmp_path: Path) -> None:
+    """The async client caches POST answers by body and skips uncacheable ones."""
+
+    class Skips(AsyncExample):
+        """Keeps empty answers out of the cache."""
+
+        @override
+        def _cacheable(self, resp: httpx.Response) -> bool:
+            """
+            Refuse empty answers.
+
+            Args:
+                resp (httpx.Response): The answer.
+
+            Returns:
+                bool: Whether it has a body.
+            """
+            return bool(resp.content)
+
+    session, seen = _transport(
+        httpx.Response(200, content=b"1"),
+        httpx.Response(200, content=b""),
+        httpx.Response(200, content=b""),
+    )
+    client = Skips(session=session, cache_dir=tmp_path)
+
+    async def _run() -> list[httpx.Response]:
+        return [
+            await client._send("POST", "q", json={"a": 1}, cache=True),
+            await client._send("POST", "q", json={"a": 1}, cache=True),
+            await client._send("POST", "q", json={"a": 2}, cache=True),
+            await client._send("POST", "q", json={"a": 2}, cache=True),
+        ]
+
+    answers = asyncio.run(_run())
+    assert [r.text for r in answers] == ["1", "1", "", ""]
+    assert answers[1].request.method == "POST"
+    assert len(seen) == 3
+
+
+def test_log_label_and_announce_body(
+    caplog: pytest.LogCaptureFixture, fresh: list[float]
+) -> None:
+    """log_label names the request line; label the retry lines; the hook sees the body."""
+    bodies: list[object] = []
+
+    class Rpc(Example):
+        """Records the bodies it announces."""
+
+        def _announce(
+            self,
+            method: str,
+            label: str,
+            pairs: list[tuple[str, Any]],
+            body: object = None,
+        ) -> None:
+            """
+            Record the body, then log as usual.
+
+            Args:
+                method (str): The HTTP method.
+                label (str): Name of the request.
+                pairs (list[tuple[str, Any]]): Its parameters.
+                body (object): Its body.
+            """
+            bodies.append(body)
+            super()._announce(method, label, pairs, body)
+
+    session = _session(_resp(503), _resp(200), _resp(200))
+    client = Rpc(session=session)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        client._send(
+            "POST", "rpc", json={"m": "getData"}, label="rpc", log_label="rpc getData"
+        )
+        client._send("POST", "rpc", data=b"raw")
+    assert "POST rpc getData" in caplog.text
+    assert "Retrying POST rpc in" in caplog.text
+    assert "getData" not in caplog.text.split("Retrying", 1)[1]
+    assert bodies == [{"m": "getData"}, b"raw"]
+    assert fresh
+
+
+def test_async_log_label(caplog: pytest.LogCaptureFixture) -> None:
+    """The async client logs the request line under log_label."""
+    session, _ = _transport(httpx.Response(200))
+    client = AsyncExample(session=session)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        asyncio.run(client._send("GET", "x", log_label="the x"))
+    assert "GET the x" in caplog.text
+    assert "HTTP 200 for x" in caplog.text
