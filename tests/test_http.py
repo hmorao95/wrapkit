@@ -531,6 +531,114 @@ def test_ledger_default_dir_and_safe_name(monkeypatch: pytest.MonkeyPatch) -> No
     assert http._ledger_path(None, None) is None
 
 
+def test_endpoint_limit_defaults() -> None:
+    """An EndpointLimit derives its key, stands alone and matches by URL."""
+    limit = http.RateLimit(per_minute=6)
+    entry = http.EndpointLimit(limit)
+    assert (entry.limit, entry.key, entry.within, entry.match) == (
+        limit,
+        None,
+        False,
+        True,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(entry, "key", "x")  # ruff: ignore[set-attr-with-constant] - assigning the frozen field directly fails type checking
+
+
+def test_throttle_within_waits_on_its_own_budget_first(clock: dict[str, Any]) -> None:
+    """The inner wait comes first, so the outer slot is taken closest to the send."""
+    outer = http.Throttle(limit=http.RateLimit(per_minute=20), key="api")
+    inner = http.Throttle(
+        limit=http.RateLimit(per_minute=60), key="api/data", within=outer
+    )
+    assert inner.within is outer
+    assert http.Throttle(None).within is None
+    start = clock["t"]
+    inner.wait()
+    inner.wait()
+    # Inner: 1 s since its last request; outer: the 3 s gap less that second.
+    assert clock["sleeps"] == [1.0, 2.0]
+    assert inner._state.last == start + 1.0
+    assert outer._state.last == start + 3.0
+    outer.wait()  # the outer budget is shared with the API's other requests
+    assert clock["sleeps"] == [1.0, 2.0, 3.0]
+
+
+def test_throttle_within_without_a_budget_of_its_own(clock: dict[str, Any]) -> None:
+    """An inner throttle with no limit still waits on the outer one."""
+    outer = http.Throttle(limit=http.RateLimit(requests_per_second=0.5))
+    inner = http.Throttle(None, within=outer)
+    inner.wait()
+    inner.wait()
+    assert clock["sleeps"] == [2.0]
+
+
+def test_inner_quota_takes_no_outer_slot(clock: dict[str, Any], tmp_path: Any) -> None:
+    """A used-up inner quota raises before the outer throttle is touched."""
+    outer = http.Throttle(
+        limit=http.RateLimit(per_day=5), key="api", ledger_dir=tmp_path
+    )
+    inner = http.Throttle(
+        limit=http.RateLimit(per_day=1),
+        key="api/data",
+        within=outer,
+        ledger_dir=tmp_path,
+    )
+    inner.wait()
+    assert outer._ledger is not None
+    assert len(outer._ledger.times) == 1
+    last = outer._state.last
+    with pytest.raises(http.QuotaExhausted, match="quota of 1 requests"):
+        inner.wait()
+    assert len(outer._ledger.times) == 1
+    assert outer._state.last == last
+
+
+def test_outer_quota_takes_no_inner_slot(clock: dict[str, Any], tmp_path: Any) -> None:
+    """A used-up outer quota raises before the inner throttle counts a request."""
+    outer = http.Throttle(
+        limit=http.RateLimit(per_day=1), key="api", ledger_dir=tmp_path
+    )
+    middle = http.Throttle(None, within=outer)
+    inner = http.Throttle(
+        limit=http.RateLimit(per_day=5),
+        key="api/data",
+        within=middle,
+        ledger_dir=tmp_path,
+    )
+    inner.wait()
+    assert inner._ledger is not None
+    with pytest.raises(http.QuotaExhausted, match="quota of 1 requests"):
+        inner.wait()
+    assert len(inner._ledger.times) == 1
+
+
+def test_async_throttle_within(clock: dict[str, Any], tmp_path: Any) -> None:
+    """The async twin waits on its own budget, then on the outer one."""
+    outer = http.AsyncThrottle(
+        limit=http.RateLimit(per_minute=20, per_day=2), key="api", ledger_dir=tmp_path
+    )
+    inner = http.AsyncThrottle(
+        limit=http.RateLimit(per_minute=60, per_day=5),
+        key="api/data",
+        ledger_dir=tmp_path,
+        within=outer,
+    )
+    bare = http.AsyncThrottle(None, within=outer)
+    assert inner.within is outer
+
+    async def _run() -> None:
+        await inner.await_turn()
+        await inner.await_turn()
+        with pytest.raises(http.QuotaExhausted):
+            await bare.await_turn()
+
+    asyncio.run(_run())
+    assert clock["sleeps"] == [1.0, 2.0]
+    assert inner._ledger is not None
+    assert len(inner._ledger.times) == 2
+
+
 def test_async_throttle_enforces_limit_and_quota(clock: dict[str, Any]) -> None:
     """The async twin keeps the spacing and the daily quota."""
     limit = http.RateLimit(requests_per_second=0.5, per_day=2)

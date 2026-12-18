@@ -25,13 +25,14 @@ through ``_send``, which takes care of:
 
 Where a wrapper differs, it overrides a documented hook rather than
 ``_send``: ``_check``, ``_decode_json``, ``_cacheable``, ``_cache_key``,
-``_announce``, ``_repr_fields``, ``_rate_limit``, ``_throttle_key``,
-``_throttle_for``, ``_resolve_key``, ``_retry_policy``, ``_retry_answer``,
-``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts``,
-``_attempt_guard``, ``_transport_error``, ``_key_header_for`` and
-``_user_agent`` (see :class:`BaseClient`). It may call the
-helpers ``_mask`` and ``_register_secret``, and read (never assign) these
-attributes, which keep their names and types across minor releases:
+``_announce``, ``_repr_fields``, ``_rate_limit``, ``_rate_limits``,
+``_throttle_key``, ``_throttle_for``, ``_resolve_key``, ``_retry_policy``,
+``_retry_answer``, ``_on_retry``, ``_on_give_up``, ``_on_answer``,
+``_no_attempts``, ``_attempt_guard``, ``_transport_error``,
+``_key_header_for`` and ``_user_agent`` (see :class:`BaseClient`). It may call
+the helpers ``_mask``, ``_register_secret`` and ``_endpoint_throttle``, and
+read (never assign) these attributes, which keep their names and types across
+minor releases:
 
 * ``_policy``: the :class:`~wrapkit.http.RetryPolicy` the client retries
   with (what ``_retry_policy`` returned, with the ``max_retries`` and
@@ -56,7 +57,20 @@ page. To leave them out, add this to the subclass's ``autoclass``::
         default_timeout, rate_limit, default_rate, throttle_key, retry_policy,
         logger, error_class, key_env, key_params, key_header, key_required,
         missing_key_message, response_encoding, default_cache_ttl,
-        force_user_agent, announce_each_attempt, default_connect_timeout
+        force_user_agent, announce_each_attempt, default_connect_timeout,
+        rate_limits
+
+Per-endpoint limits are declared in ``rate_limits``, a table of
+:class:`~wrapkit.http.EndpointLimit` (or bare
+:class:`~wrapkit.http.RateLimit`) by URL prefix, path or name; the default
+``_throttle_for`` picks the longest entry that matches a request, and
+``_send(throttle="name")`` picks one by name::
+
+    rate_limits = {
+        "https://files.example.org": RateLimit(per_minute=10),
+        "datasets/abc": EndpointLimit(RateLimit(per_minute=6), within=True),
+        "cube": EndpointLimit(RateLimit(requests_per_second=1), match=False),
+    }
 
 Example:
     >>> class ExampleClient(BaseClient):
@@ -84,6 +98,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from importlib import metadata
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -94,6 +109,7 @@ from requests.structures import CaseInsensitiveDict
 from wrapkit.cache import DiskCache, cache_key, resolve_cache_dir
 from wrapkit.http import (
     AsyncThrottle,
+    EndpointLimit,
     RetryPolicy,
     Throttle,
     arequest_with_retries,
@@ -430,6 +446,76 @@ class _Prepared:
     body: object = None
 
 
+@dataclasses.dataclass(frozen=True)
+class _Endpoint:
+    """
+    An entry of a client's ``rate_limits``, resolved at construction.
+
+    Attributes:
+        entry (EndpointLimit): The entry as declared.
+        key (str | None): The throttle key its budget is shared under.
+        prefix (str | None): The lower-case URL (or path) it matches, in the
+            form :func:`_match_form` gives; ``None`` when it is chosen by
+            name only.
+    """
+
+    entry: EndpointLimit
+    key: str | None
+    prefix: str | None
+
+
+def _is_absolute(path_or_url: str) -> bool:
+    """
+    Tell whether a path or URL is a full ``http`` or ``https`` URL.
+
+    Args:
+        path_or_url (str): A path or a URL.
+
+    Returns:
+        bool: ``True`` for a full URL, which ``_url`` keeps as it is.
+    """
+    return path_or_url.startswith(("http://", "https://"))
+
+
+def _match_form(url: str) -> str:
+    """
+    Return a URL in the form ``rate_limits`` entries are compared in.
+
+    Args:
+        url (str): A URL (or a path, when the client has no base URL).
+
+    Returns:
+        str: The URL without its query and fragment, lower case, without
+        leading or trailing slashes.
+    """
+    parts = urlsplit(url)
+    bare = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return bare.lower().strip("/")
+
+
+def _limit_key(name: str, stem: str | None) -> str | None:
+    """
+    Derive the throttle key of a ``rate_limits`` entry from its name.
+
+    Args:
+        name (str): The entry's name: a full URL, or a path or free name.
+        stem (str | None): The client's default throttle key.
+
+    Returns:
+        str | None: For a full URL, its host, followed by ``/`` and its path
+        when it has one; otherwise ``"<stem>/<name>"``, or ``None`` (a
+        budget of this client alone) when the client has no throttle key.
+    """
+    if _is_absolute(name):
+        parts = urlsplit(name)
+        host = parts.hostname or ""
+        path = parts.path.strip("/").lower()
+        return f"{host}/{path}" if path else host
+    if stem is None:
+        return None
+    return f"{stem}/{name.strip('/').lower()}"
+
+
 class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     """
     What both client classes share: settings, the key, logging and the cache.
@@ -463,6 +549,19 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: Key shared by every throttle of the provider; the base URL's host when
     #: ``None``. Override ``_throttle_key`` to choose one per instance.
     throttle_key: ClassVar[str | None] = None
+    #: Limits of single endpoints, each with a budget of its own, by name: a
+    #: URL prefix (``"https://files.example.org/"``), a path below the base
+    #: URL (``"datasets/abc"``) or, for an
+    #: :class:`~wrapkit.http.EndpointLimit` with ``match=False``, any name
+    #: (chosen with ``_send(throttle="name")``). A bare ``RateLimit`` means
+    #: ``EndpointLimit(limit)``. Requests matching no entry wait on the
+    #: default throttle. With ``retries="session"`` (or ``"adapter"``) the
+    #: urllib3 retries wait on the one throttle given to the adapter, so the
+    #: entries pace first attempts only. Override ``_rate_limits`` to choose
+    #: them per instance.
+    rate_limits: ClassVar[Mapping[str, RateLimit | EndpointLimit]] = MappingProxyType(
+        {}
+    )
     #: Retry rules; the ``max_retries`` option overrides their count.
     #: Override ``_retry_policy`` to choose them per instance.
     retry_policy: ClassVar[RetryPolicy] = RetryPolicy()
@@ -724,6 +823,120 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             str | None: ``throttle_key``, else the base URL's host.
         """
         return self.throttle_key or urlsplit(self.base_url).hostname
+
+    def _rate_limits(self) -> Mapping[str, RateLimit | EndpointLimit]:
+        """
+        Return the limits of single endpoints, by name.
+
+        Called once by the constructor, after the key is resolved and the
+        default throttle is built. Override when the table depends on the
+        instance, such as higher limits for callers with a key
+        (``self._api_key`` is set) or a route given to the wrapper's
+        constructor (set the attribute before calling ``super().__init__``).
+
+        Returns:
+            Mapping[str, RateLimit | EndpointLimit]: ``rate_limits``.
+        """
+        return self.rate_limits
+
+    def _configure_rate_limits(self, options: Mapping[str, Any]) -> None:
+        """
+        Resolve the ``rate_limits`` entries; their throttles are built later.
+
+        Entry names that are URLs or paths are joined to the base URL here,
+        once. Nothing is built, and ``_throttle_key`` is not called again,
+        when there is no entry.
+
+        Args:
+            options (Mapping[str, Any]): The constructor's keyword options,
+                for the caller's ``requests_per_second``.
+
+        Raises:
+            ValueError: If two entries share a throttle key but state
+                different limits.
+        """
+        self._endpoint_rate: float | None = (
+            options.get("requests_per_second") or self.default_rate
+        )
+        self._endpoints: dict[str, _Endpoint] = {}
+        self._endpoint_order: list[tuple[str, str]] = []
+        self._endpoint_throttles: dict[str, Throttle] = {}
+        table = self._rate_limits()
+        if not table:
+            return
+        stem = self._throttle_key()
+        seen: dict[str, tuple[str, RateLimit]] = {}
+        for name, value in table.items():
+            entry = value if isinstance(value, EndpointLimit) else EndpointLimit(value)
+            key = entry.key if entry.key is not None else _limit_key(name, stem)
+            if key is not None:
+                other, limit = seen.setdefault(key, (name, entry.limit))
+                if dataclasses.replace(limit, source="") != dataclasses.replace(
+                    entry.limit, source=""
+                ):
+                    msg = (
+                        f"rate_limits entries {other!r} and {name!r} share the "
+                        f"throttle key {key!r} but state different limits."
+                    )
+                    raise ValueError(msg)
+            prefix = _match_form(self._url(name)) if entry.match else None
+            self._endpoints[name] = _Endpoint(entry, key, prefix)
+            if prefix is not None:
+                self._endpoint_order.append((prefix, name))
+        # Longest first; on a tie the entry declared first wins.
+        self._endpoint_order.sort(key=lambda item: -len(item[0]))
+
+    def _endpoint_for(self, path_or_url: str) -> str | None:
+        """
+        Return the ``rate_limits`` entry a request's URL falls under.
+
+        The URL is joined to the base URL and compared without its query
+        and fragment, case-insensitively. The longest entry that is a prefix
+        of it ending at a boundary (the end, ``/``, ``?`` or ``#``) wins, so
+        ``"price"`` does not match ``"prices"`` and ``"datasets/abc"``
+        matches ``"datasets/abc/stream"``.
+
+        Args:
+            path_or_url (str): The request's path or URL.
+
+        Returns:
+            str | None: The entry's name, or ``None`` when none matches.
+        """
+        if not self._endpoint_order:
+            return None
+        url = _match_form(self._url(path_or_url))
+        for prefix, name in self._endpoint_order:
+            if url.startswith(prefix) and (
+                len(url) == len(prefix) or url[len(prefix)] in "/?#"
+            ):
+                return name
+        return None
+
+    def _endpoint_spec(self, name: str) -> tuple[_Endpoint, float | None]:
+        """
+        Return a ``rate_limits`` entry and the rate its throttle keeps.
+
+        Args:
+            name (str): The entry's name.
+
+        Returns:
+            tuple[_Endpoint, float | None]: The entry, and the caller's
+            ``requests_per_second`` when it is no faster than the entry's
+            limit (``None``, the limit's own rate, otherwise).
+
+        Raises:
+            KeyError: If there is no entry of that name; the message lists
+                the names there are.
+        """
+        spec = self._endpoints.get(name)
+        if spec is None:
+            known = ", ".join(repr(n) for n in self._endpoints) or "none"
+            msg = f"No rate_limits entry named {name!r}; the entries are: {known}."
+            raise KeyError(msg)
+        rate = self._endpoint_rate
+        if rate and 1.0 / rate >= spec.entry.limit.interval - 1e-9:
+            return spec, rate
+        return spec, None
 
     def _retry_options(self, policy: RetryPolicy) -> RetryPolicy:
         """
@@ -1281,13 +1494,15 @@ class BaseClient(_ClientCore[requests.Response]):
     Hooks a subclass may override, each documented where it is defined:
     ``_check`` and ``_decode_json`` (reading answers), ``_cacheable`` and
     ``_cache_key`` (the cache), ``_announce`` (the request log line),
-    ``_repr_fields`` (``repr``), ``_rate_limit``, ``_throttle_key`` and
-    ``_throttle_for`` (the throttle), ``_retry_policy``, ``_retry_answer``,
+    ``_repr_fields`` (``repr``), ``_rate_limit``, ``_rate_limits``,
+    ``_throttle_key`` and ``_throttle_for`` (the throttle), ``_retry_policy``,
+    ``_retry_answer``,
     ``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts`` and
     ``_attempt_guard`` (the retries), ``_transport_error`` (the error raised for a transport
     failure), ``_resolve_key`` and ``_key_header_for`` (the key) and
-    ``_user_agent`` (the User-Agent). Helpers it may call: ``_mask`` (mask the secrets in a text)
-    and ``_register_secret`` (mask one more secret).
+    ``_user_agent`` (the User-Agent). Helpers it may call: ``_mask`` (mask the secrets in a text),
+    ``_register_secret`` (mask one more secret) and ``_endpoint_throttle``
+    (the throttle of a ``rate_limits`` entry).
 
     Attributes:
         distribution (str): Distribution name, for the version and the
@@ -1303,6 +1518,8 @@ class BaseClient(_ClientCore[requests.Response]):
             none.
         throttle_key (str | None): Key shared by every throttle of the
             provider; the base URL's host when ``None``.
+        rate_limits (Mapping[str, RateLimit | EndpointLimit]): Limits of
+            single endpoints, by URL prefix, path or name.
         retry_policy (RetryPolicy): Retry rules.
         logger (logging.Logger): The package logger.
         error_class (type[Exception]): Raised for error answers.
@@ -1380,6 +1597,7 @@ class BaseClient(_ClientCore[requests.Response]):
             if throttle is None
             else throttle
         )
+        self._configure_rate_limits(options)
 
     @property
     def session(self) -> requests.Session:
@@ -1462,18 +1680,52 @@ class BaseClient(_ClientCore[requests.Response]):
         """
         Return the throttle a request waits on.
 
-        Override for per-endpoint limits; a ``throttle`` passed to
-        :meth:`_send` wins over it.
+        Picks the ``rate_limits`` entry the URL falls under (the longest
+        matching prefix, see ``rate_limits``). Override for limits a table
+        cannot express, such as paths to normalise first; call
+        :meth:`_endpoint_throttle` for a declared entry's throttle. A
+        ``throttle`` passed to :meth:`_send` wins over it.
 
         Args:
             path_or_url (str): The request's path or URL; a subclass with
                 per-endpoint limits picks its throttle by it.
 
         Returns:
-            Throttle: The client's throttle.
+            Throttle: The matching entry's throttle, else the client's.
         """
-        del path_or_url  # one throttle serves every endpoint
-        return self._throttle
+        name = self._endpoint_for(path_or_url)
+        return self._throttle if name is None else self._endpoint_throttle(name)
+
+    def _endpoint_throttle(self, name: str) -> Throttle:
+        """
+        Return the throttle of a ``rate_limits`` entry, built on first use.
+
+        The throttle keeps the entry's limit under its key, at the caller's
+        ``requests_per_second`` when that is slower than the limit (the
+        limit's own rate otherwise), and waits ``within`` the client's
+        default throttle when the entry says so. It is built once per
+        client.
+
+        Args:
+            name (str): The entry's name, as in ``rate_limits``.
+
+        Returns:
+            Throttle: The entry's throttle.
+
+        Raises:
+            KeyError: If there is no entry of that name.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        throttle = self._endpoint_throttles.get(name)
+        if throttle is None:
+            spec, rate = self._endpoint_spec(name)
+            throttle = self._endpoint_throttles[name] = Throttle(
+                rate,
+                self.logger,
+                limit=spec.entry.limit,
+                key=spec.key,
+                within=self._throttle if spec.entry.within else None,
+            )
+        return throttle
 
     def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
         self,
@@ -1487,7 +1739,7 @@ class BaseClient(_ClientCore[requests.Response]):
         label: str | None = None,
         cache: bool = False,
         stream: bool = False,
-        throttle: Throttle | None = None,
+        throttle: Throttle | str | None = None,
         log_label: str | None = None,
         allow_redirects: bool | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -1515,8 +1767,9 @@ class BaseClient(_ClientCore[requests.Response]):
                 body is read when the caller reads it (``iter_content``).
                 Close the answer when done. Cannot be combined with
                 ``cache``.
-            throttle (Throttle | None): The throttle this request waits on,
-                instead of ``_throttle_for``'s.
+            throttle (Throttle | str | None): The throttle this request waits
+                on, instead of ``_throttle_for``'s, or the name of the
+                ``rate_limits`` entry whose throttle it waits on.
             log_label (str | None): Secret-free name for the request log
                 line; ``label`` when ``None``.
             allow_redirects (bool | None): Passed to ``requests`` as
@@ -1538,6 +1791,7 @@ class BaseClient(_ClientCore[requests.Response]):
         Raises:
             ValueError: If ``stream`` and ``cache`` are both true, or a body
                 to cache is not bytes, str or JSON-serialisable.
+            KeyError: If ``throttle`` names no ``rate_limits`` entry.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
@@ -1551,6 +1805,8 @@ class BaseClient(_ClientCore[requests.Response]):
         if stream and cache:
             msg = "stream=True cannot be combined with cache=True."
             raise ValueError(msg)
+        if isinstance(throttle, str):
+            throttle = self._endpoint_throttle(throttle)
         policy = self._policy_for(retry_policy, path_or_url if label is None else label)
         prepared = self._prepare(
             method,
@@ -1739,6 +1995,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             if throttle is None
             else throttle
         )
+        self._configure_rate_limits(options)
 
     @property
     def session(self) -> httpx.AsyncClient:
@@ -1828,17 +2085,46 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         """
         Return the throttle a request waits on.
 
-        Override for per-endpoint limits; a ``throttle`` passed to
+        As for :meth:`BaseClient._throttle_for`: the matching ``rate_limits``
+        entry's throttle, else the client's; a ``throttle`` passed to
         :meth:`_send` wins over it.
 
         Args:
             path_or_url (str): The request's path or URL.
 
         Returns:
-            AsyncThrottle: The client's throttle.
+            AsyncThrottle: The matching entry's throttle, else the client's.
         """
-        del path_or_url  # one throttle serves every endpoint
-        return self._throttle
+        name = self._endpoint_for(path_or_url)
+        return self._throttle if name is None else self._endpoint_throttle(name)
+
+    def _endpoint_throttle(self, name: str) -> AsyncThrottle:
+        """
+        Return the throttle of a ``rate_limits`` entry, built on first use.
+
+        As for :meth:`BaseClient._endpoint_throttle`, an
+        :class:`~wrapkit.http.AsyncThrottle`.
+
+        Args:
+            name (str): The entry's name, as in ``rate_limits``.
+
+        Returns:
+            AsyncThrottle: The entry's throttle.
+
+        Raises:
+            KeyError: If there is no entry of that name.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        throttle = self._endpoint_throttles.get(name)
+        if not isinstance(throttle, AsyncThrottle):  # not built yet
+            spec, rate = self._endpoint_spec(name)
+            throttle = self._endpoint_throttles[name] = AsyncThrottle(
+                rate,
+                self.logger,
+                limit=spec.entry.limit,
+                key=spec.key,
+                within=self._throttle if spec.entry.within else None,
+            )
+        return throttle
 
     async def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
         self,
@@ -1851,7 +2137,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         headers: Mapping[str, str] | None = None,
         label: str | None = None,
         cache: bool = False,
-        throttle: AsyncThrottle | None = None,
+        throttle: AsyncThrottle | str | None = None,
         log_label: str | None = None,
         allow_redirects: bool | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -1870,8 +2156,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             label (str | None): Secret-free name of the request;
                 ``path_or_url`` when ``None``.
             cache (bool): Use the on-disk cache, if any (any method).
-            throttle (AsyncThrottle | None): The throttle this request waits
-                on, instead of ``_throttle_for``'s.
+            throttle (AsyncThrottle | str | None): The throttle this request
+                waits on, instead of ``_throttle_for``'s, or the name of the
+                ``rate_limits`` entry whose throttle it waits on.
             log_label (str | None): Secret-free name for the request log
                 line; ``label`` when ``None``.
             allow_redirects (bool | None): Passed to ``httpx`` as
@@ -1893,6 +2180,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         Raises:
             ValueError: If a body to cache is not bytes, str or
                 JSON-serialisable.
+            KeyError: If ``throttle`` names no ``rate_limits`` entry.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
@@ -1902,6 +2190,8 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 traceback. A subclass may raise another error instead
                 (``_transport_error``).
         """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
+        if isinstance(throttle, str):
+            throttle = self._endpoint_throttle(throttle)
         policy = self._policy_for(retry_policy, path_or_url if label is None else label)
         prepared = self._prepare(
             method,
