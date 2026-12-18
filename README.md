@@ -179,6 +179,100 @@ wrapkit itself is a single package, `src/wrapkit/`, with one module per area
 
 <!-- docs-layout-end -->
 
+## Shared workflows
+
+<!-- docs-workflows-start -->
+
+The wrapkit repository holds two reusable GitHub Actions workflows with the
+checks every wrapper runs, so the steps, and the Actions they pin, are kept in
+one place and each Actions update lands here once. A wrapper calls them from
+its own workflows. A private repository may call them too, because wrapkit is
+public.
+
+Pin the call to a commit, with the release tag in a comment, as with any
+action. `<sha>` is the commit the tag points to, which
+`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.9.0^{}'`
+prints; Dependabot's `github-actions` updates move the pin and the comment to
+later releases.
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.9.0
+    with:
+      python-versions: '["3.12", "3.13"]'
+```
+
+`wrapper-ci.yml` runs on Ubuntu with uv's cache: `uv sync --locked`, then each
+check as its own step (ruff check, ruff format, codespell, deptry,
+interrogate, mypy, ty, the layout check, pytest), with the commands and
+arguments of the wrappers' own `ci.yml`. It needs only `contents: read` and
+takes no secrets. A check that needs one, such as a live API test with a key,
+stays a job of its own next to the call.
+
+| Input | Type | Default | What it does |
+|---|---|---|---|
+| `python-versions` | string | `'["3.12"]'` | A JSON list of Python versions. The whole gate runs once on each, with `UV_PYTHON` set to it. |
+| `codespell-paths` | string | `"src tests docs README.md CHANGELOG.md"` | The paths codespell checks, separated by spaces. Those that don't exist are left out. |
+| `ty` | boolean | `true` | Run `uv run ty check`. |
+| `interrogate` | boolean | `true` | Run `uv run interrogate -c pyproject.toml src tests`. |
+| `layout-check` | boolean | `false` | Run `uv run python -m wrapkit.layout check`, which needs wrapkit 0.9 or later in the wrapper's lock file. |
+| `extras` | boolean | `false` | Add `--all-extras` to `uv sync`. |
+
+```yaml
+# .github/workflows/docs.yml
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.9.0
+    with:
+      deploy: true
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+```
+
+`wrapper-docs.yml` installs the `docs` dependency group and builds the Sphinx
+site with `sphinx-build -W --keep-going`, so a warning fails it. With `deploy`
+set, a push to the default branch of a public repository also publishes the
+site to GitHub Pages, in a separate job that alone gets the `pages` and
+`id-token` permissions; a pull request, another branch or a private
+repository only builds it. Give the calling job those two permissions even
+when `deploy` is off: GitHub checks the called jobs' permissions against the
+caller's when the run starts, whether or not the deploy job would run. The
+workflow never switches Pages on; that is done once in the repository's
+settings (Source: GitHub Actions).
+
+| Input | Type | Default | What it does |
+|---|---|---|---|
+| `deploy` | boolean | `false` | Publish to GitHub Pages on a push to the default branch of a public repository. |
+| `python-version` | string | `"3.12"` | The Python version the docs are built with. |
+
+<!-- docs-workflows-end -->
+
 ## Wrappers built on wrapkit
 
 <!-- docs-wrappers-start -->

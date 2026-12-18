@@ -74,6 +74,10 @@ those.
 - Behaviour is part of the contract: the wrappers' own test suites rely on it.
   Changing a default, a log line or an error message is a breaking change for
   them; note it in the changelog.
+- The same holds for the reusable workflows the wrappers call,
+  `.github/workflows/wrapper-ci.yml` and `wrapper-docs.yml`: their inputs and
+  defaults are an interface (`tests/test_workflows.py` pins them), and they
+  never take or read a secret.
 - Text the user sees in a wrapper (messages in Portuguese for ine-pt-api, for
   example) comes from the caller; wrapkit's own messages are English.
 - Tests never hit the network.

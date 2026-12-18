@@ -1,0 +1,132 @@
+name: Wrapper CI
+
+# The quality gate every wrapper runs, shared so that the steps, and the
+# Actions they pin, are kept here once. A wrapper calls it from its own CI
+# workflow (see "Shared workflows" in the README):
+#
+#   jobs:
+#     ci:
+#       uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # vX.Y.Z
+#
+# The inputs, their types and their defaults are part of wrapkit's contract
+# with the wrappers: tests/test_workflows.py checks them.
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        description: >-
+          JSON list of Python versions; the whole gate runs once on each,
+          with UV_PYTHON set to it.
+        type: string
+        default: '["3.12"]'
+      codespell-paths:
+        description: >-
+          Space-separated paths for codespell; those that don't exist in the
+          repository are left out.
+        type: string
+        default: "src tests docs README.md CHANGELOG.md"
+      ty:
+        description: Run the ty type checker.
+        type: boolean
+        default: true
+      interrogate:
+        description: Check docstring coverage with interrogate.
+        type: boolean
+        default: true
+      layout-check:
+        description: >-
+          Check the wrapper layout with `python -m wrapkit.layout check`
+          (needs wrapkit 0.9 or later in the wrapper's lock file).
+        type: boolean
+        default: false
+      extras:
+        description: Install every optional extra (uv sync --all-extras).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: quality (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.python-versions) }}
+    env:
+      # Every uv command in the job uses this Python. Without it, a plain
+      # `uv run` rebuilds .venv on the .python-version pin.
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      # Actions are pinned to a commit, not a tag: a tag can be moved to other
+      # code. Dependabot keeps the pins current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install "$UV_PYTHON"
+
+      # --locked fails when uv.lock no longer matches pyproject.toml, so the
+      # checks run on the committed lock file and never on one resolved here.
+      - name: Install dependencies
+        env:
+          EXTRAS: ${{ inputs.extras }}
+        run: |
+          if [ "$EXTRAS" = "true" ]; then
+            uv sync --locked --all-extras
+          else
+            uv sync --locked
+          fi
+
+      - name: Ruff lint
+        run: uv run ruff check --output-format=github .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Codespell
+        env:
+          CODESPELL_PATHS: ${{ inputs.codespell-paths }}
+        run: |
+          read -r -a requested <<< "$CODESPELL_PATHS"
+          paths=()
+          for path in "${requested[@]}"; do
+            if [ -e "$path" ]; then
+              paths+=("$path")
+            fi
+          done
+          if [ "${#paths[@]}" -eq 0 ]; then
+            echo "::error::None of the codespell-paths exist: $CODESPELL_PATHS"
+            exit 1
+          fi
+          echo "codespell ${paths[*]}"
+          uv run codespell "${paths[@]}"
+
+      - name: Deptry
+        run: uv run deptry src
+
+      - name: Docstring coverage (interrogate)
+        if: inputs.interrogate
+        run: uv run interrogate -c pyproject.toml src tests
+
+      - name: Type check (mypy)
+        run: uv run mypy
+
+      - name: Type check (ty)
+        if: inputs.ty
+        run: uv run ty check
+
+      - name: Wrapper layout (wrapkit.layout)
+        if: inputs.layout-check
+        run: uv run python -m wrapkit.layout check
+
+      - name: Tests
+        run: uv run pytest
