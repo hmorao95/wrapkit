@@ -673,9 +673,10 @@ def _is_absolute(path_or_url: str) -> bool:
         path_or_url (str): A path or a URL.
 
     Returns:
-        bool: ``True`` for a full URL, which ``_url`` keeps as it is.
+        bool: ``True`` for a full URL, which ``_url`` keeps as it is; the
+        scheme may be in any case.
     """
-    return path_or_url.startswith(("http://", "https://"))
+    return path_or_url[:8].lower().startswith(("http://", "https://"))
 
 
 def _match_form(url: str) -> str:
@@ -1077,7 +1078,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Returns:
             str: The URL to request.
         """
-        if path_or_url.startswith(("http://", "https://")) or not self.base_url:
+        if _is_absolute(path_or_url) or not self.base_url:
             return path_or_url
         if not path_or_url:
             return self.base_url

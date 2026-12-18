@@ -249,6 +249,8 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
   folder and key, or one with fields of the wrong type) is a miss, logged at
   DEBUG, and the next answer stored replaces it. It used to fail with
   `KeyError('status')` while the answer was rebuilt.
+- `_send` (and `_url`) keep a full URL whose scheme is not in lower case
+  (`HTTPS://...`) as it is, rather than joining it to the base URL.
 
 ## [0.8.0] - 2026-12-18
 

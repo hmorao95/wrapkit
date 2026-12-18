@@ -278,6 +278,8 @@ def test_url_joining() -> None:
     assert client._url("series") == "https://h.example/api/series"
     assert client._url("") == "https://h.example/api/"
     assert client._url("https://other.example/x") == "https://other.example/x"
+    assert client._url("HTTPS://Other.example/x") == "HTTPS://Other.example/x"
+    assert client._url("Http://other.example/x") == "Http://other.example/x"
 
     class NoBase(Example):
         """Has no base URL."""
@@ -3207,6 +3209,8 @@ def test_rate_limits_longest_prefix_at_a_boundary(
         "https://api.example.org/v2/price": None,
         f"{FILES}/a.csv": FILES,
         "https://FILES.example.org": FILES,
+        "HTTPS://Files.Example.org/a.csv": FILES,
+        "HTTPS://API.example.org/v1/price": "price",
         f"{FILES}/bulk/special": special,
         f"{FILES}/BULK/special/2024.zip?x=1": special,
         f"{FILES}/bulk/specials": FILES,

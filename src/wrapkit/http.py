@@ -503,8 +503,11 @@ class EndpointLimit:
             key and the path for a path below the base URL
             (``"api.example.org/datasets/abc"``), the host for a scheme and
             host (``"files.example.org"``), the host and the path for a
-            longer URL. Two entries with one key are one budget, so they
-            must state the same limit.
+            longer URL, all in lower case (give ``key`` to keep a mixed-case
+            key a wrapper used before). Two entries with one key are one
+            budget, so they must state the same limit. An entry's throttle
+            keeps no daily ledger on disk: a ``per_day`` limit is counted in
+            memory only.
         within (bool): Requests to the endpoint also count against the
             client's default throttle: they wait on the endpoint's budget
             first, then on the client's.
