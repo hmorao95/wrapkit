@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+### Changed
+
+- Every import line carries a comment saying what the module uses it for, and
+  every docstring's summary line starts with "This module", "This class",
+  "This method" or "This function". Only comments and docstrings change.
+
 ## [0.9.0] - 2026-12-18
 
 Wrappers that still kept their own retry loops, throttle tables or urllib3
@@ -845,7 +853,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/hmorao95/wrapkit/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hmorao95/wrapkit/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hmorao95/wrapkit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hmorao95/wrapkit/compare/v0.6.0...v0.7.0
