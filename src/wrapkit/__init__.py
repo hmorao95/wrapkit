@@ -31,6 +31,7 @@ The modules, each importable on its own:
   answer envelope, search parameters, SQL quoting and typed DataStore frames.
 * :mod:`wrapkit.opendatasoft`: Opendatasoft's Explore API v2.1: endpoint URLs,
   records and exports parameters, ODSQL quoting, paging and typed frames.
+* :mod:`wrapkit.layout`: the layout checker (``python -m wrapkit.layout check``).
 
 The SDMX and platform modules send no request; a wrapper fetches the answers
 with :mod:`wrapkit.http`.

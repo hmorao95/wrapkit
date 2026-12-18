@@ -61,7 +61,10 @@ html_theme_options = {
 
 def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # ruff: ignore[unused-function-argument] - Sphinx passes the app
     """
-    Put the rule and settings tables of ``wrapkit.layout`` on the layout page.
+    Replace the ``<!-- layout-reference -->`` marker on the ``layout`` page.
+
+    The marker becomes ``wrapkit.layout.reference_markdown()``: the rule
+    table and the ``[tool.wrapkit.layout]`` key table.
 
     Args:
         app (object): The Sphinx application.
@@ -76,7 +79,10 @@ def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # 
 
 def setup(app: Any) -> None:  # ruff: ignore[any-type] - Sphinx is only in the docs group
     """
-    Generate the layout page's reference tables from the rule table.
+    Connect ``_layout_reference`` to ``source-read``.
+
+    The layout page then gets its tables from ``wrapkit.layout.RULES`` and
+    ``CONFIG_KEYS``.
 
     Args:
         app (Any): The Sphinx application.

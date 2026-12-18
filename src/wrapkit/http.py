@@ -25,8 +25,9 @@ answer the status rules would return, such as an error reported inside a 200
 answer (``retry_answer``), can see every answer, retried ones included,
 to meter usage, say (``on_answer``), can log the request line before every
 attempt (``before_attempt``), can hold a lock or other context manager around
-each attempt's send but not its back-off (``attempt_guard``) and can report a ``Retry-After`` too long to wait
-out in its own words (``on_give_up``, which receives a :class:`GiveUpEvent`).
+each attempt's send but not its back-off (``attempt_guard``) and can report a
+``Retry-After`` too long to wait out in its own words (``on_give_up``, which
+receives a :class:`GiveUpEvent`).
 ``retry_answer`` may return an :class:`AnswerRetry` to start the attempt count
 afresh after its wait, as if the request were sent anew, and
 :attr:`RetryPolicy.answer_retries` gives the retries it asks for a budget of
@@ -505,9 +506,10 @@ class EndpointLimit:
             host (``"files.example.org"``), the host and the path for a
             longer URL, all in lower case (give ``key`` to keep a mixed-case
             key a wrapper used before). Two entries with one key are one
-            budget, so they must state the same limit. An entry's throttle
-            keeps no daily ledger on disk: a ``per_day`` limit is counted in
-            memory only.
+            budget, so they must state the same limit. An entry's throttle,
+            like the client's own, gets no ``ledger_dir``: a ``per_day``
+            count is kept on disk under the entry's key, in the default
+            ledger location (``~/.cache/wrapkit/rate_limits``).
         within (bool): Requests to the endpoint also count against the
             client's default throttle: they wait on the endpoint's budget
             first, then on the client's.
@@ -934,10 +936,11 @@ class GiveUpEvent:
     A ``Retry-After`` too long to wait out, as passed to ``on_give_up``.
 
     The retry functions build one when a server asks for a longer wait than
-    ``max_retry_after`` and return its answer at once. They build one for
-    the last attempt's answer too, with ``last`` set, though no retry was
-    left anyway: a caller that words its error for such an answer learns
-    of it there.
+    ``max_retry_after`` and return its answer at once. With
+    ``give_up_on_last``, they also build one for the last attempt's answer,
+    with ``last`` set, though no retry was left anyway: a caller that words
+    its error for such an answer learns of it there. Without it, no event is
+    built for the last attempt and that answer's headers are not read.
 
     Attributes:
         label (str): Secret-free name of the request.
@@ -2034,9 +2037,12 @@ class RedirectGate:
     ``requests`` follows redirects itself, outside urllib3's retries and
     outside a client's own throttle, so each redirect is one more request
     the provider counts. Added to ``session.hooks["response"]``, the gate
-    waits on ``throttle`` whenever an answer is a redirect that ``requests``
-    is about to follow (``response.is_redirect``); other answers pass at
-    once. :func:`gate_session` and :func:`adapter_session` add it.
+    waits on ``throttle`` whenever an answer is a redirect
+    (``response.is_redirect``), even one the caller does not follow:
+    ``requests`` runs response hooks before it looks at
+    ``allow_redirects``, so with ``allow_redirects=False`` a redirect answer
+    still takes a slot. Other answers pass at once. :func:`gate_session`
+    and :func:`adapter_session` add it.
 
     Attributes:
         throttle (Throttle): Waited on before each redirect.

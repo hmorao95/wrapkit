@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
+import io
 import json
 import logging
 import os
@@ -15,9 +17,11 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import httpx
 import pytest
 import requests
-from requests.adapters import HTTPAdapter
+from requests.adapters import HTTPAdapter, Retry
+from urllib3.response import HTTPResponse
 
 from wrapkit import http
+from wrapkit.client import BaseClient
 from wrapkit.testing import (
     FakeResponse,
     FakeSession,
@@ -366,11 +370,6 @@ def test_fake_session_send_headers_mount_close() -> None:
 
 def test_sleeps_cover_urllib3_retries(wrapkit_sleeps: list[float]) -> None:
     """urllib3's backoff and Retry-After waits land on the same fake clock."""
-    import email.utils
-    import io
-
-    from requests.adapters import Retry
-    from urllib3.response import HTTPResponse
 
     def _answer(status: int, retry_after: str | None = None) -> HTTPResponse:
         headers = {"Retry-After": retry_after} if retry_after else {}
@@ -395,8 +394,6 @@ def test_adapter_retry_example(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
     """The module docstring's example: exact waits of an adapter-mode client."""
-    from wrapkit.client import BaseClient
-
     server = wrapkit_http_server
     for status in (503, 503, 503, 200):
         server.reply(status)

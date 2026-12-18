@@ -2286,7 +2286,11 @@ def test_on_give_up_hook(caplog: pytest.LogCaptureFixture) -> None:
 def test_on_give_up_hook_on_the_last_attempt(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """On the last attempt the hook gets last=True; the default stays silent."""
+    """
+    With give_up_on_last, the hook gets last=True on the last attempt.
+
+    Without it (a 0.8 override) the hook is not called, and nothing is logged.
+    """
     long_wait = {"Retry-After": "300"}
     seen: list[http.GiveUpEvent] = []
 
@@ -2345,7 +2349,7 @@ class _Headerless:
 
 
 def test_last_answer_headers_are_not_read_without_a_hook() -> None:
-    """As in 0.8, a last retryable answer's headers are read only for an overriding hook."""
+    """As in 0.8, a last retryable answer's headers need give_up_on_last to be read."""
 
     class Lenient(Example):
         """Hands every answer back."""
@@ -2599,8 +2603,8 @@ def test_answer_retries_restart_and_announce(
     assert len(used_up.calls) == 3
 
 
-def test_announce_each_attempt_with_no_kinds(caplog: pytest.LogCaptureFixture) -> None:
-    """An empty frozenset announces once per _send, as False does."""
+def test_announce_retry_kinds_empty(caplog: pytest.LogCaptureFixture) -> None:
+    """An empty announce_retry_kinds announces once per _send, as the default does."""
 
     class Once(Example):
         """Names no retry kind."""

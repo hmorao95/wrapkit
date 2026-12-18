@@ -111,7 +111,7 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
     (`ValueError` at construction). Each entry's throttle is built on first
     use and kept for the client's life; the caller's `requests_per_second`
     still has to respect the default limit, and applies to an entry only
-    when it is slower than the entry's limit. With `retries="session"` the
+    when it is no faster than the entry's limit. With `retries="session"` the
     urllib3 retries wait on the adapter's one throttle, so entries pace
     first attempts only.
   - `_rate_limits()` client hook (returns `rate_limits`), called once at
