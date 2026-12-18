@@ -1,26 +1,26 @@
-"""Tests for :mod:`wrapkit.layout`, on small fake repositories in ``tmp_path``."""
+"""This module tests :mod:`wrapkit.layout`, on small fake repositories in ``tmp_path``."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import ast
-import json
-import re
-import runpy
-import shutil
-import subprocess  # ruff: ignore[suspicious-subprocess-import] - runs git init and add in tmp_path
-import sys
-import textwrap
-import warnings
-from pathlib import Path
-from typing import TYPE_CHECKING
+import ast  # For reading the checker's string constants and an import statement
+import json  # For reading the JSON output
+import re  # For the :exclude-members: line and the badge link patterns
+import runpy  # For running the module as ``python -m`` does
+import shutil  # For finding git, and hiding it
+import subprocess  # For running git init and add  # ruff: ignore[suspicious-subprocess-import] - runs git init and add in tmp_path
+import sys  # For the argv of the ``python -m`` run
+import textwrap  # For dedenting the configuration tables
+import warnings  # For silencing the RuntimeWarning of the re-run module
+from pathlib import Path  # For the fake repositories' paths
+from typing import TYPE_CHECKING  # For the type-checking-only imports
 
-import pytest
+import pytest  # For fixtures, parametrization and raises
 
-import wrapkit
-from wrapkit import client, layout
+import wrapkit  # For the running wrapkit's version
+from wrapkit import client, layout  # For the client classes and the checker under test
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping, Sequence  # For type hints
 
 #: A 40-hex commit SHA for pinned actions and hooks.
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -501,7 +501,7 @@ def build(
     root: Path, edits: Edits | None = None, *, base: Mapping[str, str] = BASE
 ) -> Path:
     """
-    Write the fake repository, changed by ``edits``.
+    This function writes the fake repository, changed by ``edits``.
 
     Args:
         root (Path): Where to write it.
@@ -534,7 +534,7 @@ def run(
     root: Path, edits: Edits | None = None, *, tag: str | None = None
 ) -> list[layout.Finding]:
     """
-    Build the fake repository and check it without git.
+    This function builds the fake repository and checks it without git.
 
     Args:
         root (Path): Where to write it.
@@ -549,7 +549,7 @@ def run(
 
 def rules(findings: Sequence[layout.Finding]) -> set[str]:
     """
-    Collect the rule IDs of some findings.
+    This function collects the rule IDs of some findings.
 
     Args:
         findings (Sequence[layout.Finding]): Findings.
@@ -562,7 +562,7 @@ def rules(findings: Sequence[layout.Finding]) -> set[str]:
 
 def git(root: Path, *args: str) -> None:
     """
-    Run git quietly in ``root``.
+    This function runs git quietly in ``root``.
 
     Args:
         root (Path): The repository.
@@ -580,7 +580,7 @@ def git(root: Path, *args: str) -> None:
 
 
 def test_settings_attributes_are_the_public_settings() -> None:
-    """SETTINGS_ATTRIBUTES names every public class-level setting of both clients."""
+    """This function checks that SETTINGS_ATTRIBUTES names every public class-level setting of both clients."""
     declared: set[str] = set()
     for cls in (client._ClientCore, client.BaseClient, client.AsyncBaseClient):
         declared |= {
@@ -610,7 +610,7 @@ def test_settings_attributes_are_the_public_settings() -> None:
 
 
 def test_module_docstring_recommends_the_settings_attributes() -> None:
-    """The docstring's :exclude-members: line is built from SETTINGS_ATTRIBUTES."""
+    """This function checks that the docstring's :exclude-members: line is built from SETTINGS_ATTRIBUTES."""
     doc = client.__doc__ or ""
     assert "{exclude_members}" not in doc
     found = re.search(
@@ -623,7 +623,7 @@ def test_module_docstring_recommends_the_settings_attributes() -> None:
 
 
 def test_wrapkit_readme_has_the_standard_badges() -> None:
-    """The README of wrapkit shows STANDARD_BADGES, in order, with the right links."""
+    """This function checks that the README of wrapkit shows STANDARD_BADGES, in order, with the right links."""
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     badges = layout._readme_badges(readme)
     assert [label for label, _, _, _ in badges] == [
@@ -637,7 +637,7 @@ def test_wrapkit_readme_has_the_standard_badges() -> None:
 
 
 def test_rule_table() -> None:
-    """Every rule has an ID matching its group, a summary and a severity."""
+    """This function checks that every rule has an ID matching its group, a summary and a severity."""
     for rule_id, rule in layout.RULES.items():
         assert rule.id == rule_id
         assert re.fullmatch(r"[A-KX]\d{1,2}", rule_id)
@@ -657,7 +657,7 @@ def test_rule_table() -> None:
 
 def test_layout_names_no_wrapper() -> None:
     """
-    The checker's strings name no wrapper (``-client`` or ``-api``).
+    This function checks that the checker's strings name no wrapper (``-client`` or ``-api``).
 
     The placeholder ``example-client`` is the one such name allowed.
     """
@@ -678,12 +678,12 @@ def test_layout_names_no_wrapper() -> None:
 
 
 def test_the_base_repository_passes(tmp_path: Path) -> None:
-    """The fake repository follows every rule."""
+    """This function checks that the fake repository follows every rule."""
     assert run(tmp_path) == []
 
 
 def test_git_lists_only_tracked_files(tmp_path: Path) -> None:
-    """With git, untracked build output is never read, and deleted files are skipped."""
+    """This function checks that, with git, untracked build output is never read and deleted files are skipped."""
     build(tmp_path)
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", "-A")
@@ -700,7 +700,7 @@ def test_git_lists_only_tracked_files(tmp_path: Path) -> None:
 
 
 def test_walk_skips_caches_and_builds(tmp_path: Path) -> None:
-    """--no-git leaves out environments, caches, build output and egg-info."""
+    """This function checks that --no-git leaves out environments, caches, build output and egg-info."""
     build(tmp_path)
     for skipped in (
         ".venv/lib",
@@ -1153,7 +1153,7 @@ FAILING: list[tuple[str, Edits]] = [
     ids=[f"{rule}-{index}" for index, (rule, _) in enumerate(FAILING)],
 )
 def test_rule_fails(tmp_path: Path, rule: str, edits: Edits) -> None:
-    """Each change breaks its rule, with the rule's severity."""
+    """This function checks that each change breaks its rule, with the rule's severity."""
     findings = [finding for finding in run(tmp_path, edits) if finding.rule == rule]
     assert findings, rule
     for finding in findings:
@@ -1164,7 +1164,7 @@ def test_rule_fails(tmp_path: Path, rule: str, edits: Edits) -> None:
 
 
 def test_messages_name_the_place(tmp_path: Path) -> None:
-    """Findings carry the file and line where the problem is."""
+    """This function checks that findings carry the file and line where the problem is."""
     findings = run(
         tmp_path, {"CHANGELOG.md": ("compare/v1.2.0...HEAD", "compare/v1.0.0...HEAD")}
     )
@@ -1185,7 +1185,7 @@ def test_messages_name_the_place(tmp_path: Path) -> None:
 
 
 def test_b2_ignores_private_exceptions(tmp_path: Path) -> None:
-    """A private exception class (`_Retry` in the base repository) is no finding."""
+    """This function checks that a private exception class (`_Retry` in the base repository) is no finding."""
     assert "B2" not in rules(run(tmp_path))
 
 
@@ -1206,13 +1206,13 @@ def test_b2_ignores_private_exceptions(tmp_path: Path) -> None:
     ],
 )
 def test_imports_cli(source: str, expected: bool) -> None:
-    """Every import form that reaches cli is found; others are not."""
+    """This function checks that every import form that reaches cli is found and others are not."""
     (node,) = ast.parse(source).body
     assert layout._imports_cli(node, "example") is expected
 
 
 def test_d4_warns_when_the_checker_is_newer(tmp_path: Path) -> None:
-    """A range that leaves the running wrapkit out is a D4 warning."""
+    """This function checks that a range that leaves the running wrapkit out is a D4 warning."""
     edits: Edits = {
         "pyproject.toml": (f'"wrapkit{RANGE}"', f'"wrapkit{OLD_RANGE}"'),
         "uv.lock": (f'version = "{wrapkit.__version__}"', 'version = "0.1.5"'),
@@ -1242,7 +1242,7 @@ MID_BUMP: Edits = {
 
 
 def test_mid_bump_warns_then_fails_in_release_mode(tmp_path: Path) -> None:
-    """A version bumped ahead of a pending [Unreleased] warns; --release makes it an error."""
+    """This function checks that a version bumped ahead of a pending [Unreleased] warns and --release makes it an error."""
     findings = run(tmp_path, MID_BUMP)
     assert [(finding.rule, finding.severity) for finding in findings] == [
         ("E2", "warning")
@@ -1264,7 +1264,7 @@ def test_mid_bump_warns_then_fails_in_release_mode(tmp_path: Path) -> None:
 
 
 def test_version_ahead_with_nothing_unreleased(tmp_path: Path) -> None:
-    """A bumped version with an empty [Unreleased] is an error at once."""
+    """This function checks that a bumped version with an empty [Unreleased] is an error at once."""
     edits = {key: value for key, value in MID_BUMP.items() if key != "CHANGELOG.md"}
     findings = run(tmp_path, edits)
     assert [(finding.rule, finding.severity) for finding in findings] == [
@@ -1273,7 +1273,7 @@ def test_version_ahead_with_nothing_unreleased(tmp_path: Path) -> None:
 
 
 def test_first_release_pending(tmp_path: Path) -> None:
-    """Before any release: [Unreleased] links to commits/main and the version is mid-bump."""
+    """This function checks that, before any release, [Unreleased] links to commits/main and the version is mid-bump."""
     changelog = f"""\
 # Changelog
 
@@ -1301,7 +1301,7 @@ Based on [Keep a Changelog](https://keepachangelog.com).
 
 
 def test_release_mode_needs_an_empty_unreleased(tmp_path: Path) -> None:
-    """--release fails while [Unreleased] holds entries the version does not cover."""
+    """This function checks that --release fails while [Unreleased] holds entries the version does not cover."""
     edits: Edits = {
         "CHANGELOG.md": ("## [Unreleased]\n", "## [Unreleased]\n\n- Pending.\n")
     }
@@ -1313,19 +1313,19 @@ def test_release_mode_needs_an_empty_unreleased(tmp_path: Path) -> None:
 
 
 def test_release_tag(tmp_path: Path) -> None:
-    """With a tag, every stated version must equal it."""
+    """This function checks that, with a tag, every stated version must equal it."""
     assert run(tmp_path, tag="v1.2.0") == []
     findings = layout.check(tmp_path, git=False, tag="1.3.0")
     assert sorted(finding.rule for finding in findings) == ["E1", "E1", "E1", "E2"]
 
 
 def test_e3_needs_a_citation(tmp_path: Path) -> None:
-    """Without CITATION.cff only A1 is reported, not E1 or E3."""
+    """This function checks that without CITATION.cff only A1 is reported, not E1 or E3."""
     assert rules(run(tmp_path, {"CITATION.cff": None})) == {"A1"}
 
 
 def test_missing_init_is_b1_only(tmp_path: Path) -> None:
-    """Without __init__.py, B1 (and C2) report it; E1 does not."""
+    """This function checks that without __init__.py, B1 (and C2) report it and E1 does not."""
     assert rules(run(tmp_path, {"src/example/__init__.py": None})) == {"B1", "C2"}
 
 
@@ -1336,7 +1336,7 @@ def test_missing_init_is_b1_only(tmp_path: Path) -> None:
 
 def config(table: str) -> Edits:
     """
-    Append a configuration table to the base pyproject.toml.
+    This function appends a configuration table to the base pyproject.toml.
 
     Args:
         table (str): TOML text.
@@ -1348,7 +1348,7 @@ def config(table: str) -> Edits:
 
 
 def test_ignore_and_exceptions(tmp_path: Path) -> None:
-    """Repository-wide ignores and per-path exceptions drop findings; stale ones warn (X1)."""
+    """This function checks that repository-wide ignores and per-path exceptions drop findings and stale ones warn (X1)."""
     edits = dict(
         config(
             """
@@ -1396,7 +1396,7 @@ def test_ignore_and_exceptions(tmp_path: Path) -> None:
 
 
 def test_exception_matching_only_other_paths_is_stale(tmp_path: Path) -> None:
-    """An exception whose paths miss the finding keeps the finding and is stale itself."""
+    """This function checks that an exception whose paths miss the finding keeps the finding and is stale itself."""
     edits = config(
         """
         [tool.wrapkit.layout]
@@ -1411,7 +1411,7 @@ def test_exception_matching_only_other_paths_is_stale(tmp_path: Path) -> None:
 
 
 def test_kind_tool(tmp_path: Path) -> None:
-    """A tool needs no client, publish workflow, py.typed, limit, limits section or API exclusions."""
+    """This function checks that a tool needs no client, publish workflow, py.typed, limit, limits section or API exclusions."""
     edits = config(
         """
         [tool.wrapkit.layout]
@@ -1436,7 +1436,7 @@ def test_kind_tool(tmp_path: Path) -> None:
 
 
 def test_without_wrapkit(tmp_path: Path) -> None:
-    """With wrapkit = false the D rules, B7 and B8 are skipped."""
+    """This function checks that with wrapkit = false the D rules, B7 and B8 are skipped."""
     edits = config(
         """
         [tool.wrapkit.layout]
@@ -1458,7 +1458,7 @@ def test_without_wrapkit(tmp_path: Path) -> None:
 
 
 def test_coverage_floor(tmp_path: Path) -> None:
-    """coverage-floor allows a lower fail_under, which must then equal it."""
+    """This function checks that coverage-floor allows a lower fail_under, which must then equal it."""
     edits = config(
         """
         [tool.wrapkit.layout]
@@ -1506,7 +1506,7 @@ def test_coverage_floor(tmp_path: Path) -> None:
     ],
 )
 def test_bad_configuration(tmp_path: Path, table: str, message: str) -> None:
-    """A bad [tool.wrapkit.layout] table is a configuration error (exit 2)."""
+    """This function checks that a bad [tool.wrapkit.layout] table is a configuration error (exit 2)."""
     build(tmp_path, config(table))
     with pytest.raises(layout.LayoutError, match=re.escape(message)):
         layout.check(tmp_path, git=False)
@@ -1524,20 +1524,20 @@ def test_bad_configuration(tmp_path: Path, table: str, message: str) -> None:
     ],
 )
 def test_not_a_wrapper_repository(tmp_path: Path, pyproject: str | None) -> None:
-    """Without a wrapper's pyproject.toml the check cannot run."""
+    """This function checks that without a wrapper's pyproject.toml the check cannot run."""
     build(tmp_path, {"pyproject.toml": pyproject})
     with pytest.raises(layout.LayoutError):
         layout.check(tmp_path, git=False)
 
 
 def test_not_a_directory(tmp_path: Path) -> None:
-    """A path that is no directory is a usage error."""
+    """This function checks that a path that is no directory is a usage error."""
     with pytest.raises(layout.LayoutError, match="is not a directory"):
         layout.check(tmp_path / "missing")
 
 
 def test_git_problems(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside a git repository, or without git, the check asks for --no-git."""
+    """This function checks that outside a git repository, or without git, the check asks for --no-git."""
     build(tmp_path)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     with pytest.raises(layout.LayoutError, match="not in a git repository"):
@@ -1548,7 +1548,7 @@ def test_git_problems(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unknown_selection(tmp_path: Path) -> None:
-    """--select and --ignore accept only rule IDs and group letters."""
+    """This function checks that --select and --ignore accept only rule IDs and group letters."""
     build(tmp_path)
     with pytest.raises(layout.LayoutError, match="Unknown rule 'K1' in --select"):
         layout.check(tmp_path, git=False, select=["K1"])
@@ -1562,7 +1562,7 @@ def test_unknown_selection(tmp_path: Path) -> None:
 
 
 def test_shared_ci_workflow(tmp_path: Path) -> None:
-    """A ci.yml that calls wrapper-ci.yml runs every gate tool, on the versions it passes."""
+    """This function checks that a ci.yml that calls wrapper-ci.yml runs every gate tool, on the versions it passes."""
     ci = f"""\
 name: CI
 on: [push]
@@ -1601,7 +1601,7 @@ jobs:
 
 
 def test_ci_matrix_versions(tmp_path: Path) -> None:
-    """Versions come from a matrix list, ignoring comments and action versions."""
+    """This function checks that versions come from a matrix list, ignoring comments and action versions."""
     edits: Edits = {
         ".github/workflows/ci.yml": (
             '    env:\n      UV_PYTHON: "3.12"\n',
@@ -1616,12 +1616,12 @@ def test_ci_matrix_versions(tmp_path: Path) -> None:
 
 
 def test_without_ci_workflow(tmp_path: Path) -> None:
-    """Without ci.yml only A1 reports it."""
+    """This function checks that without ci.yml only A1 reports it."""
     assert rules(run(tmp_path, {".github/workflows/ci.yml": None})) == {"A1"}
 
 
 def test_unparsable_files(tmp_path: Path) -> None:
-    """Source that does not parse and a broken lock file are skipped, not fatal."""
+    """This function checks that source that does not parse and a broken lock file are skipped, not fatal."""
     edits: Edits = {
         "src/example/helpers.py": "def broken(:\n",
         "src/example/cli.py": "def cli(:\n",
@@ -1643,13 +1643,13 @@ def test_unparsable_files(tmp_path: Path) -> None:
 
 
 def test_api_page_options(tmp_path: Path) -> None:
-    """Classes without :members: render nothing; options end at a blank line."""
+    """This function checks that classes without :members: render nothing and options end at a blank line."""
     api = "API\n===\n\n.. autoclass:: example.ExampleClient\n   :show-inheritance:\n\n   :members:\n"
     assert run(tmp_path, {"docs/api.rst": api}) == []
 
 
 def test_readme_without_markers_skips_the_tree(tmp_path: Path) -> None:
-    """A README without the layout markers gets C1 but no C2; no README is A1 alone."""
+    """This function checks that a README without the layout markers gets C1 but no C2, and no README is A1 alone."""
     bare = rules(run(tmp_path / "bare", {"README.md": "# example-client\n"}))
     assert bare >= {"C1", "G3", "K2"}
     assert "C2" not in bare
@@ -1658,7 +1658,7 @@ def test_readme_without_markers_skips_the_tree(tmp_path: Path) -> None:
 
 def test_other_files_absent(tmp_path: Path) -> None:
     """
-    Absent files are reported once, under A1 or A2, not by every rule that reads them.
+    This function checks that absent files are reported once, under A1 or A2, not by every rule that reads them.
 
     The one exception is J2, which also fires for the missing AGENTS.md: there
     is no quality-gate block to compare with CI.
@@ -1678,7 +1678,7 @@ def test_other_files_absent(tmp_path: Path) -> None:
 
 
 def test_misc_parsers() -> None:
-    """Small helpers on edge cases."""
+    """This function checks small helpers on edge cases."""
     assert layout._version("next") == ()
     assert layout._version("v1.2.3rc1") == (1, 2, 3)
     assert not layout._requirement_name("  ")
@@ -1693,7 +1693,7 @@ def test_misc_parsers() -> None:
 
 
 def test_foreign_badges_without_a_github_repository(tmp_path: Path) -> None:
-    """Without a GitHub repository URL only PyPI names are compared."""
+    """This function checks that without a GitHub repository URL only PyPI names are compared."""
     build(tmp_path)
     repo = layout._Repo(tmp_path, layout._walked_files(tmp_path))
     repo.repository = ""
@@ -1705,7 +1705,7 @@ def test_foreign_badges_without_a_github_repository(tmp_path: Path) -> None:
 
 
 def test_toml_line(tmp_path: Path) -> None:
-    """Keys are found in their table; a missing key gives the table, a missing table line 1."""
+    """This function checks that keys are found in their table, a missing key gives the table and a missing table line 1."""
     build(tmp_path)
     repo = layout._Repo(tmp_path, layout._walked_files(tmp_path))
     lines = BASE["pyproject.toml"].splitlines()
@@ -1728,7 +1728,7 @@ NO_LIVE: Edits = {
 
 
 def test_cli_text_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Text output is one ruff-style line per finding and a count; warnings pass unless --strict."""
+    """This function checks that text output is one ruff-style line per finding and a count, and warnings pass unless --strict."""
     build(tmp_path, NO_LIVE | {"CLAUDE.md": "x\n"})
     assert layout.main(["check", str(tmp_path), "--no-git"]) == 1
     out = capsys.readouterr().out.splitlines()
@@ -1755,7 +1755,7 @@ def test_cli_text_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
 def test_cli_json_and_github_output(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """JSON gives the findings and counts; github gives workflow annotations."""
+    """This function checks that JSON gives the findings and counts and github gives workflow annotations."""
     build(tmp_path, NO_LIVE)
     assert layout.main(["check", str(tmp_path), "--no-git", "--format", "json"]) == 0
     body = json.loads(capsys.readouterr().out)
@@ -1777,7 +1777,7 @@ def test_cli_json_and_github_output(
 
 
 def test_cli_release(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """--release takes an optional tag."""
+    """This function checks that --release takes an optional tag."""
     build(tmp_path)
     assert layout.main(["check", str(tmp_path), "--no-git", "--release"]) == 0
     assert layout.main(["check", str(tmp_path), "--no-git", "--release", "v1.2.0"]) == 0
@@ -1786,7 +1786,7 @@ def test_cli_release(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
 
 
 def test_cli_rules(capsys: pytest.CaptureFixture[str]) -> None:
-    """--list-rules lists every rule; --explain shows one."""
+    """This function checks that --list-rules lists every rule and --explain shows one."""
     assert layout.main(["--list-rules"]) == 0
     listed = capsys.readouterr().out.splitlines()
     assert len(listed) == len(layout.RULES)
@@ -1798,7 +1798,7 @@ def test_cli_rules(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_cli_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """No command, a bad option or a missing directory exit 2; --help exits 0."""
+    """This function checks that no command, a bad option or a missing directory exit 2 and --help exits 0."""
     assert layout.main([]) == 2
     assert "give the check command" in capsys.readouterr().err
     assert layout.main(["check", "--format", "xml"]) == 2
@@ -1810,7 +1810,7 @@ def test_cli_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
 def test_python_m(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Running python -m wrapkit.layout calls main() and exits with its code."""
+    """This function checks that running python -m wrapkit.layout calls main() and exits with its code."""
     build(tmp_path)
     monkeypatch.setattr(
         sys, "argv", ["wrapkit.layout", "check", str(tmp_path), "--no-git"]

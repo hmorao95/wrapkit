@@ -1,5 +1,5 @@
 """
-On-disk JSON response cache with a freshness window.
+This module provides an on-disk JSON response cache with a freshness window.
 
 Every wrapper's ``cache_dir`` argument defaults to :data:`DEFAULT_CACHE_DIR`,
 which :func:`resolve_cache_dir` turns into ``~/.cache/<package>`` when the
@@ -14,22 +14,22 @@ another way (a POST body, say) passes its own ``key`` to :meth:`DiskCache.get`
 and :meth:`DiskCache.put`; :func:`cache_key` gives the default one.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import enum
-import hashlib
-import json
-import os
-import re
-import stat
-import tempfile
-import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+import enum  # For the one-member DefaultCacheDir enum
+import hashlib  # For the SHA-256 digest that names a cache file
+import json  # For the key digest input and the cached answers
+import os  # For opening the temp file descriptor (os.fdopen)
+import re  # For the pattern a caller's cache key must match
+import stat  # For telling a regular-file entry from a link, FIFO or directory
+import tempfile  # For the exclusive temp file a put writes first
+import time  # For the clock an entry's age is measured against
+from pathlib import Path  # For the cache directory and entry paths
+from typing import TYPE_CHECKING, Any  # For type hints
 
 if TYPE_CHECKING:
-    import logging
-    from collections.abc import Iterable, Sequence
+    import logging  # For the logger type hint
+    from collections.abc import Iterable, Sequence  # For parameter type hints
 
 __all__ = [
     "DEFAULT_CACHE_DIR",
@@ -44,7 +44,7 @@ __all__ = [
 
 class DefaultCacheDir(enum.Enum):
     """
-    Type of :data:`DEFAULT_CACHE_DIR`, the "use the default cache" marker.
+    This class is the type of :data:`DEFAULT_CACHE_DIR`, the "use the default cache" marker.
 
     A one-member enum rather than a ready-made path, so that the directory is
     resolved when a client is constructed, not when a module is imported. Being
@@ -56,7 +56,7 @@ class DefaultCacheDir(enum.Enum):
 
     def __repr__(self) -> str:
         """
-        Return the public name, so signatures read ``cache_dir=DEFAULT_CACHE_DIR``.
+        This method returns the public name, so signatures read ``cache_dir=DEFAULT_CACHE_DIR``.
 
         Returns:
             str: The literal ``"DEFAULT_CACHE_DIR"``.
@@ -76,7 +76,7 @@ _KEY_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}")
 
 def resolve_cache_dir(value: CacheDir, package: str) -> Path | None:
     """
-    Turn a ``cache_dir`` argument into the cache directory to use, if any.
+    This function turns a ``cache_dir`` argument into the cache directory to use, if any.
 
     Nothing is created here; :class:`DiskCache` creates the directory.
 
@@ -101,7 +101,7 @@ def cache_key(
     hidden: Iterable[str] = (),
 ) -> str:
     """
-    Return the default key of a request: a SHA-256 digest, in hex.
+    This function returns the default key of a request: a SHA-256 digest, in hex.
 
     The digest covers the endpoint and the sorted request parameters, with the
     secret ones left out.
@@ -124,7 +124,7 @@ def cache_key(
 
 def _checked_key(key: str) -> str:
     """
-    Return a caller's cache key once it is known to be a safe file name.
+    This function returns a caller's cache key once it is known to be a safe file name.
 
     Args:
         key (str): The key.
@@ -155,7 +155,7 @@ def cache_path(
     suffix: str = ".json",
 ) -> Path | None:
     """
-    Return the cache file for a request, or ``None`` when caching is off.
+    This function returns the cache file for a request, or ``None`` when caching is off.
 
     Args:
         cache_dir (Path | None): Cache directory, or ``None`` if caching is off.
@@ -177,7 +177,7 @@ def cache_path(
 
 class DiskCache:
     """
-    A directory of cached JSON answers, each fresh for ``ttl_seconds``.
+    This class is a directory of cached JSON answers, each fresh for ``ttl_seconds``.
 
     Only successful answers should be stored: callers :meth:`put` after their
     own error checks. Reads and writes use UTF-8.
@@ -192,7 +192,7 @@ class DiskCache:
         logger: logging.Logger | None = None,
     ) -> None:
         """
-        Set up the cache and create its directory.
+        This method sets up the cache and creates its directory.
 
         Args:
             directory (Path | None): Cache directory, or ``None`` for a cache
@@ -212,7 +212,7 @@ class DiskCache:
 
     def key(self, endpoint: str, params: Sequence[tuple[str, Any]] | None) -> str:
         """
-        Return the default key of a request (see :func:`cache_key`).
+        This method returns the default key of a request (see :func:`cache_key`).
 
         Args:
             endpoint (str): The path or URL being requested.
@@ -231,7 +231,7 @@ class DiskCache:
         key: str | None = None,
     ) -> Path | None:
         """
-        Return the cache file for a request (see :func:`cache_path`).
+        This method returns the cache file for a request (see :func:`cache_path`).
 
         Args:
             endpoint (str): The path or URL being requested.
@@ -260,7 +260,7 @@ class DiskCache:
         key: str | None = None,
     ) -> tuple[bool, Any]:
         """
-        Look up a fresh cached answer.
+        This method looks up a fresh cached answer.
 
         Args:
             endpoint (str): The path or URL being requested, also named in
@@ -318,7 +318,7 @@ class DiskCache:
         key: str | None = None,
     ) -> None:
         """
-        Store an answer (a no-op when caching is off).
+        This method stores an answer (a no-op when caching is off).
 
         The answer is written to a new temp file in the cache directory, which
         then replaces the entry, so a reader never sees a half-written entry
@@ -358,7 +358,7 @@ class DiskCache:
 
     def _debug(self, msg: str, *args: object) -> None:
         """
-        Log at DEBUG on the configured logger, if any.
+        This method logs at DEBUG on the configured logger, if any.
 
         Args:
             msg (str): The format string.

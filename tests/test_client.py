@@ -1,48 +1,61 @@
-"""Tests for :mod:`wrapkit.client` (no network: sessions are fakes)."""
+"""This module tests :mod:`wrapkit.client` (no network: sessions are fakes)."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio
-import contextlib
-import dataclasses
-import gc
-import io
-import json
-import logging
-import math
-import pickle  # ruff: ignore[suspicious-pickle-import] - round-trips an object the test built
-import re
-import threading
-import time
-import traceback
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast, override
+import asyncio  # For running the async clients and recording their sleeps
+import contextlib  # For the attempt guards' context managers
+import dataclasses  # For copying give-up events and retry policies
+import gc  # For checking that a masked copy holds no original error
+import io  # For the raw bodies of the fake answers
+import json  # For the JSON bodies of the fake answers
+import logging  # For the log levels that caplog captures
+import math  # For an unbounded maximum wait
+import pickle  # For pickling a masked copy  # ruff: ignore[suspicious-pickle-import]
+import re  # For matching the timed answer line
+import threading  # For the process-wide lock of the capped client
+import time  # For recording sleeps instead of sleeping
+import traceback  # For checking that printed tracebacks hide the key
+from types import MappingProxyType  # For read-only rate_limits tables
+from typing import (
+    TYPE_CHECKING,  # For imports needed by type hints only
+    Any,  # For loosely typed fakes and arguments
+    ClassVar,  # For class attribute hints
+    Unpack,  # For typing **options as client options
+    cast,  # For passing fakes where real types are expected
+    override,  # For marking the hook overrides
+)
 
-import httpx
-import pytest
-import requests
-from requests.structures import CaseInsensitiveDict
-from urllib3.exceptions import MaxRetryError, NewConnectionError
+import httpx  # For the async clients' answers, errors and transports
+import pytest  # For fixtures, raises, marks and log capture
+import requests  # For the sync answers, sessions and errors
+from requests.structures import CaseInsensitiveDict  # For the fake answers' headers
+from urllib3.exceptions import (
+    MaxRetryError,  # For the error requests wraps when retries run out
+    NewConnectionError,  # For the refused connection under it
+)
 
-from wrapkit import client as wk
-from wrapkit import http
-from wrapkit.cache import DEFAULT_CACHE_DIR, DiskCache
-from wrapkit.log import package_logger
+from wrapkit import client as wk  # For the module under test
+from wrapkit import http  # For rate limits, retry policies and shared throttles
+from wrapkit.cache import (
+    DEFAULT_CACHE_DIR,  # For the default cache directory under the home
+    DiskCache,  # For checking the type of a client's cache
+)
+from wrapkit.log import package_logger  # For the example clients' loggers
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+    from collections.abc import Mapping  # For the rate_limits table hints
+    from pathlib import Path  # For the tmp_path and home argument hints
 
 KEY = "sekret-key-123456"
 LOGGER = "wrapkit_client_test"
 
 
 class ExampleError(RuntimeError):
-    """The example wrapper's error."""
+    """This class is the example wrapper's error."""
 
 
 class Example(wk.BaseClient):
-    """A wrapper client as a subclass declares it."""
+    """This class is a wrapper client as a subclass declares it."""
 
     distribution = "wrapkit"
     project_url = "https://example.org/project"
@@ -54,7 +67,7 @@ class Example(wk.BaseClient):
 
 
 class AsyncExample(wk.AsyncBaseClient):
-    """The async twin of :class:`Example`."""
+    """This class is the async twin of :class:`Example`."""
 
     distribution = "wrapkit"
     project_url = "https://example.org/project"
@@ -72,7 +85,7 @@ def _resp(
     reason: str = "",
 ) -> requests.Response:
     """
-    Build a ``requests`` answer.
+    This function builds a ``requests`` answer.
 
     Args:
         status (int): HTTP status.
@@ -93,11 +106,11 @@ def _resp(
 
 
 class _Session:
-    """A ``requests.Session`` stand-in that replays a script."""
+    """This class is a ``requests.Session`` stand-in that replays a script."""
 
     def __init__(self, *script: Any, agent: str | None = None) -> None:
         """
-        Keep the script.
+        This method keeps the script.
 
         Args:
             *script (Any): Answers to return or exceptions to raise.
@@ -113,7 +126,7 @@ class _Session:
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         """
-        Record the call, then return or raise the next scripted item.
+        This method records the call, then returns or raises the next scripted item.
 
         Args:
             method (str): The HTTP method.
@@ -134,7 +147,7 @@ class _Session:
 
     def get(self, url: str, **kwargs: Any) -> Any:
         """
-        GET through :meth:`request`.
+        This method sends a GET through :meth:`request`.
 
         Args:
             url (str): The URL.
@@ -146,13 +159,13 @@ class _Session:
         return self.request("GET", url, **kwargs)
 
     def close(self) -> None:
-        """Record the close."""
+        """This method records the close."""
         self.closed = True
 
 
 def _session(*script: Any, agent: str | None = None) -> Any:
     """
-    Build a fake session, typed loosely to stand in for ``requests.Session``.
+    This function builds a fake session, typed loosely to stand in for ``requests.Session``.
 
     Args:
         *script (Any): Answers to return or exceptions to raise.
@@ -167,7 +180,7 @@ def _session(*script: Any, agent: str | None = None) -> Any:
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """
-    Isolate the throttles and environment; record sleeps instead of sleeping.
+    This function isolates the throttles and environment; it records sleeps instead of sleeping.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): Undoes the patches.
@@ -194,7 +207,7 @@ def fresh(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def test_key_from_env_and_repr_hides_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The key comes from the environment, stripped; repr never shows it."""
+    """This function checks that the key comes from the environment, stripped; repr never shows it."""
     monkeypatch.setenv("WK_TEST_KEY", f"  {KEY} ")
     client = Example()
     assert client._require_key() == KEY
@@ -203,13 +216,13 @@ def test_key_from_env_and_repr_hides_it(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_key_from_argument_wins(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An api_key argument is used instead of the environment."""
+    """This function checks that an api_key argument is used instead of the environment."""
     monkeypatch.setenv("WK_TEST_KEY", "from-env-123456")
     assert Example(api_key=f" {KEY}\n")._require_key() == KEY
 
 
 def test_empty_key_means_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """'' (or blank) is no key, and does not fall back to the environment."""
+    """This function checks that '' (or blank) is no key, and does not fall back to the environment."""
     monkeypatch.setenv("WK_TEST_KEY", KEY)
     client = Example(api_key="", timeout=5)
     assert repr(client) == "Example(api_key=unset, timeout=5)"
@@ -222,17 +235,17 @@ def test_empty_key_means_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_key_from_the_first_set_variable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With several variables the first non-empty one wins."""
+    """This function checks that, with several variables, the first non-empty one wins."""
     monkeypatch.setenv("WK_TEST_KEY_A", " ")
     monkeypatch.setenv("WK_TEST_KEY_B", KEY)
     assert AsyncExample()._require_key() == KEY
 
 
 def test_required_key_and_custom_message() -> None:
-    """key_required raises at construction, with the subclass's message."""
+    """This function checks that key_required raises at construction, with the subclass's message."""
 
     class Strict(Example):
-        """Needs a key."""
+        """This class needs a key."""
 
         key_required = True
         missing_key_message = "Get a key at the provider."
@@ -241,7 +254,7 @@ def test_required_key_and_custom_message() -> None:
         Strict()
 
     class NoEnv(Example):
-        """Has no environment variable."""
+        """This class has no environment variable."""
 
         key_env = ()
 
@@ -250,7 +263,7 @@ def test_required_key_and_custom_message() -> None:
 
 
 def test_options_are_checked() -> None:
-    """Unknown options and retry modes are refused."""
+    """This function checks that unknown options and retry modes are refused."""
     with pytest.raises(TypeError, match="unexpected option"):
         Example(**cast("Any", {"colour": "red"}))
     with pytest.raises(ValueError, match="retries must be"):
@@ -258,13 +271,13 @@ def test_options_are_checked() -> None:
 
 
 def test_user_agent_names_the_distribution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The User-Agent carries the installed version, or 0 when not installed."""
+    """This function checks that the User-Agent carries the installed version, or 0 when not installed."""
     client = Example()
     assert client.user_agent.startswith("Mozilla/5.0 (compatible; wrapkit/")
     assert client.user_agent.endswith("; +https://example.org/project)")
 
     class Missing(Example):
-        """A distribution that is not installed."""
+        """This class names a distribution that is not installed."""
 
         distribution = "no-such-distribution-wk"
 
@@ -272,7 +285,7 @@ def test_user_agent_names_the_distribution(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_url_joining() -> None:
-    """Paths are joined to the base URL; full URLs are kept."""
+    """This function checks that paths are joined to the base URL and full URLs are kept."""
     client = Example(base_url="https://h.example/api/")
     assert client._url("/series") == "https://h.example/api/series"
     assert client._url("series") == "https://h.example/api/series"
@@ -282,7 +295,7 @@ def test_url_joining() -> None:
     assert client._url("Http://other.example/x") == "Http://other.example/x"
 
     class NoBase(Example):
-        """Has no base URL."""
+        """This class has no base URL."""
 
         default_base_url = ""
 
@@ -290,10 +303,10 @@ def test_url_joining() -> None:
 
 
 def test_throttle_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The default throttle follows the limit and the host; a prebuilt one wins."""
+    """This function checks that the default throttle follows the limit and the host; a prebuilt one wins."""
 
     class Limited(Example):
-        """Has a published limit."""
+        """This class has a published limit."""
 
         rate_limit = http.RateLimit(requests_per_second=1.0)
 
@@ -308,7 +321,7 @@ def test_throttle_options(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Limited(throttle=own)._throttle_for("x") is own
 
     class Keyed(Limited):
-        """Shares a named budget."""
+        """This class shares a named budget."""
 
         throttle_key = "budget"
 
@@ -316,13 +329,13 @@ def test_throttle_options(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_max_retries_option() -> None:
-    """max_retries overrides the class policy's count, keeping its subclass."""
+    """This function checks that max_retries overrides the class policy's count, keeping its subclass."""
 
     class Policy(http.RetryPolicy):
-        """A policy subclass."""
+        """This class is a policy subclass."""
 
     class Custom(Example):
-        """Has its own policy."""
+        """This class has its own policy."""
 
         retry_policy = Policy(backoff=2.0)
 
@@ -338,7 +351,7 @@ def test_max_retries_option() -> None:
 
 
 def test_send_logs_without_the_key(caplog: pytest.LogCaptureFixture) -> None:
-    """The request line hides the key parameter; the key goes to the server."""
+    """This function checks that the request line hides the key parameter; the key goes to the server."""
     session = _session(_resp(200, '{"ok": true}'))
     client = Example(session=session, api_key=KEY)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -356,7 +369,7 @@ def test_send_logs_without_the_key(caplog: pytest.LogCaptureFixture) -> None:
 
 
 def test_send_posts_a_body() -> None:
-    """A JSON or raw body reaches the session; absent options are not passed."""
+    """This function checks that a JSON or raw body reaches the session; absent options are not passed."""
     session = _session(_resp(201), _resp(200))
     client = Example(session=session)
     client._send("POST", "items", json={"a": 1})
@@ -369,7 +382,7 @@ def test_send_posts_a_body() -> None:
 
 
 def test_user_agent_on_a_caller_session() -> None:
-    """A stock session gets the User-Agent; one with its own keeps it."""
+    """This function checks that a stock session gets the User-Agent; one with its own keeps it."""
     stock = _session(_resp(), _resp())
     client = Example(session=stock)
     client._send("GET", "x")
@@ -386,7 +399,7 @@ def test_user_agent_on_a_caller_session() -> None:
 
 
 def test_user_agent_on_an_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The client's own session sends the User-Agent too."""
+    """This function checks that the client's own session sends the User-Agent too."""
     client = Example()
     fake = _session(_resp())
     monkeypatch.setattr(client.session, "request", fake.request)
@@ -395,7 +408,7 @@ def test_user_agent_on_an_owned_session(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_send_retries_with_wrapkit(fresh: list[float]) -> None:
-    """By default a 503 is retried by request_with_retries."""
+    """This function checks that, by default, a 503 is retried by request_with_retries."""
     session = _session(_resp(503, headers={"Retry-After": "2"}), _resp(200))
     client = Example(session=session)
     assert client._send("GET", "x").status_code == 200
@@ -404,7 +417,7 @@ def test_send_retries_with_wrapkit(fresh: list[float]) -> None:
 
 
 def test_retries_session_makes_one_request(fresh: list[float]) -> None:
-    """retries='session' leaves retrying to the session: one request only."""
+    """This function checks that retries='session' leaves retrying to the session: one request only."""
     session = _session(_resp(503, b"busy"), _resp(200))
     client = Example(session=session, retries="session")
     with pytest.raises(ExampleError, match="HTTP 503 for x: busy"):
@@ -414,7 +427,7 @@ def test_retries_session_makes_one_request(fresh: list[float]) -> None:
 
 
 def test_transport_error_masks_the_key() -> None:
-    """A transport error keeps its type, loses the key and its chain."""
+    """This function checks that a transport error keeps its type and loses the key and its chain."""
     error = requests.ConnectionError(f"Max retries exceeded: /x?api_key={KEY}")
     session = _session(error)
     client = Example(session=session, api_key=KEY, max_retries=0)
@@ -427,7 +440,7 @@ def test_transport_error_masks_the_key() -> None:
 
 
 def test_transport_error_keeps_no_secret_in_its_request() -> None:
-    """The copy's request has the masked URL only; its response is dropped."""
+    """This function checks that the copy's request has the masked URL only; its response is dropped."""
     sent = requests.Request(
         "GET", f"https://example.org/x?api_key={KEY}", headers={"X-ClientId": KEY}
     ).prepare()
@@ -447,7 +460,7 @@ def test_transport_error_keeps_no_secret_in_its_request() -> None:
 
 
 def test_transport_error_without_a_request() -> None:
-    """An error raised before a request was built keeps no request."""
+    """This function checks that an error raised before a request was built keeps no request."""
     client = Example(session=_session(requests.ConnectionError("down")), max_retries=0)
     with pytest.raises(requests.ConnectionError) as caught:
         client._send("GET", "x")
@@ -455,14 +468,14 @@ def test_transport_error_without_a_request() -> None:
 
 
 def test_transport_error_of_an_odd_type() -> None:
-    """An error type that cannot be rebuilt from a message becomes RequestException."""
+    """This function checks that an error type that cannot be rebuilt from a message becomes RequestException."""
 
     class Odd(requests.RequestException):
-        """Needs two arguments."""
+        """This class needs two arguments."""
 
         def __init__(self, a: str, b: str) -> None:
             """
-            Keep both.
+            This method keeps both.
 
             Args:
                 a (str): First.
@@ -478,7 +491,7 @@ def test_transport_error_of_an_odd_type() -> None:
 
 
 def test_error_status_raises_the_error_class() -> None:
-    """_check turns a 4xx into the error class, with the key masked."""
+    """This function checks that _check turns a 4xx into the error class, with the key masked."""
     body = json.dumps({"error": {"message": f"bad key {KEY}"}})
     client = Example(session=_session(_resp(401, body)), api_key=KEY)
     with pytest.raises(ExampleError) as caught:
@@ -487,7 +500,7 @@ def test_error_status_raises_the_error_class() -> None:
 
 
 def test_json_rejects_non_json() -> None:
-    """_decode_json raises the error class for an answer that is not JSON."""
+    """This function checks that _decode_json raises the error class for an answer that is not JSON."""
     client = Example(session=_session(_resp(200, "<html>oops</html>")))
     resp = client._send("GET", "x")
     with pytest.raises(
@@ -497,10 +510,10 @@ def test_json_rejects_non_json() -> None:
 
 
 def test_encoding_can_be_left_alone() -> None:
-    """response_encoding = None keeps the library's encoding."""
+    """This function checks that response_encoding = None keeps the library's encoding."""
 
     class Raw(Example):
-        """Leaves encodings alone."""
+        """This class leaves encodings alone."""
 
         response_encoding = None
 
@@ -514,7 +527,7 @@ def test_encoding_can_be_left_alone() -> None:
 
 
 def test_cache_is_off_by_default() -> None:
-    """Without cache_dir, cache=True still sends every request."""
+    """This function checks that, without cache_dir, cache=True still sends every request."""
     session = _session(_resp(200, "1"), _resp(200, "2"))
     client = Example(session=session)
     assert client._cache is None
@@ -523,7 +536,7 @@ def test_cache_is_off_by_default() -> None:
 
 
 def test_cache_serves_get_answers(tmp_path: Path) -> None:
-    """A cached GET is answered from disk; the key is left out of file names."""
+    """This function checks that a cached GET is answered from disk; the key is left out of file names."""
     session = _session(
         _resp(200, "é", headers={"Content-Type": "text/plain"}),
         _resp(200, "fresh"),
@@ -545,7 +558,7 @@ def test_cache_serves_get_answers(tmp_path: Path) -> None:
 
 
 def test_cache_respects_ttl_and_default_dir(tmp_path: Path, home: Path) -> None:
-    """cache_ttl=0 never hits; DEFAULT_CACHE_DIR resolves under the home."""
+    """This function checks that cache_ttl=0 never hits; DEFAULT_CACHE_DIR resolves under the home."""
     session = _session(_resp(200, "1"), _resp(200, "2"))
     client = Example(session=session, cache_dir=tmp_path, cache_ttl=0)
     client._send("GET", "x", cache=True)
@@ -556,7 +569,7 @@ def test_cache_respects_ttl_and_default_dir(tmp_path: Path, home: Path) -> None:
 
 
 def test_cache_ignores_foreign_entries(tmp_path: Path) -> None:
-    """An entry that is not a stored answer is a miss."""
+    """This function checks that an entry that is not a stored answer is a miss."""
     client = Example(session=_session(_resp(200, "net")), cache_dir=tmp_path)
     assert client._cache is not None
     client._cache.put("https://api.example.org/v1/x", [], ["not", "an", "answer"])
@@ -579,7 +592,7 @@ def test_cache_ignores_foreign_entries(tmp_path: Path) -> None:
 def test_cache_entry_in_another_format_is_a_miss(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, entry: dict[str, Any]
 ) -> None:
-    """An object without wrapkit's fields is a miss, logged, then overwritten."""
+    """This function checks that an object without wrapkit's fields is a miss, logged, then overwritten."""
     client = Example(
         session=_session(_resp(200, "net"), _resp(200, "x")), cache_dir=tmp_path
     )
@@ -592,7 +605,7 @@ def test_cache_entry_in_another_format_is_a_miss(
 
 
 def test_async_cache_entry_in_another_format_is_a_miss(tmp_path: Path) -> None:
-    """The async client treats such an entry as a miss too."""
+    """This function checks that the async client treats such an entry as a miss too."""
     session, seen = _transport(httpx.Response(200, content=b"net"))
     client = AsyncExample(session=session, cache_dir=tmp_path)
     assert client._cache is not None
@@ -608,7 +621,7 @@ def test_async_cache_entry_in_another_format_is_a_miss(tmp_path: Path) -> None:
 
 
 def test_close_only_an_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """close() and the with block close the client's own session only."""
+    """This function checks that close() and the with block close the client's own session only."""
     fake = _Session()
     given = cast("Any", fake)
     client = Example(session=given)
@@ -642,12 +655,12 @@ def test_close_only_an_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
     ],
 )
 def test_error_text(body: str, expected: str) -> None:
-    """The message comes from JSON fields, else the text, else the reason."""
+    """This function checks that the message comes from JSON fields, else the text, else the reason."""
     assert wk.error_text(_resp(418, body, reason="Teapot")) == expected
 
 
 def test_error_text_limits_and_fallbacks() -> None:
-    """Long text is cut; with nothing at all, 'no details'."""
+    """This function checks that long text is cut; with nothing at all, 'no details'."""
     assert wk.error_text(_resp(500, "x" * 50), limit=10) == "x" * 10
     assert wk.error_text(_resp(500, "")) == "no details"
     assert wk.error_text(_resp(500, '{"code": "E1"}'), keys=("code",)) == "E1"
@@ -656,7 +669,7 @@ def test_error_text_limits_and_fallbacks() -> None:
 
 
 def test_is_challenge() -> None:
-    """A challenge is flagged by header, or by HTML words on 403/429/503."""
+    """This function checks that a challenge is flagged by header, or by HTML words on 403/429/503."""
     html = {"Content-Type": "text/html; charset=utf-8"}
     assert wk.is_challenge(_resp(200, headers={"cf-mitigated": "challenge"}))
     assert wk.is_challenge(_resp(403, "<p>Just a moment...</p>", html))
@@ -680,7 +693,7 @@ def test_is_challenge() -> None:
 
 def _transport(*script: Any) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
     """
-    Build an httpx client that answers from a script.
+    This function builds an httpx client that answers from a script.
 
     Args:
         *script (Any): ``httpx.Response`` objects or exceptions.
@@ -703,7 +716,7 @@ def _transport(*script: Any) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
 
 
 def test_async_send_mirrors_the_sync_client(caplog: pytest.LogCaptureFixture) -> None:
-    """URL, key-free log line, User-Agent, encoding, JSON, retries."""
+    """This function checks the URL, key-free log line, User-Agent, encoding, JSON, retries."""
     session, seen = _transport(
         httpx.Response(503, headers={"Retry-After": "1"}),
         httpx.Response(200, json={"ok": 1}),
@@ -729,7 +742,7 @@ def test_async_send_mirrors_the_sync_client(caplog: pytest.LogCaptureFixture) ->
 
 
 def test_async_post_and_session_retries(fresh: list[float]) -> None:
-    """retries='session' sends once; a POST body reaches the server."""
+    """This function checks that retries='session' sends once; a POST body reaches the server."""
     session, seen = _transport(httpx.Response(503, text="busy"))
     client = AsyncExample(session=session, retries="session")
     with pytest.raises(ExampleError, match="HTTP 503 for items: busy"):
@@ -740,14 +753,14 @@ def test_async_post_and_session_retries(fresh: list[float]) -> None:
 
 
 def test_async_transport_error_masks_the_key() -> None:
-    """An httpx transport error keeps its type and loses the key."""
+    """This function checks that an httpx transport error keeps its type and loses the key."""
 
     class Odd(httpx.HTTPError):
-        """Needs two arguments."""
+        """This class needs two arguments."""
 
         def __init__(self, a: str, b: str) -> None:
             """
-            Keep both.
+            This method keeps both.
 
             Args:
                 a (str): First.
@@ -770,7 +783,7 @@ def test_async_transport_error_masks_the_key() -> None:
 
 
 def test_async_cache_and_encoding(tmp_path: Path) -> None:
-    """GET answers are cached; a caller's own User-Agent is kept."""
+    """This function checks that GET answers are cached; a caller's own User-Agent is kept."""
     session, seen = _transport(
         httpx.Response(200, content="é".encode(), headers={"X-A": "1"})
     )
@@ -789,7 +802,7 @@ def test_async_cache_and_encoding(tmp_path: Path) -> None:
     assert seen[0].headers["User-Agent"] == "mine/1"
 
     class Raw(AsyncExample):
-        """Leaves encodings alone."""
+        """This class leaves encodings alone."""
 
         response_encoding = None
 
@@ -799,7 +812,7 @@ def test_async_cache_and_encoding(tmp_path: Path) -> None:
 
 
 def test_async_close_only_an_owned_client() -> None:
-    """aclose() closes the client's own httpx client only."""
+    """This function checks that aclose() closes the client's own httpx client only."""
     owned = AsyncExample()
     own_throttle = http.AsyncThrottle(None)
     assert AsyncExample(throttle=own_throttle)._throttle_for("x") is own_throttle
@@ -813,13 +826,13 @@ def test_async_close_only_an_owned_client() -> None:
 
 
 class _Probe(Example):
-    """Checks that a subclass may add class attributes freely."""
+    """This class checks that a subclass may add class attributes freely."""
 
     extra: ClassVar[int] = 1
 
 
 def test_subclasses_share_one_filter_per_logger() -> None:
-    """Classes with one logger and key parameters share their redaction filter."""
+    """This function checks that classes with one logger and key parameters share their redaction filter."""
     assert _Probe._redact is Example._redact
     assert AsyncExample._redact is Example._redact
     assert wk.BaseClient._redact is not Example._redact
@@ -834,7 +847,7 @@ GET_KEY_06 = "ca8a4e5d776994bc83b6f2049495c367f4e47451b5475895fd12cc3ad8da66b1"
 
 
 class Keyless(wk.BaseClient):
-    """A client of an API without keys."""
+    """This class is a client of an API without keys."""
 
     default_base_url = "https://api.example.org/v1"
     logger = package_logger(LOGGER)
@@ -842,7 +855,7 @@ class Keyless(wk.BaseClient):
 
 
 class HeaderKey(wk.BaseClient):
-    """Sends its optional key in a header."""
+    """This class sends its optional key in a header."""
 
     default_base_url = "https://api.example.org/v1"
     logger = package_logger(LOGGER)
@@ -852,7 +865,7 @@ class HeaderKey(wk.BaseClient):
 
 
 class AsyncHeaderKey(wk.AsyncBaseClient):
-    """The async twin of :class:`HeaderKey`."""
+    """This class is the async twin of :class:`HeaderKey`."""
 
     default_base_url = "https://api.example.org/v1"
     logger = package_logger(LOGGER)
@@ -861,7 +874,7 @@ class AsyncHeaderKey(wk.AsyncBaseClient):
 
 
 class Typed(wk.BaseClient):
-    """A sync subclass typed against requests alone: no httpx, no cast."""
+    """This class is a sync subclass typed against requests alone: no httpx, no cast."""
 
     default_base_url = "https://api.example.org/v1"
     logger = package_logger(LOGGER)
@@ -870,7 +883,7 @@ class Typed(wk.BaseClient):
     @override
     def _check(self, resp: requests.Response, label: str) -> None:
         """
-        Raise for an answer that is not ok.
+        This method raises for an answer that is not ok.
 
         Args:
             resp (requests.Response): The answer.
@@ -886,7 +899,7 @@ class Typed(wk.BaseClient):
     @override
     def _cacheable(self, resp: requests.Response) -> bool:
         """
-        Keep ``null`` answers out of the cache.
+        This method keeps ``null`` answers out of the cache.
 
         Args:
             resp (requests.Response): The answer.
@@ -898,7 +911,7 @@ class Typed(wk.BaseClient):
 
     def value(self, name: str) -> object:
         """
-        Read one value.
+        This method reads one value.
 
         Args:
             name (str): The value's name.
@@ -914,14 +927,14 @@ class Typed(wk.BaseClient):
 
 
 class AsyncTyped(wk.AsyncBaseClient):
-    """An async subclass typed against httpx alone."""
+    """This class is an async subclass typed against httpx alone."""
 
     error_class = ExampleError
 
     @override
     def _check(self, resp: httpx.Response, label: str) -> None:
         """
-        Raise for an answer that is not a success.
+        This method raises for an answer that is not a success.
 
         Args:
             resp (httpx.Response): The answer.
@@ -936,18 +949,18 @@ class AsyncTyped(wk.AsyncBaseClient):
 
 
 def test_repr_with_and_without_a_key() -> None:
-    """The repr names the key state only for classes that declare a key."""
+    """This function checks that the repr names the key state only for classes that declare a key."""
     assert repr(Keyless()) == "Keyless(timeout=30.0)"
     assert repr(Keyless(timeout=2.5)) == "Keyless(timeout=2.5)"
     assert repr(HeaderKey(api_key=KEY)) == "HeaderKey(api_key=set, timeout=30.0)"
     assert repr(AsyncHeaderKey()) == "AsyncHeaderKey(api_key=unset, timeout=30.0)"
 
     class Lang(Keyless):
-        """Shows a setting of its own."""
+        """This class shows a setting of its own."""
 
         def _repr_fields(self) -> dict[str, object]:
             """
-            Add the language.
+            This method adds the language.
 
             Returns:
                 dict[str, object]: The fields.
@@ -958,25 +971,25 @@ def test_repr_with_and_without_a_key() -> None:
 
 
 class Tokened(HeaderKey):
-    """Calls its key ``token``, as its public parameter does."""
+    """This class calls its key ``token``, as its public parameter does."""
 
     key_repr_name = "token"
 
 
 class AsyncTokened(AsyncHeaderKey):
-    """The async twin of :class:`Tokened`."""
+    """This class is the async twin of :class:`Tokened`."""
 
     key_repr_name = "app_token"
 
 
 def test_key_repr_name() -> None:
-    """key_repr_name renames the key's field; a keyless client still has none."""
+    """This function checks that key_repr_name renames the key's field; a keyless client still has none."""
     assert repr(Tokened(api_key=KEY)) == "Tokened(token=set, timeout=30.0)"
     assert repr(AsyncTokened()) == "AsyncTokened(app_token=unset, timeout=30.0)"
     assert KEY not in repr(Tokened(api_key=KEY))
 
     class Plain(Keyless):
-        """Names a key it does not declare."""
+        """This class names a key it does not declare."""
 
         key_repr_name = "token"
 
@@ -985,10 +998,10 @@ def test_key_repr_name() -> None:
 
 
 def test_force_user_agent() -> None:
-    """force_user_agent replaces a session's own agent; caller headers still win."""
+    """This function checks that force_user_agent replaces a session's own agent; caller headers still win."""
 
     class Forced(Example):
-        """Always sends its own User-Agent."""
+        """This class always sends its own User-Agent."""
 
         force_user_agent = True
 
@@ -1004,19 +1017,19 @@ def test_force_user_agent() -> None:
 
 
 class Branded(Example):
-    """Puts its User-Agent on the session it creates."""
+    """This class puts its User-Agent on the session it creates."""
 
     session_user_agent = True
 
 
 class AsyncBranded(AsyncExample):
-    """The async twin of :class:`Branded`."""
+    """This class is the async twin of :class:`Branded`."""
 
     session_user_agent = True
 
 
 def test_session_user_agent() -> None:
-    """Only a session the client creates gets the User-Agent in its headers."""
+    """This function checks that only a session the client creates gets the User-Agent in its headers."""
     owned = Branded()
     assert owned.session.headers["User-Agent"] == owned.user_agent
     mine = requests.Session()
@@ -1033,7 +1046,7 @@ def test_session_user_agent() -> None:
 
 
 def test_typed_sync_subclass(tmp_path: Path) -> None:
-    """A subclass typed against requests checks, decodes and filters the cache."""
+    """This function checks that a subclass typed against requests checks, decodes and filters the cache."""
     session = _session(
         _resp(200, '{"value": 7}'),
         _resp(200, "null"),
@@ -1053,7 +1066,7 @@ def test_typed_sync_subclass(tmp_path: Path) -> None:
 
 
 def test_typed_async_subclass() -> None:
-    """An async subclass's _check takes an httpx answer."""
+    """This function checks that an async subclass's _check takes an httpx answer."""
     session, _ = _transport(httpx.Response(404))
     client = AsyncTyped(session=session)
     with pytest.raises(ExampleError, match="x failed: Not Found"):
@@ -1061,7 +1074,7 @@ def test_typed_async_subclass() -> None:
 
 
 def test_header_key_is_sent_and_masked(caplog: pytest.LogCaptureFixture) -> None:
-    """key_header carries the key; caller headers win; logs and errors mask it."""
+    """This function checks that key_header carries the key; caller headers win; logs and errors mask it."""
     body = json.dumps({"message": f"bad client id {KEY}"})
     session = _session(_resp(200, "{}"), _resp(200, "{}"), _resp(403, body))
     client = HeaderKey(session=session, api_key=KEY)
@@ -1091,18 +1104,18 @@ def test_header_key_is_sent_and_masked(caplog: pytest.LogCaptureFixture) -> None
 
 
 def test_async_header_key() -> None:
-    """The async client sends the key header too."""
+    """This function checks that the async client sends the key header too."""
     session, seen = _transport(httpx.Response(200))
     asyncio.run(AsyncHeaderKey(session=session, api_key=KEY)._send("GET", "x"))
     assert seen[0].headers["X-ClientId"] == KEY
 
 
 class Tiered(Example):
-    """Has a higher limit, and its own budget, for callers with a key."""
+    """This class has a higher limit, and its own budget, for callers with a key."""
 
     def _rate_limit(self) -> http.RateLimit | None:
         """
-        Choose the limit by the key.
+        This method chooses the limit by the key.
 
         Returns:
             http.RateLimit | None: The limit.
@@ -1112,7 +1125,7 @@ class Tiered(Example):
 
     def _throttle_key(self) -> str | None:
         """
-        Keep keyed and anonymous callers apart.
+        This method keeps keyed and anonymous callers apart.
 
         Returns:
             str | None: The throttle key.
@@ -1121,11 +1134,11 @@ class Tiered(Example):
 
 
 class AsyncTiered(AsyncExample):
-    """The async twin of :class:`Tiered`."""
+    """This class is the async twin of :class:`Tiered`."""
 
     def _rate_limit(self) -> http.RateLimit | None:
         """
-        Choose the limit by the key.
+        This method chooses the limit by the key.
 
         Returns:
             http.RateLimit | None: The limit.
@@ -1134,7 +1147,7 @@ class AsyncTiered(AsyncExample):
 
 
 def test_rate_limit_per_instance() -> None:
-    """_rate_limit and _throttle_key see the key; requests_per_second obeys it."""
+    """This function checks that _rate_limit and _throttle_key see the key; requests_per_second obeys it."""
     keyed = Tiered(api_key=KEY)
     anonymous = Tiered()
     assert keyed._throttle.interval == 0.2
@@ -1150,24 +1163,24 @@ def test_rate_limit_per_instance() -> None:
 
 
 class _CountingThrottle(http.AsyncThrottle):
-    """A throttle that counts its turns, sync and async."""
+    """This class is a throttle that counts its turns, sync and async."""
 
     def __init__(self) -> None:
-        """Start with no turn."""
+        """This method starts with no turn."""
         super().__init__(None)
         self.turns = 0
 
     def wait(self) -> None:
-        """Count a sync turn."""
+        """This method counts a sync turn."""
         self.turns += 1
 
     async def await_turn(self) -> None:
-        """Count an async turn."""
+        """This method counts an async turn."""
         self.turns += 1
 
 
 def test_per_request_throttle() -> None:
-    """A throttle passed to _send replaces _throttle_for's for that request."""
+    """This function checks that a throttle passed to _send replaces _throttle_for's for that request."""
     session = _session(_resp(), _resp())
     own = _CountingThrottle()
     default = _CountingThrottle()
@@ -1189,7 +1202,7 @@ def test_per_request_throttle() -> None:
 
 
 def test_stream_passes_through_and_refuses_cache(tmp_path: Path) -> None:
-    """stream=True reaches requests, leaves the body unread and cannot cache."""
+    """This function checks that stream=True reaches requests, leaves the body unread and cannot cache."""
     session = _session(_resp(200, b"chunk"), _resp(200), _resp(404, "gone"))
     client = Example(session=session, cache_dir=tmp_path)
     resp = client._send("GET", "file", stream=True)
@@ -1206,7 +1219,7 @@ def test_stream_passes_through_and_refuses_cache(tmp_path: Path) -> None:
 
 
 def test_get_cache_keys_are_those_of_0_6(tmp_path: Path) -> None:
-    """A GET entry keeps the file name wrapkit 0.6 gave it."""
+    """This function checks that a GET entry keeps the file name wrapkit 0.6 gave it."""
     session = _session(_resp(200, "1"))
     client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
     url = "https://api.example.org/v1/x"
@@ -1218,7 +1231,7 @@ def test_get_cache_keys_are_those_of_0_6(tmp_path: Path) -> None:
 
 
 def test_post_cache_is_keyed_by_the_body(tmp_path: Path) -> None:
-    """A POST is cached per method, URL, parameters and body, without the key."""
+    """This function checks that a POST is cached per method, URL, parameters and body, without the key."""
     session = _session(*(_resp(200, str(n)) for n in range(6)))
     client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
     assert client._send("POST", "q", json={"a": 1, "b": 2}, cache=True).text == "0"
@@ -1240,10 +1253,10 @@ def test_post_cache_is_keyed_by_the_body(tmp_path: Path) -> None:
 
 
 def test_cache_key_hook_runs_only_with_a_cache(tmp_path: Path) -> None:
-    """_cache_key is not called without a cache; a key it returns is checked."""
+    """This function checks that _cache_key is not called without a cache; a key it returns is checked."""
 
     class Unsafe(Example):
-        """Returns a key that would leave the directory."""
+        """This class returns a key that would leave the directory."""
 
         @override
         def _cache_key(
@@ -1254,7 +1267,7 @@ def test_cache_key_hook_runs_only_with_a_cache(tmp_path: Path) -> None:
             body: object,
         ) -> str:
             """
-            Return a path.
+            This method returns a path.
 
             Args:
                 method (str): Ignored.
@@ -1274,7 +1287,7 @@ def test_cache_key_hook_runs_only_with_a_cache(tmp_path: Path) -> None:
 
 
 def test_set_cookie_is_never_cached(tmp_path: Path) -> None:
-    """Set-Cookie headers are not stored, and are dropped from 0.6 entries."""
+    """This function checks that Set-Cookie headers are not stored, and are dropped from 0.6 entries."""
     cookies = {"Set-Cookie": "s=1", "set-cookie2": "t=2", "X-A": "1"}
     session = _session(_resp(200, "fresh", headers=cookies))
     client = Example(session=session, cache_dir=tmp_path)
@@ -1301,7 +1314,7 @@ def test_set_cookie_is_never_cached(tmp_path: Path) -> None:
 
 
 def test_cached_url_drops_the_key_parameter(tmp_path: Path) -> None:
-    """A key sent as a query parameter is not written to the cache with the URL."""
+    """This function checks that a key sent as a query parameter is not written to the cache with the URL."""
     answer = _resp(200, "fresh")
     answer.url = "https://api.example.org/v1/x?code=A&api_key=s3cret-key&lang=en"
     session = _session(answer)
@@ -1315,22 +1328,22 @@ def test_cached_url_drops_the_key_parameter(tmp_path: Path) -> None:
 
 
 def test_url_without_key_parameters_is_unchanged() -> None:
-    """A URL with none of the key parameters comes back as it was."""
+    """This function checks that a URL with none of the key parameters comes back as it was."""
     url = "https://api.example.org/v1/x?a=1&b=%20"
     assert wk._without_params(url, ("api_key",)) == url
     assert wk._without_params(url, ()) == url
 
 
 def test_async_post_cache(tmp_path: Path) -> None:
-    """The async client caches POST answers by body and skips uncacheable ones."""
+    """This function checks that the async client caches POST answers by body and skips uncacheable ones."""
 
     class Skips(AsyncExample):
-        """Keeps empty answers out of the cache."""
+        """This class keeps empty answers out of the cache."""
 
         @override
         def _cacheable(self, resp: httpx.Response) -> bool:
             """
-            Refuse empty answers.
+            This method refuses empty answers.
 
             Args:
                 resp (httpx.Response): The answer.
@@ -1364,11 +1377,11 @@ def test_async_post_cache(tmp_path: Path) -> None:
 def test_log_label_and_announce_body(
     caplog: pytest.LogCaptureFixture, fresh: list[float]
 ) -> None:
-    """log_label names the request line; label the retry lines; the hook sees the body."""
+    """This function checks that log_label names the request line; label the retry lines; the hook sees the body."""
     bodies: list[object] = []
 
     class Rpc(Example):
-        """Records the bodies it announces."""
+        """This class records the bodies it announces."""
 
         def _announce(
             self,
@@ -1378,7 +1391,7 @@ def test_log_label_and_announce_body(
             body: object = None,
         ) -> None:
             """
-            Record the body, then log as usual.
+            This method records the body, then logs as usual.
 
             Args:
                 method (str): The HTTP method.
@@ -1404,7 +1417,7 @@ def test_log_label_and_announce_body(
 
 
 def test_async_log_label(caplog: pytest.LogCaptureFixture) -> None:
-    """The async client logs the request line under log_label."""
+    """This function checks that the async client logs the request line under log_label."""
     session, _ = _transport(httpx.Response(200))
     client = AsyncExample(session=session)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -1419,13 +1432,13 @@ def test_async_log_label(caplog: pytest.LogCaptureFixture) -> None:
 
 
 class Backoff(Example):
-    """Takes its backoff base from the constructor, as some wrappers do."""
+    """This class takes its backoff base from the constructor, as some wrappers do."""
 
     def __init__(
         self, *, backoff_base: float = 2.0, **options: Unpack[wk.ClientOptions]
     ) -> None:
         """
-        Keep the base, then set the client up.
+        This method keeps the base, then sets the client up.
 
         Args:
             backoff_base (float): Waits are 1, base, base**2, ...
@@ -1437,7 +1450,7 @@ class Backoff(Example):
     @override
     def _retry_policy(self) -> http.RetryPolicy:
         """
-        Build the policy from the instance's base.
+        This method builds the policy from the instance's base.
 
         Returns:
             http.RetryPolicy: Exact waits growing by the base, without a cap.
@@ -1451,7 +1464,7 @@ class Backoff(Example):
 
 
 def test_retry_policy_hook_sees_the_instance(fresh: list[float]) -> None:
-    """_retry_policy reads attributes set before super().__init__."""
+    """This function checks that _retry_policy reads attributes set before super().__init__."""
     session = _session(_resp(500), _resp(500), _resp(500), _resp(200))
     client = Backoff(backoff_base=3.0, session=session)
     assert client._send("GET", "x").status_code == 200
@@ -1460,7 +1473,7 @@ def test_retry_policy_hook_sees_the_instance(fresh: list[float]) -> None:
 
 
 def test_retry_options_win_over_the_hook() -> None:
-    """max_retries and retries='session' still apply to a custom policy."""
+    """This function checks that max_retries and retries='session' still apply to a custom policy."""
     assert Backoff(max_retries=0)._policy.max_retries == 0
     assert Backoff(max_retries=7)._policy.max_retries == 7
     session_mode = Backoff(retries="session", backoff_base=5.0)._policy
@@ -1471,7 +1484,7 @@ def test_retry_options_win_over_the_hook() -> None:
 
 
 def test_stable_attributes_keep_their_names_and_types(tmp_path: Path) -> None:
-    """_policy, _throttle and _cache are readable on both clients."""
+    """This function checks that _policy, _throttle and _cache are readable on both clients."""
     sync = Example(cache_dir=tmp_path)
     assert isinstance(sync._policy, http.RetryPolicy)
     assert isinstance(sync._throttle, http.Throttle)
@@ -1492,7 +1505,7 @@ THROTTLED = {"error": {"code": 429, "message": "Too many requests. Retry after 3
 
 def _throttled_wait(text: str) -> float | None:
     """
-    Read the wait out of a throttling error reported in a 200 answer.
+    This function reads the wait out of a throttling error reported in a 200 answer.
 
     Args:
         text (str): The answer's body.
@@ -1511,12 +1524,12 @@ def _throttled_wait(text: str) -> float | None:
 
 
 class InBand(Example):
-    """Reads throttling reported inside a 200 answer."""
+    """This class reads throttling reported inside a 200 answer."""
 
     @override
     def _retry_answer(self, resp: requests.Response, attempt: int) -> float | None:
         """
-        Retry a throttled 200 after the wait it names.
+        This method retries a throttled 200 after the wait it names.
 
         Args:
             resp (requests.Response): The answer.
@@ -1529,12 +1542,12 @@ class InBand(Example):
 
 
 class AsyncInBand(AsyncExample):
-    """The async twin of :class:`InBand`."""
+    """This class is the async twin of :class:`InBand`."""
 
     @override
     def _retry_answer(self, resp: httpx.Response, attempt: int) -> float | None:
         """
-        Retry a throttled 200 after the wait it names.
+        This method retries a throttled 200 after the wait it names.
 
         Args:
             resp (httpx.Response): The answer.
@@ -1549,7 +1562,7 @@ class AsyncInBand(AsyncExample):
 def test_retry_answer_hook(
     fresh: list[float], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A throttled 200 is retried after its wait; the default hook retries nothing."""
+    """This function checks that a throttled 200 is retried after its wait; the default hook retries nothing."""
     throttled = json.dumps(THROTTLED)
     session = _session(_resp(200, throttled), _resp(200, '{"ok": 1}'))
     client = InBand(session=session)
@@ -1568,7 +1581,7 @@ def test_retry_answer_hook(
 
 
 def test_async_retry_answer_hook(fresh: list[float]) -> None:
-    """The async hook may read the text; the answer is still returned encoded."""
+    """This function checks that the async hook may read the text; the answer is still returned encoded."""
     latin = {"Content-Type": "text/plain; charset=iso-8859-1"}
     session, seen = _transport(
         httpx.Response(200, json=THROTTLED),
@@ -1582,12 +1595,12 @@ def test_async_retry_answer_hook(fresh: list[float]) -> None:
 
 
 class Picky(Example):
-    """Retries a transport error once only, whatever the policy allows."""
+    """This class retries a transport error once only, whatever the policy allows."""
 
     @override
     def _retry_error(self, exc: BaseException, attempt: int) -> bool:
         """
-        Allow the first retry only.
+        This method allows the first retry only.
 
         Args:
             exc (BaseException): The error.
@@ -1600,12 +1613,12 @@ class Picky(Example):
 
 
 class AsyncPicky(AsyncExample):
-    """The async twin of :class:`Picky`."""
+    """This class is the async twin of :class:`Picky`."""
 
     @override
     def _retry_error(self, exc: BaseException, attempt: int) -> bool:
         """
-        Allow the first retry only.
+        This method allows the first retry only.
 
         Args:
             exc (BaseException): The error.
@@ -1618,7 +1631,7 @@ class AsyncPicky(AsyncExample):
 
 
 def test_retry_error_hook(fresh: list[float]) -> None:
-    """_retry_error may refuse a retry the policy allows; the default allows it."""
+    """This function checks that _retry_error may refuse a retry the policy allows; the default allows it."""
     error = requests.ConnectionError("down")
     session = _session(error, error, _resp(200))
     with pytest.raises(requests.ConnectionError):
@@ -1634,7 +1647,7 @@ def test_retry_error_hook(fresh: list[float]) -> None:
 
 
 def test_async_retry_error_hook(fresh: list[float]) -> None:
-    """The async client asks _retry_error too."""
+    """This function checks that the async client asks _retry_error too."""
     session, seen = _transport(
         httpx.ConnectError("x"), httpx.ConnectError("x"), httpx.Response(200)
     )
@@ -1645,13 +1658,13 @@ def test_async_retry_error_hook(fresh: list[float]) -> None:
 
 
 class Worded(Example):
-    """Logs retries in its own words, and records the events."""
+    """This class logs retries in its own words, and records the events."""
 
     retry_policy = http.RetryPolicy(jitter=False)
 
     def __init__(self, **options: Unpack[wk.ClientOptions]) -> None:
         """
-        Start with no event.
+        This method starts with no event.
 
         Args:
             **options (Unpack[wk.ClientOptions]): The client's options.
@@ -1662,7 +1675,7 @@ class Worded(Example):
     @override
     def _on_retry(self, event: http.RetryEvent) -> None:
         """
-        Record the event and log it.
+        This method records the event and logs it.
 
         Args:
             event (http.RetryEvent): The retry.
@@ -1674,7 +1687,7 @@ class Worded(Example):
 
 
 def test_on_retry_hook(fresh: list[float], caplog: pytest.LogCaptureFixture) -> None:
-    """The default logs today's line; an override gets the secret-free events."""
+    """This function checks that the default logs today's line; an override gets the secret-free events."""
     default = Example(
         session=_session(_resp(503, headers={"Retry-After": "2"}), _resp())
     )
@@ -1703,7 +1716,7 @@ def test_on_retry_hook(fresh: list[float], caplog: pytest.LogCaptureFixture) -> 
 def test_async_on_retry_hook(
     fresh: list[float], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The async client logs the same default line through _on_retry."""
+    """This function checks that the async client logs the same default line through _on_retry."""
     session, _ = _transport(httpx.ReadTimeout("slow"), httpx.Response(200))
     client = AsyncExample(session=session)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
@@ -1714,11 +1727,11 @@ def test_async_on_retry_hook(
 
 
 class Metered(Example):
-    """Counts every answer, as a usage meter would."""
+    """This class counts every answer, as a usage meter would."""
 
     def __init__(self, **options: Unpack[wk.ClientOptions]) -> None:
         """
-        Start with no answer.
+        This method starts with no answer.
 
         Args:
             **options (Unpack[wk.ClientOptions]): The client's options.
@@ -1729,7 +1742,7 @@ class Metered(Example):
     @override
     def _on_answer(self, resp: requests.Response, attempt: int) -> None:
         """
-        Record the answer.
+        This method records the answer.
 
         Args:
             resp (requests.Response): The answer.
@@ -1739,14 +1752,14 @@ class Metered(Example):
 
 
 class AsyncMetered(AsyncExample):
-    """The async twin of :class:`Metered`."""
+    """This class is the async twin of :class:`Metered`."""
 
     answers: ClassVar[list[tuple[int, int]]] = []
 
     @override
     def _on_answer(self, resp: httpx.Response, attempt: int) -> None:
         """
-        Record the answer.
+        This method records the answer.
 
         Args:
             resp (httpx.Response): The answer.
@@ -1756,7 +1769,7 @@ class AsyncMetered(AsyncExample):
 
 
 def test_on_answer_hook(tmp_path: Path) -> None:
-    """_on_answer sees retried and final answers, not cache hits."""
+    """This function checks that _on_answer sees retried and final answers, not cache hits."""
     session = _session(_resp(503), _resp(502), _resp(200, "{}"))
     client = Metered(session=session, cache_dir=tmp_path)
     client._send("GET", "x", cache=True)
@@ -1766,7 +1779,7 @@ def test_on_answer_hook(tmp_path: Path) -> None:
 
 
 def test_async_on_answer_hook() -> None:
-    """The async client passes every answer to _on_answer."""
+    """This function checks that the async client passes every answer to _on_answer."""
     AsyncMetered.answers.clear()
     session, _ = _transport(httpx.Response(429), httpx.Response(200))
     asyncio.run(AsyncMetered(session=session)._send("GET", "x"))
@@ -1774,14 +1787,14 @@ def test_async_on_answer_hook() -> None:
 
 
 class Sized(Example):
-    """Logs each answer's size on the answer line; none for a 204."""
+    """This class logs each answer's size on the answer line; none for a 204."""
 
     @override
     def _describe_answer(
         self, resp: requests.Response, label: str, seconds: float
     ) -> str | None:
         """
-        Word the answer line with the size of the body.
+        This method words the answer line with the size of the body.
 
         Args:
             resp (requests.Response): The answer.
@@ -1797,14 +1810,14 @@ class Sized(Example):
 
 
 class AsyncSized(AsyncExample):
-    """The async twin of :class:`Sized`."""
+    """This class is the async twin of :class:`Sized`."""
 
     @override
     def _describe_answer(
         self, resp: httpx.Response, label: str, seconds: float
     ) -> str | None:
         """
-        Word the answer line with the size of the body.
+        This method words the answer line with the size of the body.
 
         Args:
             resp (httpx.Response): The answer.
@@ -1821,7 +1834,7 @@ class AsyncSized(AsyncExample):
 
 def _answer_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     """
-    Return the DEBUG answer lines logged so far.
+    This function returns the DEBUG answer lines logged so far.
 
     Args:
         caplog (pytest.LogCaptureFixture): The captured records.
@@ -1837,7 +1850,7 @@ def _answer_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def test_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
-    """The default answer line is 0.8's; an override words it or drops it."""
+    """This function checks that the default answer line is 0.8's; an override words it or drops it."""
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         Example(session=_session(_resp(200)))._send("GET", "x", label="series X")
         Sized(session=_session(_resp(503, "busy"), _resp(200, "é")))._send("GET", "y")
@@ -1852,7 +1865,7 @@ def test_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
 
 
 def test_async_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
-    """The async client words its answer lines through the hook too."""
+    """This function checks that the async client words its answer lines through the hook too."""
     session, _ = _transport(httpx.Response(200, content=b"abc"), httpx.Response(204))
     client = AsyncSized(session=session)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -1862,12 +1875,12 @@ def test_async_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
 
 
 class Refusing(Example):
-    """Sends nothing when asked for a negative number of retries."""
+    """This class sends nothing when asked for a negative number of retries."""
 
     @override
     def _no_attempts(self, label: str) -> Exception | None:
         """
-        Refuse the request.
+        This method refuses the request.
 
         Args:
             label (str): Name of the request.
@@ -1879,12 +1892,12 @@ class Refusing(Example):
 
 
 class AsyncRefusing(AsyncExample):
-    """The async twin of :class:`Refusing`."""
+    """This class is the async twin of :class:`Refusing`."""
 
     @override
     def _no_attempts(self, label: str) -> Exception | None:
         """
-        Refuse the request.
+        This method refuses the request.
 
         Args:
             label (str): Name of the request.
@@ -1896,7 +1909,7 @@ class AsyncRefusing(AsyncExample):
 
 
 def test_no_attempts_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A negative count sends once by default; _no_attempts can refuse instead."""
+    """This function checks that a negative count sends once by default; _no_attempts can refuse instead."""
     once = _session(_resp(503, b"busy"), _resp(200))
     with pytest.raises(ExampleError, match="HTTP 503"):
         Example(session=once, max_retries=-1)._send("GET", "x")
@@ -1922,18 +1935,18 @@ def test_no_attempts_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 class _TimeoutMixin:
-    """A wrapper's mixin that declares the timeout as 0.7 typed it."""
+    """This class is a wrapper's mixin that declares the timeout as 0.7 typed it."""
 
     default_timeout: ClassVar[float] = 60.0
 
 
 class Mixed(_TimeoutMixin, Example):
-    """Combines the mixin with the client: mypy checks the types agree."""
+    """This class combines the mixin with the client: mypy checks the types agree."""
 
 
 def _seconds(timeout: float) -> float:
     """
-    Take a timeout typed as a plain number, as wrapper helpers do.
+    This function takes a timeout typed as a plain number, as wrapper helpers do.
 
     Args:
         timeout (float): Seconds.
@@ -1945,7 +1958,7 @@ def _seconds(timeout: float) -> float:
 
 
 def test_timeout_keeps_its_0_7_type() -> None:
-    """The timeout stays a float: mixins and float parameters still type-check."""
+    """This function checks that the timeout stays a float: mixins and float parameters still type-check."""
     client = Mixed()
     assert _seconds(client.timeout) == 60.0
     assert client.connect_timeout is None
@@ -1955,7 +1968,7 @@ def test_timeout_keeps_its_0_7_type() -> None:
 
 
 def test_connect_timeout_on_the_sync_client() -> None:
-    """connect_timeout sends (connect, read) to requests; repr shows it."""
+    """This function checks that connect_timeout sends (connect, read) to requests; repr shows it."""
     session = _session(_resp())
     client = Example(session=session, timeout=120.0, connect_timeout=10.0)
     client._send("GET", "x")
@@ -1964,7 +1977,7 @@ def test_connect_timeout_on_the_sync_client() -> None:
     assert repr(Example()) == "Example(api_key=unset, timeout=30.0)"
 
     class Quick(Example):
-        """Has a connect timeout of its own."""
+        """This class has a connect timeout of its own."""
 
         default_connect_timeout = 5.0
 
@@ -1974,7 +1987,7 @@ def test_connect_timeout_on_the_sync_client() -> None:
 
 
 def test_connect_timeout_on_the_async_client() -> None:
-    """The async client sends httpx.Timeout(timeout, connect=connect_timeout)."""
+    """This function checks that the async client sends httpx.Timeout(timeout, connect=connect_timeout)."""
     session, seen = _transport(httpx.Response(200), httpx.Response(200))
     client = AsyncExample(session=session, timeout=120.0, connect_timeout=10.0)
     assert client._httpx_timeout() == httpx.Timeout(120.0, connect=10.0)
@@ -1996,13 +2009,13 @@ def test_connect_timeout_on_the_async_client() -> None:
 
 
 class Chosen(Example):
-    """Picks its limit from a constructor argument."""
+    """This class picks its limit from a constructor argument."""
 
     def __init__(
         self, *, fast: bool = False, **options: Unpack[wk.ClientOptions]
     ) -> None:
         """
-        Set the limit, then the client.
+        This method sets the limit, then the client.
 
         Args:
             fast (bool): Use the higher limit.
@@ -2013,13 +2026,13 @@ class Chosen(Example):
 
 
 class AsyncChosen(AsyncExample):
-    """The async twin of :class:`Chosen`."""
+    """This class is the async twin of :class:`Chosen`."""
 
     def __init__(
         self, *, fast: bool = False, **options: Unpack[wk.AsyncClientOptions]
     ) -> None:
         """
-        Set the limit, then the client.
+        This method sets the limit, then the client.
 
         Args:
             fast (bool): Use the higher limit.
@@ -2030,7 +2043,7 @@ class AsyncChosen(AsyncExample):
 
 
 def test_rate_limit_set_on_the_instance() -> None:
-    """An instance's rate_limit drives its throttle; the class keeps its own."""
+    """This function checks that an instance's rate_limit drives its throttle; the class keeps its own."""
     assert Chosen(fast=True)._throttle.interval == 0.2
     assert Chosen()._throttle.interval == 1.0
     with pytest.raises(http.RateLimitError):
@@ -2043,7 +2056,7 @@ def test_rate_limit_set_on_the_instance() -> None:
 def test_register_secret_masks_logs_and_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A second secret is masked in log lines, errors and _mask, like the key."""
+    """This function checks that a second secret is masked in log lines, errors and _mask, like the key."""
     client_id = "client-id-0123456789"
     body = json.dumps({"message": f"client {client_id} is not allowed"})
     session = _session(_resp(403, body))
@@ -2064,7 +2077,7 @@ def test_register_secret_masks_logs_and_errors(
 
 
 def test_session_setter_owns_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An owned session is closed when replaced; an assigned one never is."""
+    """This function checks that an owned session is closed when replaced; an assigned one never is."""
     client = Example()
     owned = client.session
     closed: list[bool] = []
@@ -2087,7 +2100,7 @@ def test_session_setter_owns_and_closes(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_async_session_setter() -> None:
-    """The async setter refuses to drop an open owned client; others are kept open."""
+    """This function checks that the async setter refuses to drop an open owned client; others are kept open."""
     client = AsyncExample()
     owned = client.session
     client.session = owned  # the same client: nothing happens
@@ -2108,7 +2121,7 @@ def test_async_session_setter() -> None:
 
 def _redirecting() -> tuple[list[str], httpx.MockTransport]:
     """
-    Build a transport that redirects /x to /y.
+    This function builds a transport that redirects /x to /y.
 
     Returns:
         tuple[list[str], httpx.MockTransport]: The paths requested and the
@@ -2126,7 +2139,7 @@ def _redirecting() -> tuple[list[str], httpx.MockTransport]:
 
 
 def test_allow_redirects() -> None:
-    """allow_redirects reaches requests, and httpx as follow_redirects."""
+    """This function checks that allow_redirects reaches requests, and httpx as follow_redirects."""
     session = _session(_resp(), _resp())
     client = Example(session=session)
     client._send("GET", "x", allow_redirects=False)
@@ -2150,12 +2163,12 @@ def test_allow_redirects() -> None:
 
 
 class PlainAgent(Example):
-    """Sends a plain product/version User-Agent."""
+    """This class sends a plain product/version User-Agent."""
 
     @override
     def _user_agent(self) -> str:
         """
-        Build the plain User-Agent.
+        This method builds the plain User-Agent.
 
         Returns:
             str: ``name/version (+url)``.
@@ -2164,12 +2177,12 @@ class PlainAgent(Example):
 
 
 class AsyncPlainAgent(AsyncExample):
-    """The async twin of :class:`PlainAgent`."""
+    """This class is the async twin of :class:`PlainAgent`."""
 
     @override
     def _user_agent(self) -> str:
         """
-        Build the plain User-Agent.
+        This method builds the plain User-Agent.
 
         Returns:
             str: ``name/version (+url)``.
@@ -2178,7 +2191,7 @@ class AsyncPlainAgent(AsyncExample):
 
 
 def test_user_agent_hook() -> None:
-    """_user_agent sets self.user_agent, which every request sends."""
+    """This function checks that _user_agent sets self.user_agent, which every request sends."""
     plain = "example-client/1.2 (+https://example.org/project)"
     assert Example().user_agent == Example()._user_agent()
     assert Example().user_agent.startswith("Mozilla/5.0 (compatible; wrapkit/")
@@ -2194,19 +2207,19 @@ def test_user_agent_hook() -> None:
 
 
 class Linear(Example):
-    """Retries with a linear backoff, from a policy subclass."""
+    """This class retries with a linear backoff, from a policy subclass."""
 
     @override
     def _retry_policy(self) -> http.RetryPolicy:
         """
-        Use the linear policy.
+        This method uses the linear policy.
 
         Returns:
             http.RetryPolicy: Waits of 1.5, 3, 4.5, ... seconds.
         """
 
         class _Linear(http.RetryPolicy):
-            """Waits backoff * attempt."""
+            """This class waits backoff * attempt."""
 
             def wait(
                 self,
@@ -2215,7 +2228,7 @@ class Linear(Example):
                 retry_after: str | None = None,
             ) -> float:
                 """
-                Return a linear backoff.
+                This method returns a linear backoff.
 
                 Args:
                     attempt (int): The attempt that failed.
@@ -2232,7 +2245,7 @@ class Linear(Example):
 
 
 def test_linear_backoff_through_the_retry_policy_hook(fresh: list[float]) -> None:
-    """A RetryPolicy subclass from _retry_policy sets every wait, options kept."""
+    """This function checks that a RetryPolicy subclass from _retry_policy sets every wait, options kept."""
     session = _session(_resp(500), _resp(503), _resp(502), _resp(200))
     client = Linear(session=session, max_retries=3)
     assert client._send("GET", "x").status_code == 200
@@ -2241,12 +2254,12 @@ def test_linear_backoff_through_the_retry_policy_hook(fresh: list[float]) -> Non
 
 
 class Patient(Example):
-    """Words the give-up warning itself."""
+    """This class words the give-up warning itself."""
 
     @override
     def _on_give_up(self, event: http.GiveUpEvent) -> None:
         """
-        Log the limit too.
+        This method logs the limit too.
 
         Args:
             event (http.GiveUpEvent): What the server asked for.
@@ -2260,7 +2273,7 @@ class Patient(Example):
 
 
 def test_on_give_up_hook(caplog: pytest.LogCaptureFixture) -> None:
-    """The default logs today's line; an override words its own."""
+    """This function checks that the default logs today's line; an override words its own."""
     long_wait = {"Retry-After": "300"}
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         with pytest.raises(ExampleError):
@@ -2287,7 +2300,7 @@ def test_on_give_up_hook_on_the_last_attempt(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    With give_up_on_last, the hook gets last=True on the last attempt.
+    This function checks that, with give_up_on_last, the hook gets last=True on the last attempt.
 
     Without it (a 0.8 override) the hook is not called, and nothing is logged.
     """
@@ -2295,14 +2308,14 @@ def test_on_give_up_hook_on_the_last_attempt(
     seen: list[http.GiveUpEvent] = []
 
     class Noting(Example):
-        """Notes a give-up, as a client that words it in _check would."""
+        """This class notes a give-up, as a client that words it in _check would."""
 
         give_up_on_last = True
 
         @override
         def _on_give_up(self, event: http.GiveUpEvent) -> None:
             """
-            Keep the event.
+            This method keeps the event.
 
             Args:
                 event (http.GiveUpEvent): The give-up.
@@ -2310,12 +2323,12 @@ def test_on_give_up_hook_on_the_last_attempt(
             seen.append(event)
 
     class Older(Example):
-        """A 0.8 override that warns: not called on the last attempt by default."""
+        """This class is a 0.8 override that warns: not called on the last attempt by default."""
 
         @override
         def _on_give_up(self, event: http.GiveUpEvent) -> None:
             """
-            Warn, as a 0.8 override did, without looking at ``event.last``.
+            This method warns, as a 0.8 override did, without looking at ``event.last``.
 
             Args:
                 event (http.GiveUpEvent): The give-up.
@@ -2342,22 +2355,22 @@ def test_on_give_up_hook_on_the_last_attempt(
 
 
 class _Headerless:
-    """A test double of an answer with a status and nothing else, as wrappers write them."""
+    """This class is a test double of an answer with a status and nothing else, as wrappers write them."""
 
     status_code = 503
     encoding = "utf-8"
 
 
 def test_last_answer_headers_are_not_read_without_a_hook() -> None:
-    """As in 0.8, a last retryable answer's headers need give_up_on_last to be read."""
+    """This function checks that, as in 0.8, a last retryable answer's headers need give_up_on_last to be read."""
 
     class Lenient(Example):
-        """Hands every answer back."""
+        """This class hands every answer back."""
 
         @override
         def _check(self, resp: requests.Response, label: str) -> None:
             """
-            Accept the answer.
+            This method accepts the answer.
 
             Args:
                 resp (requests.Response): The answer.
@@ -2376,7 +2389,7 @@ def test_last_answer_headers_are_not_read_without_a_hook() -> None:
 
 
 def test_default_on_give_up_warns_unless_last(caplog: pytest.LogCaptureFixture) -> None:
-    """An override that calls the default gets its warning, and silence when last."""
+    """This function checks that an override that calls the default gets its warning, and silence when last."""
     client = Example()
     event = http.GiveUpEvent("x", "300", 300.0, 120.0)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
@@ -2391,20 +2404,20 @@ def test_default_on_give_up_warns_unless_last(caplog: pytest.LogCaptureFixture) 
 
 
 class EachAttempt(Example):
-    """Logs the request line before every attempt."""
+    """This class logs the request line before every attempt."""
 
     announce_each_attempt = True
 
 
 class AsyncEachAttempt(AsyncExample):
-    """The async twin of :class:`EachAttempt`."""
+    """This class is the async twin of :class:`EachAttempt`."""
 
     announce_each_attempt = True
 
 
 def _request_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     """
-    Return the DEBUG request lines logged so far.
+    This function returns the DEBUG request lines logged so far.
 
     Args:
         caplog (pytest.LogCaptureFixture): The captured records.
@@ -2416,17 +2429,17 @@ def _request_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 class _AnnouncingMixin:
-    """A wrapper mixin that annotates the setting as 0.8 typed it."""
+    """This class is a wrapper mixin that annotates the setting as 0.8 typed it."""
 
     announce_each_attempt: ClassVar[bool] = True
 
 
 class MixedEachAttempt(_AnnouncingMixin, Example):
-    """Type-checks only while the setting keeps its 0.8 type (mypy runs on tests)."""
+    """This class type-checks only while the setting keeps its 0.8 type (mypy runs on tests)."""
 
 
 class EachAttemptAndKinds(Example):
-    """Sets both: logging before every attempt wins."""
+    """This class sets both: logging before every attempt wins."""
 
     announce_each_attempt = True
     announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
@@ -2435,7 +2448,7 @@ class EachAttemptAndKinds(Example):
 def test_announce_each_attempt_wins_over_retry_kinds(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """With both set, and through a mixin, every attempt is announced."""
+    """This function checks that, with both set, and through a mixin, every attempt is announced."""
     for cls in (EachAttemptAndKinds, MixedEachAttempt):
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -2446,7 +2459,7 @@ def test_announce_each_attempt_wins_over_retry_kinds(
 def test_announce_each_attempt(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The request line comes once per attempt, after the throttle; once on a hit."""
+    """This function checks that the request line comes once per attempt, after the throttle; once on a hit."""
     order: list[str] = []
     throttle = _CountingThrottle()
     throttle.wait = lambda: order.append("throttle")  # type: ignore[method-assign]
@@ -2476,7 +2489,7 @@ def test_announce_each_attempt(
 
 
 def test_async_announce_each_attempt(caplog: pytest.LogCaptureFixture) -> None:
-    """The async client announces every attempt too."""
+    """This function checks that the async client announces every attempt too."""
     session, _ = _transport(httpx.Response(500), httpx.Response(200))
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         asyncio.run(
@@ -2487,7 +2500,7 @@ def test_async_announce_each_attempt(caplog: pytest.LogCaptureFixture) -> None:
 
 class Blocked(Example):
     """
-    Waits out a 60-second block after a 429, as if the request were new.
+    This class waits out a 60-second block after a 429, as if the request were new.
 
     5xx answers and transport errors are retried within ``max_retries``; a
     429 restarts that count, within an answer budget of the same size, and
@@ -2502,7 +2515,7 @@ class Blocked(Example):
     @override
     def _retry_policy(self) -> http.RetryPolicy:
         """
-        Give the 429 retries a budget of their own.
+        This method gives the 429 retries a budget of their own.
 
         Returns:
             http.RetryPolicy: The policy, ``answer_retries`` as ``max_retries``.
@@ -2515,7 +2528,7 @@ class Blocked(Example):
         self, resp: requests.Response, attempt: int
     ) -> http.AnswerRetry | None:
         """
-        Retry a 429 after the block, as a fresh request.
+        This method retries a 429 after the block, as a fresh request.
 
         Args:
             resp (requests.Response): The answer.
@@ -2531,7 +2544,7 @@ class Blocked(Example):
     @override
     def _on_retry(self, event: http.RetryEvent) -> None:
         """
-        Word the 429 retries in the wrapper's own line.
+        This method words the 429 retries in the wrapper's own line.
 
         Args:
             event (http.RetryEvent): The retry.
@@ -2549,7 +2562,7 @@ class Blocked(Example):
 
 
 class AsyncBlocked(AsyncExample):
-    """The async twin of :class:`Blocked`, without its own retry line."""
+    """This class is the async twin of :class:`Blocked`, without its own retry line."""
 
     retry_policy = http.RetryPolicy(
         statuses=frozenset({500, 502, 503, 504}), jitter=False, answer_retries=2
@@ -2561,7 +2574,7 @@ class AsyncBlocked(AsyncExample):
         self, resp: httpx.Response, attempt: int
     ) -> http.AnswerRetry | None:
         """
-        Retry a 429 after the block, as a fresh request.
+        This method retries a 429 after the block, as a fresh request.
 
         Args:
             resp (httpx.Response): The answer.
@@ -2578,7 +2591,7 @@ class AsyncBlocked(AsyncExample):
 def test_answer_retries_restart_and_announce(
     fresh: list[float], caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
-    """A 429 starts the 5xx count afresh, with a new request line; 5xx do not."""
+    """This function checks that a 429 starts the 5xx count afresh, with a new request line; 5xx do not."""
     session = _session(_resp(503), _resp(429), _resp(503), _resp(503), _resp(200))
     client = Blocked(session=session, max_retries=2, cache_dir=tmp_path)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -2604,10 +2617,10 @@ def test_answer_retries_restart_and_announce(
 
 
 def test_announce_retry_kinds_empty(caplog: pytest.LogCaptureFixture) -> None:
-    """An empty announce_retry_kinds announces once per _send, as the default does."""
+    """This function checks that an empty announce_retry_kinds announces once per _send, as the default does."""
 
     class Once(Example):
-        """Names no retry kind."""
+        """This class names no retry kind."""
 
         announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset()
 
@@ -2619,7 +2632,7 @@ def test_announce_retry_kinds_empty(caplog: pytest.LogCaptureFixture) -> None:
 def test_async_answer_retries_restart_and_announce(
     fresh: list[float], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The async client restarts and announces after an answer retry too."""
+    """This function checks that the async client restarts and announces after an answer retry too."""
     session, seen = _transport(
         httpx.Response(500),
         httpx.Response(429),
@@ -2640,7 +2653,7 @@ def test_async_answer_retries_restart_and_announce(
 
 
 def test_retry_policy_for_one_request(fresh: list[float]) -> None:
-    """A retry_policy passed to _send replaces _policy for that request only."""
+    """This function checks that a retry_policy passed to _send replaces _policy for that request only."""
     one_shot = http.RetryPolicy(max_retries=1, backoff=5.0, jitter=False)
     session = _session(_resp(503), _resp(503), _resp(503), _resp(200))
     client = Example(session=session)
@@ -2667,7 +2680,7 @@ def test_retry_policy_for_one_request(fresh: list[float]) -> None:
 
 
 def test_async_retry_policy_for_one_request(fresh: list[float]) -> None:
-    """The async _send takes a retry_policy too, with the options applied."""
+    """This function checks that the async _send takes a retry_policy too, with the options applied."""
     session, seen = _transport(
         httpx.Response(500), httpx.Response(500), httpx.Response(500)
     )
@@ -2683,13 +2696,13 @@ def test_async_retry_policy_for_one_request(fresh: list[float]) -> None:
 
 
 class Live(Backoff):
-    """Reads its backoff base for every request."""
+    """This class reads its backoff base for every request."""
 
     live_retry_policy = True
 
 
 class AsyncLive(AsyncExample):
-    """Reads its retry count for every request."""
+    """This class reads its retry count for every request."""
 
     live_retry_policy = True
     tries: ClassVar[int] = 2
@@ -2697,7 +2710,7 @@ class AsyncLive(AsyncExample):
     @override
     def _retry_policy(self) -> http.RetryPolicy:
         """
-        Build the policy from the class's count.
+        This method builds the policy from the class's count.
 
         Returns:
             http.RetryPolicy: Exact waits, ``tries`` retries.
@@ -2706,7 +2719,7 @@ class AsyncLive(AsyncExample):
 
 
 def test_live_retry_policy(fresh: list[float]) -> None:
-    """A changed attribute applies to the next request; retry_policy still wins."""
+    """This function checks that a changed attribute applies to the next request; retry_policy still wins."""
     script = [_resp(500), _resp(500), _resp(200)]
     Live(backoff_base=3.0, session=_session(*script))._send("GET", "x")
     assert fresh == [1.0, 3.0]
@@ -2730,7 +2743,7 @@ def test_live_retry_policy(fresh: list[float]) -> None:
 
 
 def test_async_live_retry_policy(fresh: list[float]) -> None:
-    """The async client rebuilds the policy per request too."""
+    """This function checks that the async client rebuilds the policy per request too."""
     session, seen = _transport(*[httpx.Response(500)] * 5)
     client = AsyncLive(session=session)
     with pytest.raises(ExampleError):
@@ -2747,12 +2760,12 @@ def test_async_live_retry_policy(fresh: list[float]) -> None:
 
 
 class Wrapping(Example):
-    """Wraps transport failures in its own error, as some wrappers promise."""
+    """This class wraps transport failures in its own error, as some wrappers promise."""
 
     @override
     def _transport_error(self, exc: BaseException, label: str) -> BaseException:
         """
-        Build the wrapper's error.
+        This method builds the wrapper's error.
 
         Args:
             exc (BaseException): The library's error.
@@ -2765,12 +2778,12 @@ class Wrapping(Example):
 
 
 class AsyncWrapping(AsyncExample):
-    """The async twin of :class:`Wrapping`."""
+    """This class is the async twin of :class:`Wrapping`."""
 
     @override
     def _transport_error(self, exc: BaseException, label: str) -> BaseException:
         """
-        Build the wrapper's error.
+        This method builds the wrapper's error.
 
         Args:
             exc (BaseException): The library's error.
@@ -2783,7 +2796,7 @@ class AsyncWrapping(AsyncExample):
 
 
 def test_transport_error_hook() -> None:
-    """The default raises the masked copy; an override raises its own error."""
+    """This function checks that the default raises the masked copy; an override raises its own error."""
     error = requests.ConnectionError(f"refused /x?api_key={KEY}")
     client = Wrapping(session=_session(error), api_key=KEY, max_retries=0)
     with pytest.raises(ExampleError) as caught:
@@ -2801,7 +2814,7 @@ def test_transport_error_hook() -> None:
 
 
 def test_async_transport_error_hook() -> None:
-    """The async client lets _transport_error choose the error too."""
+    """This function checks that the async client lets _transport_error choose the error too."""
     session, _ = _transport(httpx.ConnectError(f"refused ?api_key={KEY}"))
     client = AsyncWrapping(session=session, api_key=KEY, max_retries=0)
     with pytest.raises(
@@ -2818,26 +2831,26 @@ def test_async_transport_error_hook() -> None:
 
 
 class Chained(Example):
-    """Keeps a masked copy of a transport error's causes."""
+    """This class keeps a masked copy of a transport error's causes."""
 
     chain_transport_cause = True
 
 
 class AsyncChained(AsyncExample):
-    """The async twin of :class:`Chained`."""
+    """This class is the async twin of :class:`Chained`."""
 
     chain_transport_cause = True
 
 
 class ChainedWrapping(Wrapping):
-    """Raises its own error, from the masked causes."""
+    """This class raises its own error, from the masked causes."""
 
     chain_transport_cause = True
 
 
 def _connection_failure() -> tuple[requests.ConnectionError, list[BaseException]]:
     """
-    Build the chain ``requests`` raises for a refused connection.
+    This function builds the chain ``requests`` raises for a refused connection.
 
     ``requests`` raises its ``ConnectionError`` while handling urllib3's
     ``MaxRetryError`` (its context), which is raised from the
@@ -2861,7 +2874,7 @@ def _connection_failure() -> tuple[requests.ConnectionError, list[BaseException]
 
 def _causes(error: BaseException) -> list[wk.TransportCause]:
     """
-    Follow an error's ``__cause__`` chain.
+    This function follows an error's ``__cause__`` chain.
 
     Args:
         error (BaseException): The error raised.
@@ -2879,7 +2892,7 @@ def _causes(error: BaseException) -> list[wk.TransportCause]:
 
 
 def test_transport_cause_chain_is_masked() -> None:
-    """Every level of a nested chain is copied with the key masked, and only copied."""
+    """This function checks that every level of a nested chain is copied with the key masked, and only copied."""
     error, levels = _connection_failure()
     client = Chained(session=_session(error), api_key=KEY, max_retries=0)
     with pytest.raises(requests.ConnectionError) as caught:
@@ -2911,7 +2924,7 @@ def test_transport_cause_chain_is_masked() -> None:
 
 
 def test_transport_cause_depth_loops_and_default() -> None:
-    """At most five causes; loops end; an error without one is copied itself."""
+    """This function checks that there are at most five causes, loops end, and an error without one is copied itself."""
     deep: BaseException = OSError("level 0")
     for level in range(1, 9):
         outer = OSError(f"level {level}")
@@ -2958,7 +2971,7 @@ def test_transport_cause_depth_loops_and_default() -> None:
 
 
 def test_transport_cause_under_the_wrappers_error() -> None:
-    """An error from _transport_error is raised from the masked causes too."""
+    """This function checks that an error from _transport_error is raised from the masked causes too."""
     error, _ = _connection_failure()
     client = ChainedWrapping(session=_session(error), api_key=KEY, max_retries=0)
     with pytest.raises(ExampleError) as caught:
@@ -2968,7 +2981,7 @@ def test_transport_cause_under_the_wrappers_error() -> None:
 
 
 def test_transport_error_keeps_no_context() -> None:
-    """The original is neither the cause nor the context of the error raised."""
+    """This function checks that the original is neither the cause nor the context of the error raised."""
     error, _ = _connection_failure()
     with pytest.raises(requests.ConnectionError) as plain:
         Example(session=_session(error), api_key=KEY, max_retries=0)._send("GET", "x")
@@ -2991,7 +3004,7 @@ def test_transport_error_keeps_no_context() -> None:
 
 
 def test_async_transport_cause_chain() -> None:
-    """The async client chains masked copies of httpx's causes."""
+    """This function checks that the async client chains masked copies of httpx's causes."""
     inner = OSError(f"connect to ?api_key={KEY} failed")
     error = httpx.ConnectError(f"refused ?api_key={KEY}")
     error.__cause__ = inner
@@ -3009,12 +3022,12 @@ def test_async_transport_cause_chain() -> None:
 
 
 class Routed(HeaderKey):
-    """Sends the key only to data routes, and under another name to admin."""
+    """This class sends the key only to data routes, and under another name to admin."""
 
     @override
     def _key_header_for(self, path_or_url: str) -> str | None:
         """
-        Pick the key header by route.
+        This method picks the key header by route.
 
         Args:
             path_or_url (str): The request's path.
@@ -3030,12 +3043,12 @@ class Routed(HeaderKey):
 
 
 class AsyncRouted(AsyncHeaderKey):
-    """The async twin of :class:`Routed`."""
+    """This class is the async twin of :class:`Routed`."""
 
     @override
     def _key_header_for(self, path_or_url: str) -> str | None:
         """
-        Send the key to data routes only.
+        This method sends the key to data routes only.
 
         Args:
             path_or_url (str): The request's path.
@@ -3047,7 +3060,7 @@ class AsyncRouted(AsyncHeaderKey):
 
 
 def test_key_header_per_route(caplog: pytest.LogCaptureFixture) -> None:
-    """_key_header_for picks the header, or none; the key stays masked."""
+    """This function checks that _key_header_for picks the header, or none; the key stays masked."""
     session = _session(_resp(), _resp(), _resp(), _resp(403, f"bad key {KEY}"))
     client = Routed(session=session, api_key=KEY)
     client._send("GET", "data/series")
@@ -3076,14 +3089,14 @@ def test_key_header_per_route(caplog: pytest.LogCaptureFixture) -> None:
 
 
 class Capped(Example):
-    """Caps the requests in flight with a process-wide lock."""
+    """This class caps the requests in flight with a process-wide lock."""
 
     lock = threading.Lock()
 
     @override
     def _attempt_guard(self) -> contextlib.AbstractContextManager[object]:
         """
-        Hold the lock around each send.
+        This method holds the lock around each send.
 
         Returns:
             contextlib.AbstractContextManager[object]: The lock.
@@ -3092,14 +3105,14 @@ class Capped(Example):
 
 
 class AsyncCapped(AsyncExample):
-    """The async twin of :class:`Capped`, with an asyncio lock."""
+    """This class is the async twin of :class:`Capped`, with an asyncio lock."""
 
     lock: asyncio.Lock | None = None
 
     @override
     def _attempt_guard(self) -> contextlib.AbstractAsyncContextManager[object]:
         """
-        Hold the lock around each send.
+        This method holds the lock around each send.
 
         Returns:
             contextlib.AbstractAsyncContextManager[object]: The lock.
@@ -3110,7 +3123,7 @@ class AsyncCapped(AsyncExample):
 
 
 def test_attempt_guard_hook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The guard is held during each send and released during the back-off."""
+    """This function checks that the guard is held during each send and released during the back-off."""
     order: list[str] = []
     monkeypatch.setattr(
         time, "sleep", lambda _: order.append(f"sleep {Capped.lock.locked()}")
@@ -3131,7 +3144,7 @@ def test_attempt_guard_hook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_async_attempt_guard_hook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The async client holds its async guard around each send only."""
+    """This function checks that the async client holds its async guard around each send only."""
     order: list[str] = []
     client: AsyncCapped
 
@@ -3154,7 +3167,7 @@ def test_async_attempt_guard_hook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_timeout_for_one_request() -> None:
-    """A timeout passed to _send replaces the client's for that request."""
+    """This function checks that a timeout passed to _send replaces the client's for that request."""
     session = _session(_resp(), _resp())
     client = Example(session=session, timeout=5.0)
     client._send("GET", "archive", timeout=(10.0, 600.0))
@@ -3198,7 +3211,7 @@ PER_2_MIN = http.RateLimit(per_minute=2, source="https://api.example.org/limits"
 
 
 class Mapped(Example):
-    """Declares limits for a path, a host, a longer URL and a named call."""
+    """This class declares limits for a path, a host, a longer URL and a named call."""
 
     rate_limit = http.RateLimit(requests_per_second=2.0)
     rate_limits: ClassVar[Mapping[str, http.RateLimit | http.EndpointLimit]] = {
@@ -3213,7 +3226,7 @@ class Mapped(Example):
 
 
 class AsyncMapped(AsyncExample):
-    """The async twin of :class:`Mapped`."""
+    """This class is the async twin of :class:`Mapped`."""
 
     rate_limit = Mapped.rate_limit
     rate_limits = Mapped.rate_limits
@@ -3221,7 +3234,7 @@ class AsyncMapped(AsyncExample):
 
 def _entry(client: wk.BaseClient | wk.AsyncBaseClient, path: str) -> str | None:
     """
-    Name the ``rate_limits`` entry a request waits on.
+    This function names the ``rate_limits`` entry a request waits on.
 
     Args:
         client (wk.BaseClient | wk.AsyncBaseClient): The client.
@@ -3242,7 +3255,7 @@ def _entry(client: wk.BaseClient | wk.AsyncBaseClient, path: str) -> str | None:
 def test_rate_limits_longest_prefix_at_a_boundary(
     cls: type[wk.BaseClient | wk.AsyncBaseClient],
 ) -> None:
-    """The longest entry ending at a boundary wins, in any case, query ignored."""
+    """This function checks that the longest entry ending at a boundary wins, in any case, query ignored."""
     client = cls()
     special = f"{FILES}/bulk/Special/"
     expected = {
@@ -3273,7 +3286,7 @@ def test_rate_limits_longest_prefix_at_a_boundary(
 
 @pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
 def test_rate_limits_keys(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
-    """Keys come from the stem and path, the host, host and path, or the entry."""
+    """This function checks that keys come from the stem and path, the host, host and path, or the entry."""
     client = cls()
     keys = {name: spec.key for name, spec in client._endpoints.items()}
     assert keys == {
@@ -3290,11 +3303,11 @@ def test_rate_limits_keys(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None
 
 
 class TieredMap(Tiered):
-    """Has a key-dependent throttle key and a key-dependent table."""
+    """This class has a key-dependent throttle key and a key-dependent table."""
 
     def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
         """
-        Allow more to callers with a key.
+        This method allows more to callers with a key.
 
         Returns:
             Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
@@ -3303,7 +3316,7 @@ class TieredMap(Tiered):
 
 
 def test_rate_limits_follow_the_key() -> None:
-    """A table may depend on the key; the key-dependent stem carries over."""
+    """This function checks that a table may depend on the key; the key-dependent stem carries over."""
     keyed = TieredMap(api_key=KEY)._throttle_for("price")
     anonymous = TieredMap()._throttle_for("price")
     assert (keyed.interval, anonymous.interval) == (2.0, 30.0)
@@ -3312,11 +3325,11 @@ def test_rate_limits_follow_the_key() -> None:
 
 
 class Routed09(Example):
-    """Reads its table from an attribute set before ``super().__init__``."""
+    """This class reads its table from an attribute set before ``super().__init__``."""
 
     def __init__(self, route: str, **options: Unpack[wk.ClientOptions]) -> None:
         """
-        Keep the route, then set the client up.
+        This method keeps the route, then sets the client up.
 
         Args:
             route (str): The path with a limit of its own.
@@ -3327,7 +3340,7 @@ class Routed09(Example):
 
     def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
         """
-        Limit the route given to the constructor.
+        This method limits the route given to the constructor.
 
         Returns:
             Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
@@ -3336,17 +3349,17 @@ class Routed09(Example):
 
 
 def test_rate_limits_hook_sees_the_instance() -> None:
-    """_rate_limits runs after attributes set before super().__init__."""
+    """This function checks that _rate_limits runs after attributes set before super().__init__."""
     client = Routed09("reports")
     assert _entry(client, "reports/1") == "reports"
     assert _entry(client, "price") is None
 
 
 def test_rate_limits_without_a_throttle_key() -> None:
-    """Without a base URL or throttle key a path entry keeps a private budget."""
+    """This function checks that, without a base URL or throttle key, a path entry keeps a private budget."""
 
     class Bare(Example):
-        """Has no base URL."""
+        """This class has no base URL."""
 
         default_base_url = ""
         rate_limits = MappingProxyType({"data": PER_2_MIN})
@@ -3359,10 +3372,10 @@ def test_rate_limits_without_a_throttle_key() -> None:
 
 
 def test_rate_limits_conflicting_keys() -> None:
-    """Two entries of one key must state one limit; the source may differ."""
+    """This function checks that two entries of one key must state one limit; the source may differ."""
 
     class Clash(Example):
-        """Gives two entries one key and two limits."""
+        """This class gives two entries one key and two limits."""
 
         rate_limits = MappingProxyType(
             {
@@ -3375,7 +3388,7 @@ def test_rate_limits_conflicting_keys() -> None:
         Clash()
 
     class Agree(Example):
-        """Gives two entries one key and one limit, from two sources."""
+        """This class gives two entries one key and one limit, from two sources."""
 
         rate_limits = MappingProxyType(
             {
@@ -3391,7 +3404,7 @@ def test_rate_limits_conflicting_keys() -> None:
 
 
 def test_rate_limits_clamp_the_callers_rate() -> None:
-    """A slower caller's rate applies to an entry; a faster one gives way."""
+    """This function checks that a slower caller's rate applies to an entry; a faster one gives way."""
     assert Mapped()._throttle_for("price").interval == 30.0
     assert Mapped(requests_per_second=1.0)._throttle_for("price").interval == 30.0
     slow = Mapped(requests_per_second=0.01)
@@ -3404,7 +3417,7 @@ def test_rate_limits_clamp_the_callers_rate() -> None:
         AsyncMapped(requests_per_second=4.0)
 
     class Slow(Mapped):
-        """Has a default rate slower than every limit."""
+        """This class has a default rate slower than every limit."""
 
         default_rate = 0.001
 
@@ -3415,7 +3428,7 @@ def test_rate_limits_clamp_the_callers_rate() -> None:
 def test_rate_limits_build_lazily_once(
     cls: type[wk.BaseClient | wk.AsyncBaseClient],
 ) -> None:
-    """Nothing is built at construction; each entry is built once, on first use."""
+    """This function checks that nothing is built at construction; each entry is built once, on first use."""
     client = cls()
     assert client._endpoint_throttles == {}
     assert set(http._SHARED) == {"api.example.org"}
@@ -3428,7 +3441,7 @@ def test_rate_limits_build_lazily_once(
 
 @pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
 def test_rate_limits_within(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
-    """A within entry chains on the default throttle, even a prebuilt one."""
+    """This function checks that a within entry chains on the default throttle, even a prebuilt one."""
     client = cls()
     assert client._throttle_for("datasets/ABC").within is client._throttle
     assert client._throttle_for("price").within is None
@@ -3440,7 +3453,7 @@ def test_rate_limits_within(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> No
 
 
 def test_send_with_a_named_entry(fresh: list[float]) -> None:
-    """_send(throttle="name") waits on that entry; an unknown name raises."""
+    """This function checks that _send(throttle="name") waits on that entry; an unknown name raises."""
     session = _session(_resp(), _resp(), _resp())
     client = Mapped(session=session)
     client._send("GET", "query", throttle="cube")
@@ -3458,7 +3471,7 @@ def test_send_with_a_named_entry(fresh: list[float]) -> None:
 
 
 def test_async_send_with_a_named_entry(fresh: list[float]) -> None:
-    """The async _send takes an entry's name too."""
+    """This function checks that the async _send takes an entry's name too."""
     transport, seen = _transport(httpx.Response(200), httpx.Response(200))
     client = AsyncMapped(session=transport)
 
@@ -3476,16 +3489,16 @@ def test_async_send_with_a_named_entry(fresh: list[float]) -> None:
 
 
 def test_no_entries_keep_0_8_behaviour() -> None:
-    """Without entries nothing new is built, keyed or called."""
+    """This function checks that, without entries, nothing new is built, keyed or called."""
 
     class Counted(Example):
-        """Counts the calls of _throttle_key."""
+        """This class counts the calls of _throttle_key."""
 
         calls = 0
 
         def _throttle_key(self) -> str | None:
             """
-            Count the call.
+            This method counts the call.
 
             Returns:
                 str | None: The default key.
@@ -3507,11 +3520,11 @@ def test_no_entries_keep_0_8_behaviour() -> None:
 
 
 class Normalised(Mapped):
-    """Normalises paths before using the declared entries."""
+    """This class normalises paths before using the declared entries."""
 
     def _throttle_for(self, path_or_url: str) -> http.Throttle:
         """
-        Treat a ``v2/`` path as its v1 twin.
+        This method treats a ``v2/`` path as its v1 twin.
 
         Args:
             path_or_url (str): The request's path.
@@ -3526,7 +3539,7 @@ class Normalised(Mapped):
 
 
 def test_endpoint_throttle_from_an_overridden_throttle_for() -> None:
-    """A subclass that overrides _throttle_for still gets the declared entries."""
+    """This function checks that a subclass that overrides _throttle_for still gets the declared entries."""
     client = Normalised()
     assert client._throttle_for("v2/price") is client._throttle_for("price")
     assert client._throttle_for("v2/price").interval == 30.0

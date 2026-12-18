@@ -1,5 +1,5 @@
 """
-Query building and page parsing shared by the wrappers of OData JSON services.
+This module holds the query building and page parsing shared by the wrappers of OData JSON services.
 
 Wrappers of OData services (versions 2, 3 and 4) each built ``$filter``
 clauses by hand, quoted string literals their own way, paged with
@@ -36,23 +36,23 @@ its users already catch. Mistakes in the caller's own arguments raise
 ``ValueError`` or ``TypeError``.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import decimal
-import json
-import math
-import numbers
-import re
-import uuid
-from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import urljoin
+import datetime as dt  # For date and date-time literals
+import decimal  # For Decimal number literals
+import json  # For decoding JSON answers given as text
+import math  # For rejecting non-finite numbers
+import numbers  # For recognising integer and real literals
+import re  # For the property-path and verbose-date patterns
+import uuid  # For GUID literals
+from collections.abc import Iterable, Mapping  # For spotting lists and JSON objects
+from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and the Page tuple
+from urllib.parse import urljoin  # For resolving the next-page link
 
-import pandas as pd
+import pandas as pd  # For the entity frames and verbose dates
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence  # For type hints of option lists
 
 __all__ = [
     "ODataError",
@@ -97,7 +97,7 @@ _RESULTS_KEYS = frozenset({"results", "__count", "__next"})
 
 
 class ODataError(RuntimeError):
-    """An OData service answered with an error, or with something that is not OData."""
+    """This class signals that an OData service answered with an error, or with something that is not OData."""
 
 
 # --------------------------------------------------------------------------- #
@@ -105,7 +105,7 @@ class ODataError(RuntimeError):
 # --------------------------------------------------------------------------- #
 def _version(version: int) -> int:
     """
-    Check an OData version number.
+    This function checks an OData version number.
 
     Args:
         version (int): 2, 3 or 4.
@@ -124,7 +124,7 @@ def _version(version: int) -> int:
 
 def path(text: str) -> str:
     """
-    Check a property path such as ``Name`` or ``Address/City``.
+    This function checks a property path such as ``Name`` or ``Address/City``.
 
     Each segment must be an OData identifier: a letter or underscore, then
     letters, digits or underscores. Nothing else (spaces, quotes, operators,
@@ -152,7 +152,7 @@ def path(text: str) -> str:
 
 def _quote(text: str) -> str:
     """
-    Quote a string literal, doubling the single quotes inside it.
+    This function quotes a string literal, doubling the single quotes inside it.
 
     Args:
         text (str): The text.
@@ -165,7 +165,7 @@ def _quote(text: str) -> str:
 
 def _instant(value: dt.datetime, version: int) -> str:
     """
-    Render a date and time as a literal.
+    This function renders a date and time as a literal.
 
     Args:
         value (dt.datetime): The instant; aware or naive.
@@ -195,7 +195,7 @@ def _instant(value: dt.datetime, version: int) -> str:
 
 def _number(value: object, version: int) -> str | None:
     """
-    Render a number as a literal, or return ``None`` if it is not one.
+    This function renders a number as a literal, or returns ``None`` if it is not one.
 
     Args:
         value (object): The value.
@@ -224,7 +224,7 @@ def _number(value: object, version: int) -> str | None:
 
 def _temporal(value: object, version: int) -> str | None:
     """
-    Render a date, a date and time or a GUID as a literal.
+    This function renders a date, a date and time or a GUID as a literal.
 
     Args:
         value (object): The value.
@@ -251,7 +251,7 @@ def _temporal(value: object, version: int) -> str | None:
 
 def literal(value: object, *, version: int = 4) -> str:
     """
-    Render a Python value as an OData literal for a ``$filter``.
+    This function renders a Python value as an OData literal for a ``$filter``.
 
     ============================  ========================  ===========================
     Value                         OData 4                   OData 2 and 3
@@ -305,7 +305,7 @@ def literal(value: object, *, version: int = 4) -> str:
 # --------------------------------------------------------------------------- #
 def compare(name: str, op: str, value: object, *, version: int = 4) -> str:
     """
-    Build a comparison: ``Year ge 2020``, ``Name eq 'it''s'``.
+    This function builds a comparison: ``Year ge 2020``, ``Name eq 'it''s'``.
 
     Args:
         name (str): The property path (checked by :func:`path`).
@@ -329,7 +329,7 @@ def compare(name: str, op: str, value: object, *, version: int = 4) -> str:
 
 def all_of(*clauses: str | None) -> str:
     """
-    Join conditions with ``and``, each in parentheses.
+    This function joins conditions with ``and``, each in parentheses.
 
     Empty conditions and ``None`` are skipped, so optional conditions can be
     passed as they are. One condition is returned as it is.
@@ -346,7 +346,7 @@ def all_of(*clauses: str | None) -> str:
 
 def any_of(*clauses: str | None) -> str:
     """
-    Join conditions with ``or``, each in parentheses.
+    This function joins conditions with ``or``, each in parentheses.
 
     Combine the result with others through :func:`all_of` or :func:`any_of`,
     which put it in parentheses; pasted next to an ``and`` by hand it would
@@ -363,7 +363,7 @@ def any_of(*clauses: str | None) -> str:
 
 def _join(word: str, clauses: Iterable[str | None]) -> str:
     """
-    Join non-empty conditions with a logical operator.
+    This function joins non-empty conditions with a logical operator.
 
     Args:
         word (str): ``and`` or ``or``.
@@ -382,7 +382,7 @@ def one_of(
     name: str, values: object, *, version: int = 4, in_operator: bool = False
 ) -> str:
     """
-    Build the condition that a property equals one of several values.
+    This function builds the condition that a property equals one of several values.
 
     By default this is a chain of ``eq`` joined by ``or``, which every OData
     version reads. ``in_operator=True`` writes ``Name in ('a','b')`` instead:
@@ -427,7 +427,7 @@ def contains(
     name: str, text: str, *, version: int = 4, ignore_case: bool = False
 ) -> str:
     """
-    Build the condition that a text property contains a substring.
+    This function builds the condition that a text property contains a substring.
 
     Args:
         name (str): The property path.
@@ -458,7 +458,7 @@ def contains(
 # --------------------------------------------------------------------------- #
 def _count_arg(value: int | None, name: str) -> str | None:
     """
-    Check a ``top``/``skip`` argument.
+    This function checks a ``top``/``skip`` argument.
 
     Args:
         value (int | None): A count of rows.
@@ -480,7 +480,7 @@ def _count_arg(value: int | None, name: str) -> str | None:
 
 def _items(value: str | Sequence[str] | None) -> list[str]:
     """
-    Split a comma-separated option or a sequence into its items.
+    This function splits a comma-separated option or a sequence into its items.
 
     Args:
         value (str | Sequence[str] | None): ``"A,B"`` or ``["A", "B"]``.
@@ -496,7 +496,7 @@ def _items(value: str | Sequence[str] | None) -> list[str]:
 
 def _order_item(text: str) -> str:
     """
-    Check one ``$orderby`` item: a path, then ``asc`` or ``desc`` if given.
+    This function checks one ``$orderby`` item: a path, then ``asc`` or ``desc`` if given.
 
     Args:
         text (str): ``Year`` or ``Year desc``.
@@ -531,7 +531,7 @@ def query(  # ruff: ignore[too-many-arguments] - one argument per OData query op
     format: str | None = None,  # ruff: ignore[builtin-argument-shadowing] - mirrors the OData $format option
 ) -> list[tuple[str, str]]:
     """
-    Build the system query options of a request, as (name, value) pairs.
+    This function builds the system query options of a request, as (name, value) pairs.
 
     Options left at their default are left out. ``select``, ``expand`` and
     ``orderby`` take a comma-separated string or a list; each item is checked
@@ -589,7 +589,7 @@ def next_page(
     page_size: int, fetched: int, limit: int | None = None
 ) -> tuple[int, int] | None:
     """
-    Return the ``$top`` and ``$skip`` of the next page of client-side paging.
+    This function returns the ``$top`` and ``$skip`` of the next page of client-side paging.
 
     For services that page only when asked (``$top``/``$skip``). A wrapper
     loops until this returns ``None`` or a page comes back short::
@@ -632,7 +632,7 @@ def next_page(
 # --------------------------------------------------------------------------- #
 class Page(NamedTuple):
     """
-    One page of an OData collection.
+    This class holds one page of an OData collection.
 
     Attributes:
         rows (list[dict[str, Any]]): The entities, as the service sent them
@@ -650,7 +650,7 @@ class Page(NamedTuple):
 
 def _decode(payload: object, source: str, error: type[Exception]) -> object:
     """
-    Decode JSON text; return anything else (already decoded) as it is.
+    This function decodes JSON text and returns anything else (already decoded) as it is.
 
     Args:
         payload (object): JSON text (``str`` or ``bytes``) or decoded JSON.
@@ -677,7 +677,7 @@ def _decode(payload: object, source: str, error: type[Exception]) -> object:
 
 def error_message(payload: object) -> str | None:
     """
-    Return the message of an OData error answer, or ``None`` if it is not one.
+    This function returns the message of an OData error answer, or ``None`` if it is not one.
 
     Reads OData 4 (``{"error": {"code", "message", "details"}}``), OData 2
     and 3 verbose (``{"error": {"code", "message": {"lang", "value"}}}``) and
@@ -719,7 +719,7 @@ def error_message(payload: object) -> str | None:
 
 def _message_text(message: object) -> str:
     """
-    Return the text of an error message: a string or ``{"lang", "value"}``.
+    This function returns the text of an error message: a string or ``{"lang", "value"}``.
 
     Args:
         message (object): The ``message`` member.
@@ -734,7 +734,7 @@ def _message_text(message: object) -> str:
 
 def _total(value: object) -> int | None:
     """
-    Read a count, sent as a number or (OData 2 and 3, IEEE754Compatible) a string.
+    This function reads a count, sent as a number or (OData 2 and 3, IEEE754Compatible) a string.
 
     Args:
         value (object): The count member.
@@ -751,7 +751,7 @@ def _total(value: object) -> int | None:
 
 def _member(data: Mapping[str, Any], *names: str) -> object:
     """
-    Return the first of several members present in an object.
+    This function returns the first of several members present in an object.
 
     Args:
         data (Mapping[str, Any]): The object.
@@ -771,7 +771,7 @@ def parse_page(
     error: type[Exception] = ODataError,
 ) -> Page:
     """
-    Read one page of a collection from an OData JSON answer.
+    This function reads one page of a collection from an OData JSON answer.
 
     Three shapes are read:
 
@@ -837,7 +837,7 @@ def parse_page(
 # --------------------------------------------------------------------------- #
 def _is_metadata(key: str) -> bool:
     """
-    Tell whether a member is metadata rather than a property.
+    This function tells whether a member is metadata rather than a property.
 
     Property names are identifiers, so a name with ``@`` (an OData 4 or
     JSON light annotation), an ``odata.`` prefix or ``__metadata`` is not one.
@@ -853,7 +853,7 @@ def _is_metadata(key: str) -> bool:
 
 def _clean(value: object) -> object:
     """
-    Strip metadata from a nested value (an expanded entity or collection).
+    This function strips metadata from a nested value (an expanded entity or collection).
 
     Args:
         value (object): A property value.
@@ -877,7 +877,7 @@ def _clean(value: object) -> object:
 
 def strip_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
     """
-    Return an entity without its metadata, in expanded entities too.
+    This function returns an entity without its metadata, in expanded entities too.
 
     Drops annotations (``@odata.etag``, ``Name@odata.navigationLink``),
     JSON light ``odata.*`` members, OData 2 and 3 ``__metadata`` and deferred
@@ -901,7 +901,7 @@ def strip_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _verbose_dates(column: pd.Series) -> pd.Series | None:
     """
-    Convert a column of OData 2 / 3 verbose dates (``/Date(ms)/``), if it is one.
+    This function converts a column of OData 2 / 3 verbose dates (``/Date(ms)/``), if it is one.
 
     Args:
         column (pd.Series): An object column.
@@ -927,7 +927,7 @@ def _verbose_dates(column: pd.Series) -> pd.Series | None:
 
 def to_frame(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
     """
-    Put entities in a DataFrame, one column per property.
+    This function puts entities in a DataFrame, one column per property.
 
     Metadata is dropped first (:func:`strip_metadata`). Columns follow the
     order in which the properties first appear and keep the service's names.

@@ -1,5 +1,5 @@
 """
-Helpers for the wrappers' python-fire command lines.
+This module holds helpers for the wrappers' python-fire command lines.
 
 Fire turns a class's methods into subcommands with no hand-written parsing,
 but a few of its habits need correcting in every wrapper:
@@ -17,20 +17,20 @@ error prints its full traceback and exits 1. Both are masked by the logger's
 :func:`resolve_out` routes bare output file names into ``outputs/``.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import inspect
-import re
-import sys
-import traceback
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+import inspect  # For finding the CLI's commands and their parameters
+import re  # For spotting bare file names and leading-zero codes
+import sys  # For the default argv and printing errors to stderr
+import traceback  # For printing an unexpected error's full traceback
+from pathlib import Path  # For the output path and the outputs folder
+from typing import TYPE_CHECKING, Any  # For type hints
 
-from wrapkit.log import RedactFilter
+from wrapkit.log import RedactFilter  # For masking secrets in printed errors
 
 if TYPE_CHECKING:
-    import logging
-    from collections.abc import Callable, Iterable, Mapping
+    import logging  # For the logger type hint
+    from collections.abc import Callable, Iterable, Mapping  # For parameter type hints
 
 __all__ = [
     "as_text",
@@ -44,7 +44,7 @@ __all__ = [
 
 def resolve_out(path: str, outputs: str | Path = "outputs") -> str:
     """
-    Route a bare filename into the outputs folder.
+    This function routes a bare filename into the outputs folder.
 
     A path with no directory part (``data.csv``) is written under ``outputs``
     (created if needed); a path that already has a directory, relative or
@@ -68,7 +68,7 @@ def resolve_out(path: str, outputs: str | Path = "outputs") -> str:
 
 def as_text(value: object) -> str | None:
     """
-    Pass a CLI value through as text.
+    This function passes a CLI value through as text.
 
     Fire parses arguments that look like numbers, so ``--start 2024`` arrives
     as the int ``2024``. Turning it back into a string keeps a ``str | None``
@@ -85,7 +85,7 @@ def as_text(value: object) -> str | None:
 
 def bind_bool_flags(argv: list[str], flags: Iterable[str]) -> list[str]:
     """
-    Pin bare boolean flags to ``True`` wherever they appear.
+    This function pins bare boolean flags to ``True`` wherever they appear.
 
     ``--no-cache`` (or ``--no_cache``) becomes ``--no_cache=True``, so the flag
     works before or after the subcommand. Arguments after a standalone ``--``
@@ -124,7 +124,7 @@ _LEADING_ZERO_WORD = re.compile(
 
 def literal_keeping_codes(value: str) -> object:
     """
-    Parse a Fire argument, keeping leading-zero codes as text.
+    This function parses a Fire argument, keeping leading-zero codes as text.
 
     Fire reads an argument as a Python literal with bare words allowed
     (``{stateid: CO}``), but ``{generatorid: 01}`` is not valid Python, so Fire
@@ -138,7 +138,7 @@ def literal_keeping_codes(value: str) -> object:
     Returns:
         object: The parsed value.
     """
-    from fire import parser
+    from fire import parser  # For Fire's own literal parsing of an argument
 
     quoted = _LEADING_ZERO_WORD.sub(
         lambda match: match.group(1) or repr(match.group(2)), value
@@ -148,7 +148,7 @@ def literal_keeping_codes(value: str) -> object:
 
 def set_parse_fns(cli: type, parsers: Mapping[str, Callable[[str], object]]) -> None:
     """
-    Register Fire parse functions on every command that takes those parameters.
+    This function registers Fire parse functions on every command that takes those parameters.
 
     Fire stores the setting on the method itself, so calling this again is
     harmless.
@@ -158,7 +158,7 @@ def set_parse_fns(cli: type, parsers: Mapping[str, Callable[[str], object]]) -> 
         parsers (Mapping[str, Callable[[str], object]]): Parameter name to
             parse function.
     """
-    from fire import decorators
+    from fire import decorators  # For SetParseFns, which registers the parsers
 
     for name in dir(cli):
         command = getattr(cli, name)
@@ -171,7 +171,7 @@ def set_parse_fns(cli: type, parsers: Mapping[str, Callable[[str], object]]) -> 
 
 def _masked(text: str, logger: logging.Logger) -> str:
     """
-    Mask secrets in text the way ``logger``'s own filters mask its records.
+    This function masks secrets in text the way ``logger``'s own filters mask its records.
 
     Text printed outside logging never reaches a filter, so the ``redact`` of
     every :class:`~wrapkit.log.RedactFilter` attached to ``logger`` itself is
@@ -207,7 +207,7 @@ def run(
     failure_message: str = "Command failed",
 ) -> Any:  # ruff: ignore[any-type] - whatever the command returns
     """
-    Run a Fire CLI, turning expected errors into a short message and exit 1.
+    This function runs a Fire CLI, turning expected errors into a short message and exit 1.
 
     The two texts a user sees come from the caller, so a wrapper whose CLI
     speaks another language keeps it (``error_prefix="Fehler"``).
@@ -252,7 +252,7 @@ def run(
         SystemExit: With code 1 after any error the command raised; Fire also
             raises it for usage errors.
     """
-    import fire
+    import fire  # For running the CLI class (fire.Fire)
 
     args = list(sys.argv[1:] if argv is None else argv)
     try:

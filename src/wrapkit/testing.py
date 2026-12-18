@@ -1,5 +1,5 @@
 """
-Pytest fixtures and HTTP fakes for the wrappers' test suites.
+This module provides pytest fixtures and HTTP fakes for wrappers' test suites.
 
 A wrapper's tests use these public names instead of patching wrapkit's
 internals (the shared throttle state, the clock and sleeps of
@@ -49,31 +49,34 @@ so a conftest may import names from this module before ``pytest_plugins``
 loads it without pytest warning that the module cannot be rewritten.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio
-import dataclasses
-import http as _http_status
-import json as _json
-import logging
-import sys
-import threading
-import time
-import types
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, ClassVar, override
+import asyncio  # For the async sleep the fake clock replaces
+import dataclasses  # For the ReceivedRequest dataclass
+import http as _http_status  # For the standard reason phrase of a status code
+import json as _json  # For the JSON body of a FakeResponse
+import logging  # For resetting a CLI's logger and closing its handlers
+import sys  # For reaching urllib3's retry module to patch its clock
+import threading  # For the scripted server's thread and lock
+import time  # For the real clocks the fake clock starts from and stands in for
+import types  # For the stand-in modules with replaced functions
+from http.server import (
+    BaseHTTPRequestHandler,  # For the scripted server's request handler
+    ThreadingHTTPServer,  # For the scripted server itself
+)
+from typing import TYPE_CHECKING, Any, ClassVar, override  # For type hints and override
 
-import pytest
-import requests
-from requests.adapters import Retry
-from requests.structures import CaseInsensitiveDict
+import pytest  # For the fixtures this plugin provides
+import requests  # For the Response and Session the fakes subclass
+from requests.adapters import Retry  # For finding urllib3's retry module
+from requests.structures import CaseInsensitiveDict  # For case-insensitive headers
 
-from wrapkit import http
-from wrapkit.log import CLI_HANDLER_FLAG
+from wrapkit import http  # For the throttle, clock and ledger internals it patches
+from wrapkit.log import CLI_HANDLER_FLAG  # For the default flag of the CLI handlers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Callable, Iterator, Mapping, Sequence  # For type hints
+    from pathlib import Path  # For type hints
 
 __all__ = [
     "FakeResponse",
@@ -117,7 +120,7 @@ _UNSET = object()
 
 def reset_throttles() -> None:
     """
-    Forget every throttle's shared request history in this process.
+    This function forgets every throttle's shared request history in this process.
 
     Throttles built with the same key share one history (and one daily
     ledger) for the life of the process, so a test that sent a request would
@@ -133,7 +136,7 @@ def wrapkit_fresh_throttles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
     """
-    Give the test a fresh throttle history and a temporary daily ledger.
+    This function gives the test a fresh throttle history and a temporary daily ledger.
 
     Clears the shared throttle state before and after the test, and keeps the
     daily-quota ledgers of throttles built without a ``ledger_dir`` under
@@ -167,10 +170,10 @@ def wrapkit_fresh_throttles(
 
 
 class _FakeClock:
-    """A clock that stands still until a sleep moves it on."""
+    """This class is a clock that stands still until a sleep moves it on."""
 
     def __init__(self) -> None:
-        """Start at the real monotonic and wall-clock times."""
+        """This method starts at the real monotonic and wall-clock times."""
         self.slept = 0.0
         self.monotonic_start = time.monotonic()
         self.wall_start = time.time()
@@ -178,7 +181,7 @@ class _FakeClock:
 
     def monotonic(self) -> float:
         """
-        Return the fake monotonic time.
+        This method returns the fake monotonic time.
 
         Returns:
             float: The start time plus every sleep so far.
@@ -187,7 +190,7 @@ class _FakeClock:
 
     def time(self) -> float:
         """
-        Return the fake wall-clock time.
+        This method returns the fake wall-clock time.
 
         Returns:
             float: The start time plus every sleep so far.
@@ -196,7 +199,7 @@ class _FakeClock:
 
     def sleep(self, seconds: float) -> None:
         """
-        Record a sleep and move the clock on by it, without waiting.
+        This method records a sleep and moves the clock on by it, without waiting.
 
         Args:
             seconds (float): The requested sleep.
@@ -206,7 +209,7 @@ class _FakeClock:
 
     async def asleep(self, seconds: float) -> None:
         """
-        Record an async sleep, move the clock on, and yield to the loop once.
+        This method records an async sleep, moves the clock on, and yields to the loop once.
 
         Yielding keeps the scheduling of a real sleep: other tasks get a turn.
 
@@ -224,7 +227,7 @@ def _module_proxy(
     module: types.ModuleType, **overrides: Callable[..., Any]
 ) -> types.SimpleNamespace:
     """
-    Return a stand-in for ``module`` with some functions replaced.
+    This function returns a stand-in for ``module`` with some functions replaced.
 
     Every other attribute is copied from the module, so code that uses the
     stand-in sees the real module apart from the replaced functions.
@@ -247,7 +250,7 @@ def wrapkit_sleeps(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> list[float]:
     """
-    Record the sleeps of wrapkit's retries and throttles instead of sleeping.
+    This function records the sleeps of wrapkit's retries and throttles instead of sleeping.
 
     Inside :mod:`wrapkit.http`, ``time.sleep`` and ``asyncio.sleep`` append
     the requested seconds to the returned list and return at once, and the
@@ -303,7 +306,7 @@ def wrapkit_sleeps(
 @dataclasses.dataclass(frozen=True)
 class ReceivedRequest:
     """
-    A request :class:`ScriptedServer` received.
+    This class holds a request that :class:`ScriptedServer` received.
 
     Attributes:
         method (str): The HTTP method, as sent.
@@ -322,7 +325,7 @@ class ReceivedRequest:
 
 
 class _ScriptedHandler(BaseHTTPRequestHandler):
-    """Answers every request, whatever its method, from a server's script."""
+    """This class answers every request, whatever its method, from a server's script."""
 
     protocol_version = "HTTP/1.1"  # keep-alive, as urllib3 expects
     server_version = "wrapkit-test"
@@ -331,7 +334,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
 
     def __getattr__(self, name: str) -> Callable[[], None]:
         """
-        Answer any method: ``do_GET``, ``do_PATCH``, ``do_PURGE``, ...
+        This method answers any method: ``do_GET``, ``do_PATCH``, ``do_PURGE``, ...
 
         Args:
             name (str): The attribute looked up.
@@ -347,7 +350,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         raise AttributeError(name)
 
     def _answer(self) -> None:
-        """Record the request, then send the next scripted answer."""
+        """This method records the request, then sends the next scripted answer."""
         length = int(self.headers.get("Content-Length") or 0)
         path, _, query = self.path.partition("?")
         received = ReceivedRequest(
@@ -370,7 +373,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
     @override
     def log_message(self, format: str, *args: Any) -> None:
         """
-        Keep the server quiet: no access line on stderr.
+        This method keeps the server quiet: no access line on stderr.
 
         Args:
             format (str): The message format.
@@ -381,7 +384,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
 
 class ScriptedServer:
     """
-    A threaded HTTP server on ``127.0.0.1`` that answers from a script.
+    This class is a threaded HTTP server on ``127.0.0.1`` that answers from a script.
 
     Queue answers with :meth:`reply`; they are served in order, whatever the
     method, and the last one repeats once the queue runs out (before any is
@@ -396,7 +399,7 @@ class ScriptedServer:
     """
 
     def __init__(self) -> None:
-        """Start serving on a free loopback port, in a background thread."""
+        """This method starts serving on a free loopback port, in a background thread."""
         self._lock = threading.Lock()
         self._answers: list[tuple[int, bytes, dict[str, str]]] = []
         self._last: tuple[int, bytes, dict[str, str]] = (200, b"", {})
@@ -419,7 +422,7 @@ class ScriptedServer:
         headers: Mapping[str, str] | None = None,
     ) -> None:
         """
-        Queue an answer.
+        This method queues an answer.
 
         Args:
             status (int): The HTTP status.
@@ -434,7 +437,7 @@ class ScriptedServer:
 
     def _take(self, received: ReceivedRequest) -> tuple[int, bytes, dict[str, str]]:
         """
-        Record a request and return its answer.
+        This method records a request and returns its answer.
 
         Args:
             received (ReceivedRequest): The request.
@@ -449,7 +452,7 @@ class ScriptedServer:
             return self._last
 
     def close(self) -> None:
-        """Stop serving and free the port."""
+        """This method stops serving and frees the port."""
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
@@ -458,7 +461,7 @@ class ScriptedServer:
 @pytest.fixture
 def wrapkit_http_server() -> Iterator[ScriptedServer]:
     """
-    Serve scripted HTTP answers from ``127.0.0.1`` for the test.
+    This function serves scripted HTTP answers from ``127.0.0.1`` for the test.
 
     A :class:`ScriptedServer` on a free loopback port, shut down after the
     test. Queue answers with ``reply`` and read what arrived from
@@ -485,7 +488,7 @@ def reset_cli_logger(
     logger_or_name: logging.Logger | str, flag: str = CLI_HANDLER_FLAG
 ) -> None:
     """
-    Undo a CLI's logging setup: drop its handlers and reset the level.
+    This function undoes a CLI's logging setup: drops its handlers and resets the level.
 
     Removes and closes the handlers :func:`wrapkit.log.configure_logging`
     attached (those carrying the ``flag`` attribute), so no log file stays
@@ -516,7 +519,7 @@ def cli_logger_fixture(
     autouse: bool = True,
 ) -> Callable[[], Iterator[None]]:
     """
-    Build a fixture that runs :func:`reset_cli_logger` after each test.
+    This function builds a fixture that runs :func:`reset_cli_logger` after each test.
 
     Assign it to a name in ``conftest.py``; pytest finds it there::
 
@@ -544,7 +547,7 @@ def cli_logger_fixture(
 @pytest.fixture
 def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
-    Point ``HOME`` and ``USERPROFILE`` at an empty directory for the test.
+    This function points ``HOME`` and ``USERPROFILE`` at an empty directory for the test.
 
     ``Path.home()`` and ``os.path.expanduser`` then resolve there on every
     platform (``USERPROFILE`` on Windows, ``HOME`` elsewhere), so default
@@ -574,7 +577,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 class FakeResponse(requests.Response):
     """
-    A canned :class:`requests.Response`, built without a network.
+    This class is a canned :class:`requests.Response`, built without a network.
 
     It is a real ``requests.Response``, so everything a wrapper reads behaves
     as it would on a live answer: ``.json()`` raises a ``ValueError`` (a
@@ -600,7 +603,7 @@ class FakeResponse(requests.Response):
         encoding: str | None = "utf-8",
     ) -> None:
         """
-        Build the response; the body is empty unless one is given.
+        This method builds the response; the body is empty unless one is given.
 
         Args:
             status_code (int): The HTTP status.
@@ -650,7 +653,7 @@ class FakeResponse(requests.Response):
 
 class FakeSession(requests.Session):
     """
-    A :class:`requests.Session` that answers from a script, never the network.
+    This class is a :class:`requests.Session` that answers from a script, never the network.
 
     Answers are responses to return or exceptions to raise. Positional
     answers are used once each, in order. ``routes`` maps a URL substring to
@@ -684,7 +687,7 @@ class FakeSession(requests.Session):
         routes: Mapping[str, Answer | Sequence[Answer]] | None = None,
     ) -> None:
         """
-        Keep the script.
+        This method keeps the script.
 
         Args:
             *answers (Answer): Answers used once each, in order.
@@ -707,7 +710,7 @@ class FakeSession(requests.Session):
 
     def _next_answer(self, method: str, url: str) -> Answer:
         """
-        Find the answer for a request and take it off the script.
+        This method finds the answer for a request and takes it off the script.
 
         Args:
             method (str): The HTTP method.
@@ -735,7 +738,7 @@ class FakeSession(requests.Session):
         self, method: str | bytes, url: str | bytes, *args: Any, **kwargs: Any
     ) -> requests.Response:
         """
-        Record the request and return its scripted answer, or raise it.
+        This method records the request and returns its scripted answer, or raises it.
 
         Args:
             method (str | bytes): The HTTP method.
@@ -758,7 +761,7 @@ class FakeSession(requests.Session):
 
     def get(self, url: str | bytes, *args: Any, **kwargs: Any) -> requests.Response:
         """
-        Answer a GET.
+        This method answers a GET.
 
         Args:
             url (str | bytes): The URL.
@@ -774,7 +777,7 @@ class FakeSession(requests.Session):
 
     def post(self, url: str | bytes, *args: Any, **kwargs: Any) -> requests.Response:
         """
-        Answer a POST.
+        This method answers a POST.
 
         Args:
             url (str | bytes): The URL.
@@ -790,7 +793,7 @@ class FakeSession(requests.Session):
 
     def head(self, url: str | bytes, **kwargs: Any) -> requests.Response:
         """
-        Answer a HEAD.
+        This method answers a HEAD.
 
         Args:
             url (str | bytes): The URL.
@@ -805,7 +808,7 @@ class FakeSession(requests.Session):
         self, request: requests.PreparedRequest, **kwargs: Any
     ) -> requests.Response:
         """
-        Answer a prepared request, so not even ``send`` reaches the network.
+        This method answers a prepared request, so not even ``send`` reaches the network.
 
         Args:
             request (requests.PreparedRequest): The prepared request.
@@ -817,6 +820,6 @@ class FakeSession(requests.Session):
         return self.request(request.method or "GET", request.url or "", **kwargs)
 
     def close(self) -> None:
-        """Close the adapters, as a real session does, and set :attr:`closed`."""
+        """This method closes the adapters, as a real session does, and sets :attr:`closed`."""
         super().close()
         self.closed = True

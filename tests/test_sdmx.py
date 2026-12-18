@@ -1,19 +1,19 @@
-"""Tests for :mod:`wrapkit.sdmx`, on small synthetic SDMX messages."""
+"""This module tests :mod:`wrapkit.sdmx` on small synthetic SDMX messages."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import json
-from typing import Any
+import datetime as dt  # For the dates given as period bounds
+import json  # For assembling SDMX-JSON structure messages
+from typing import Any  # For type hints of the synthetic messages
 
-import pandas as pd
-import pytest
+import pandas as pd  # For timestamps, NA values and the frames
+import pytest  # For parametrized tests and expected exceptions
 
-from wrapkit import sdmx
+from wrapkit import sdmx  # For the module under test
 
 
 class _ServiceError(RuntimeError):
-    """A wrapper's own error class."""
+    """This class stands in for a wrapper's own error class."""
 
 
 # --------------------------------------------------------------------------- #
@@ -84,7 +84,7 @@ _LISTS_XML = (
 
 def _constraint_xml(valid_from: str = "2026-11-09T11:29:45") -> str:
     """
-    Return an "actual" and an "allowed" content constraint.
+    This function returns an "actual" and an "allowed" content constraint.
 
     Args:
         valid_from (str): The actual constraint's ``validFrom``.
@@ -117,7 +117,7 @@ def _constraint_xml(valid_from: str = "2026-11-09T11:29:45") -> str:
 
 def _structure_xml(*flows: str, dsd: str = _DSD_XML, constraint: str = "") -> str:
     """
-    Assemble an SDMX-ML structure message.
+    This function assembles an SDMX-ML structure message.
 
     Args:
         *flows (str): The dataflow elements.
@@ -138,7 +138,7 @@ _URN = "urn:sdmx:org.sdmx.infomodel"
 
 def _structure_json(**over: Any) -> str:
     """
-    Assemble an SDMX-JSON structure message.
+    This function assembles an SDMX-JSON structure message.
 
     Args:
         **over (Any): Parts of ``data`` to replace.
@@ -285,19 +285,19 @@ dataflow,AG:DF_X(1.0),D,US,2023,
     ],
 )
 def test_period_start(label: str, expected: str) -> None:
-    """Every SDMX label maps to its period's first day."""
+    """This function checks that every SDMX label maps to its period's first day."""
     assert sdmx.period_start(label) == pd.Timestamp(expected)
     assert sdmx.parse_period(label) == pd.Timestamp(expected)
 
 
 @pytest.mark.parametrize("label", ["2023-W53", "2024-02-30", "Jan 2024", "", None])
 def test_period_start_rejects(label: object) -> None:
-    """Impossible dates and non-SDMX text are not periods."""
+    """This function checks that impossible dates and non-SDMX text are not periods."""
     assert sdmx.period_start(label) is None
 
 
 def test_parse_period_rejects() -> None:
-    """parse_period names the accepted forms."""
+    """This function checks that parse_period names the accepted forms."""
     with pytest.raises(ValueError, match="2024-W23"):
         sdmx.parse_period("soon")
 
@@ -314,12 +314,12 @@ def test_parse_period_rejects() -> None:
     ],
 )
 def test_period_after(label: str, expected: str) -> None:
-    """The day after covers the whole period."""
+    """This function checks that the day after covers the whole period."""
     assert sdmx.period_after(label) == pd.Timestamp(expected)
 
 
 def test_period_bound() -> None:
-    """Bounds are labels in upper case, dates in ISO form, or None."""
+    """This function checks that bounds are labels in upper case, dates in ISO form, or None."""
     assert sdmx.period_bound(None, "start") is None
     assert sdmx.period_bound(" 2024-q1 ", "start") == "2024-Q1"
     assert sdmx.period_bound(dt.date(2024, 5, 1), "start") == "2024-05-01"
@@ -335,7 +335,7 @@ def test_period_bound() -> None:
 # Dataflows and keys
 # --------------------------------------------------------------------------- #
 def test_parse_flow() -> None:
-    """References parse to their parts, with a default agency for a bare id."""
+    """This function checks that references parse to their parts, with a default agency for a bare id."""
     assert sdmx.parse_flow("DF_X") == sdmx.FlowRef(None, "DF_X", None)
     assert sdmx.parse_flow("DF_X", default_agency="AG").agency == "AG"
     assert sdmx.parse_flow(" OECD.SDD , DSD@DF , 4.1 ") == sdmx.FlowRef(
@@ -348,7 +348,7 @@ def test_parse_flow() -> None:
 
 
 def test_flow_ref_texts() -> None:
-    """A reference renders for data queries, structure paths and users."""
+    """This function checks that a reference renders for data queries, structure paths and users."""
     bare = sdmx.FlowRef(None, "DF_X", None)
     full = sdmx.FlowRef("AG", "DF_X", "1.0")
     assert bare.data_ref() == ",DF_X,"
@@ -360,7 +360,7 @@ def test_flow_ref_texts() -> None:
 
 
 def test_codes_text() -> None:
-    """A code, several codes, a number or a wildcard."""
+    """This function checks the text of a code, several codes, a number or a wildcard."""
     assert not sdmx.codes_text(None)
     assert sdmx.codes_text(" US+DE ") == "US+DE"
     assert sdmx.codes_text(["US", " ", "DE"]) == "US+DE"
@@ -368,7 +368,7 @@ def test_codes_text() -> None:
 
 
 def test_build_key() -> None:
-    """Keys follow the structure's order; names match ignoring case."""
+    """This function checks that keys follow the structure's order and names match ignoring case."""
     dims = ["REF_AREA", "FREQ", "MEASURE"]
     assert sdmx.build_key(dims, {"freq": "M", "ref_area": ["US", "DE"]}) == "US+DE.M."
     with pytest.raises(ValueError, match="Unknown dimension"):
@@ -376,7 +376,7 @@ def test_build_key() -> None:
 
 
 def test_key_text() -> None:
-    """Keys lose their blanks; empty means all; bad characters are refused."""
+    """This function checks that keys lose their blanks, empty means all and bad characters are refused."""
     assert sdmx.key_text("") == "all"
     assert sdmx.key_text("ALL") == "all"
     assert sdmx.key_text(" US . M ") == "US.M"
@@ -388,7 +388,7 @@ def test_key_text() -> None:
 # SDMX-ML
 # --------------------------------------------------------------------------- #
 def test_parse_xml_errors() -> None:
-    """Text that is not XML raises the caller's error, naming the source."""
+    """This function checks that text that is not XML raises the caller's error, naming the source."""
     with pytest.raises(sdmx.SDMXError, match="from the service"):
         sdmx.parse_xml("nope")
     with pytest.raises(_ServiceError, match="from the OECD"):
@@ -396,7 +396,7 @@ def test_parse_xml_errors() -> None:
 
 
 def test_parse_dataflows_xml() -> None:
-    """The dataflow list, English names first, sorted by agency and flow."""
+    """This function checks the dataflow list, English names first, sorted by agency and flow."""
     other = '<str:Dataflow id="DF_A" agencyID="AA" version="2.0"><com:Name>Plain</com:Name></str:Dataflow>'
     nameless = '<str:Dataflow id="DF_B" agencyID="AG" version="1.0"/>'
     frame = sdmx.parse_dataflows_xml(_structure_xml(_FLOW_XML, other, nameless))
@@ -408,7 +408,7 @@ def test_parse_dataflows_xml() -> None:
 
 
 def test_parse_structure_xml() -> None:
-    """Dimensions in key order, attributes, concepts, code lists, availability."""
+    """This function checks dimensions in key order, attributes, concepts, code lists and availability."""
     text = _structure_xml(_FLOW_XML, constraint=_constraint_xml())
     spec = sdmx.parse_structure_xml(text, sdmx.FlowRef(None, "DF_X", None))
     assert spec.flow == sdmx.FlowRef("AG", "DF_X", None)
@@ -439,7 +439,7 @@ def test_parse_structure_xml() -> None:
 
 
 def test_parse_structure_xml_without_constraint_or_dsd_ref() -> None:
-    """No constraint means no availability; no DSD reference takes the first."""
+    """This function checks that no constraint means no availability and no DSD reference takes the first."""
     flow = '<str:Dataflow id="DF_X" agencyID="AG" version="1.0"/>'
     spec = sdmx.parse_structure_xml(
         _structure_xml(flow), sdmx.FlowRef("AG", "DF_X", "1.0")
@@ -451,7 +451,7 @@ def test_parse_structure_xml_without_constraint_or_dsd_ref() -> None:
 
 @pytest.mark.parametrize("stamp", ["not a time", "NaT", ""])
 def test_availability_xml_bad_time(stamp: str) -> None:
-    """An unreadable validFrom is None."""
+    """This function checks that an unreadable validFrom is None."""
     text = _structure_xml(_FLOW_XML, constraint=_constraint_xml(stamp))
     root = sdmx.parse_xml(text)
     found = sdmx.actual_constraints_xml(root)
@@ -460,7 +460,7 @@ def test_availability_xml_bad_time(stamp: str) -> None:
 
 
 def test_parse_structure_xml_errors() -> None:
-    """Missing dataflow, missing structure and ambiguous ids."""
+    """This function checks the errors for a missing dataflow, a missing structure and ambiguous ids."""
     with pytest.raises(_ServiceError, match="The OECD sent no dataflow AG,DF_Y"):
         sdmx.parse_structure_xml(
             _structure_xml(_FLOW_XML),
@@ -483,7 +483,7 @@ def test_parse_structure_xml_errors() -> None:
 # SDMX-JSON
 # --------------------------------------------------------------------------- #
 def test_parse_json_errors() -> None:
-    """Non-JSON and non-object answers raise; a missing data part is empty."""
+    """This function checks that non-JSON and non-object answers raise and a missing data part is empty."""
     with pytest.raises(_ServiceError, match="from the BIS \\(not JSON\\)"):
         sdmx.parse_json("<html/>", source="the BIS", error=_ServiceError)
     with pytest.raises(sdmx.SDMXError, match="not an SDMX-JSON message"):
@@ -492,7 +492,7 @@ def test_parse_json_errors() -> None:
 
 
 def test_parse_dataflows_json() -> None:
-    """The dataflow list from SDMX-JSON."""
+    """This function checks the dataflow list from SDMX-JSON."""
     flows = [
         {"id": "DF_B", "agencyID": "AG", "version": "1.0", "name": " Plain "},
         {"id": "DF_A", "agencyID": "AG", "version": "1.0"},
@@ -506,7 +506,7 @@ def test_parse_dataflows_json() -> None:
 
 
 def test_parse_structure_json() -> None:
-    """The same structure, read from SDMX-JSON."""
+    """This function checks the same structure, read from SDMX-JSON."""
     spec = sdmx.parse_structure_json(
         _structure_json(), sdmx.FlowRef(None, "DF_X", "1.0")
     )
@@ -535,7 +535,7 @@ def test_parse_structure_json() -> None:
 
 
 def test_parse_structure_json_variants() -> None:
-    """Constraints under contentConstraints with a type, none at all, and an unattached one."""
+    """This function checks constraints under contentConstraints with a type, none at all, and an unattached one."""
     loose = {
         "type": "actual",
         "cubeRegions": [{"keyValues": [{"id": "A", "values": ["X"]}]}],
@@ -555,7 +555,7 @@ def test_parse_structure_json_variants() -> None:
 
 
 def test_parse_structure_json_errors() -> None:
-    """Missing dataflow and missing structure."""
+    """This function checks the errors for a missing dataflow and a missing structure."""
     with pytest.raises(_ServiceError, match="The BIS sent no dataflow ZZ,DF_X"):
         sdmx.parse_structure_json(
             _structure_json(),
@@ -573,7 +573,7 @@ def test_parse_structure_json_errors() -> None:
 # SDMX-CSV
 # --------------------------------------------------------------------------- #
 def test_csv_columns_detects_labels() -> None:
-    """Label columns follow coded components; free text has none."""
+    """This function checks that label columns follow coded components and free text has none."""
     header = _CSV_LABELS.splitlines()[0].split(",")
     names, dims, labels = sdmx.csv_columns(header)
     assert labels
@@ -588,7 +588,7 @@ def test_csv_columns_detects_labels() -> None:
 
 
 def test_csv_columns_paired_and_v1() -> None:
-    """Paired labels whatever their header; SDMX-CSV 1.0 has one lead column."""
+    """This function checks that paired labels are read whatever their header and SDMX-CSV 1.0 has one lead column."""
     header = _CSV_PAIRED.splitlines()[0].split(",")
     names, dims, labels = sdmx.csv_columns(header, paired=True)
     assert labels
@@ -602,13 +602,13 @@ def test_csv_columns_paired_and_v1() -> None:
 
 @pytest.mark.parametrize("header", [[], ["KEY", "TIME_PERIOD"], ["STRUCTURE", "X"]])
 def test_csv_columns_rejects(header: list[str]) -> None:
-    """A header that is not SDMX-CSV raises the caller's error."""
+    """This function checks that a header that is not SDMX-CSV raises the caller's error."""
     with pytest.raises(_ServiceError, match="from the ECB \\(not SDMX-CSV\\)"):
         sdmx.csv_columns(header, source="the ECB", error=_ServiceError)
 
 
 def test_typed_frame_with_labels() -> None:
-    """Typed, keyed, dated and sorted rows; NA stays a code."""
+    """This function checks that rows are typed, keyed, dated and sorted and NA stays a code."""
     frame, dims = sdmx.typed_frame(_CSV_LABELS)
     assert dims == ["freq", "ref_area"]
     assert frame[sdmx.KEY].tolist() == ["M.NA", "M.US", "M.US"]
@@ -627,7 +627,7 @@ def test_typed_frame_with_labels() -> None:
 
 
 def test_typed_frame_paired_drops_empty_period_labels() -> None:
-    """The period and value label columns are dropped."""
+    """This function checks that the period and value label columns are dropped."""
     frame, _ = sdmx.typed_frame(_CSV_PAIRED, paired=True)
     assert "time_period_label" not in frame.columns
     assert "obs_value_label" not in frame.columns
@@ -636,7 +636,7 @@ def test_typed_frame_paired_drops_empty_period_labels() -> None:
 
 
 def test_typed_frame_spreads_attributes() -> None:
-    """Attribute rows fill matching observations, then disappear."""
+    """This function checks that attribute rows fill matching observations, then disappear."""
     frame, _ = sdmx.typed_frame(_CSV_ATTRIBUTES)
     assert frame["ref_area"].tolist() == ["GB", "US"]
     assert frame["unit_measure"].fillna("").tolist() == ["", "IDX"]
@@ -644,7 +644,7 @@ def test_typed_frame_spreads_attributes() -> None:
 
 
 def test_typed_frame_keeps_deletions() -> None:
-    """ACTION is kept when it marks deletions; live and deleted split them."""
+    """This function checks that ACTION is kept when it marks deletions and live and deleted split them."""
     frame, _ = sdmx.typed_frame(_CSV_DELETE)
     assert frame["action"].tolist() == ["D", "I"]
     assert sdmx.deleted(frame)[sdmx.PERIOD].tolist() == ["2023"]
@@ -655,7 +655,7 @@ def test_typed_frame_keeps_deletions() -> None:
 
 
 def test_typed_frame_empty() -> None:
-    """No body, or a header alone, is an empty frame."""
+    """This function checks that no body, or a header alone, is an empty frame."""
     frame, dims = sdmx.typed_frame("  \n")
     assert frame.empty
     assert dims == []
@@ -665,7 +665,7 @@ def test_typed_frame_empty() -> None:
 
 
 def test_with_dates_on_a_foreign_csv() -> None:
-    """A non-SDMX-CSV frame with key and time_period gets dates and floats."""
+    """This function checks that a non-SDMX-CSV frame with key and time_period gets dates and floats."""
     raw = pd.DataFrame(
         {
             "key": ["B", "A", "A"],
@@ -695,25 +695,25 @@ def test_with_dates_on_a_foreign_csv() -> None:
     ],
 )
 def test_unit_label(unit: object, mult: object, expected: str) -> None:
-    """Units with their multiplier words."""
+    """This function checks units with their multiplier words."""
     assert sdmx.unit_label(unit, mult) == expected
 
 
 @pytest.mark.parametrize("unit", [None, pd.NA, float("nan"), "  "])
 def test_unit_label_missing(unit: object) -> None:
-    """No unit is NA."""
+    """This function checks that no unit is NA."""
     assert sdmx.unit_label(unit, "6") is pd.NA
 
 
 def test_cell_text() -> None:
-    """Missing cells are empty text; others are trimmed."""
+    """This function checks that missing cells are empty text and others are trimmed."""
     assert [sdmx.cell_text(v) for v in (None, pd.NA, float("nan"), " x ", 3)] == [
         "", "", "", "x", "3"
     ]  # fmt: skip
 
 
 def test_to_tidy() -> None:
-    """The tidy shape, with the unit and multiplier folded together."""
+    """This function checks the tidy shape, with the unit and multiplier folded together."""
     frame, _ = sdmx.typed_frame(_CSV_V1)
     tidy = sdmx.to_tidy(frame)
     assert tidy.columns.tolist() == ["date", "ref_area", "freq", "value", "unit"]
@@ -729,7 +729,7 @@ def test_to_tidy() -> None:
 
 
 def test_reshapes_of_an_empty_frame() -> None:
-    """Empty frames keep their shapes."""
+    """This function checks that empty frames keep their shapes."""
     empty = pd.DataFrame()
     assert sdmx.dimension_columns(empty) == []
     assert sdmx.to_tidy(empty).columns.tolist() == ["date", "value", "unit"]
@@ -741,7 +741,7 @@ def test_reshapes_of_an_empty_frame() -> None:
 
 
 def test_to_tidy_with_unit_labels() -> None:
-    """The unit's label replaces its code when asked for and present."""
+    """This function checks that the unit's label replaces its code when asked for and present."""
     frame, _ = sdmx.typed_frame(_CSV_LABELS)
     tidy = sdmx.to_tidy(frame, unit_labels=True)
     assert tidy["unit"].tolist() == [
@@ -754,7 +754,7 @@ def test_to_tidy_with_unit_labels() -> None:
 
 
 def test_to_wide() -> None:
-    """One float column per key, by date."""
+    """This function checks for one float column per key, by date."""
     frame, _ = sdmx.typed_frame(_CSV_LABELS)
     wide = sdmx.to_wide(frame)
     assert wide.columns.tolist() == ["date", "M.NA", "M.US"]
@@ -766,5 +766,5 @@ def test_to_wide() -> None:
 
 
 def test_public_names() -> None:
-    """Everything in __all__ exists."""
+    """This function checks that everything in __all__ exists."""
     assert all(hasattr(sdmx, name) for name in sdmx.__all__)

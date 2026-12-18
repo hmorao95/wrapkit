@@ -1,5 +1,5 @@
 """
-HTTP helpers: retries with backoff, a request-rate throttle, a User-Agent.
+This module provides HTTP helpers: retries with backoff, a request-rate throttle, a User-Agent.
 
 :func:`request_with_retries` (``requests``, any method) and
 :func:`arequest_with_retries` (``httpx``), with their GET shorthands
@@ -52,38 +52,54 @@ counts against the outer budget (an endpoint inside an API's). The client
 classes declare such limits per endpoint with :class:`EndpointLimit`.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio
-import contextlib
-import functools
-import json
-import os
-import random
-import re
-import ssl
-import tempfile
-import threading
-import time
-from dataclasses import dataclass, field
-from itertools import takewhile
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
+import asyncio  # For the async throttle's locks and sleeps
+import contextlib  # For the attempt guard's context manager types and no-op default
+import functools  # For binding the session call before the retry loop
+import json  # For reading and writing the daily ledger file
+import os  # For writing the ledger through the temporary file's descriptor
+import random  # For the jitter that spreads retry waits
+import re  # For the regular expression that parses Retry-After with a unit word
+import ssl  # For spotting certificate failures that a retry won't fix
+import tempfile  # For the temporary file the ledger is saved through
+import threading  # For the locks that guard shared throttle state
+import time  # For the monotonic and wall clocks the throttles read
+from dataclasses import dataclass, field  # For the frozen policy, limit and event types
+from itertools import takewhile  # For the history entries after the last redirect
+from pathlib import Path  # For the daily ledger paths
+from typing import (
+    TYPE_CHECKING,  # For imports needed only by the type checker
+    Any,  # For the request keyword arguments passed through
+    Literal,  # For the kinds of retry
+    NamedTuple,  # For the verdict on a failed attempt
+    Self,  # For the retry classmethods' return type
+    cast,  # For narrowing types the checker cannot infer
+)
 
-import httpx
-import requests
+import httpx  # For the async client's responses and transport errors
+import requests  # For the sync session, its responses and transport errors
 
 # urllib3's names as requests re-exports them: urllib3 is requests' dependency,
 # not one of wrapkit's own.
-from requests.adapters import HTTPAdapter, MaxRetryError, ResponseError, Retry
+from requests.adapters import (
+    HTTPAdapter,  # For mounting the throttled retry on a session
+    MaxRetryError,  # For ending urllib3's retries on a too-long Retry-After
+    ResponseError,  # For the reason given when the retries end early
+    Retry,  # For the urllib3 retry that ThrottledRetry extends
+)
 
 if TYPE_CHECKING:
-    import logging
-    from collections.abc import Callable, Collection, Mapping
-    from types import TracebackType
+    import logging  # For the logger type hints
+    from collections.abc import (
+        Callable,  # For the callback type hints
+        Collection,  # For the method and status set hints
+        Mapping,  # For the retry argument and header hints
+    )
+    from types import TracebackType  # For the traceback argument of increment()
 
-    from urllib3.connectionpool import ConnectionPool
-    from urllib3.response import BaseHTTPResponse
+    from urllib3.connectionpool import ConnectionPool  # For the pool argument type
+    from urllib3.response import BaseHTTPResponse  # For the urllib3 answer type
 
 __all__ = [
     "ASYNC_RETRY_ERRORS",
@@ -129,7 +145,7 @@ ASYNC_RETRY_ERRORS: tuple[type[Exception], ...] = (
 
 def _cannot_heal(exc: BaseException) -> bool:
     """
-    Tell whether a transport error is a certificate failure a retry won't fix.
+    This function tells whether a transport error is a certificate failure a retry won't fix.
 
     ``requests`` and ``httpx`` wrap :class:`ssl.SSLCertVerificationError` a few
     layers deep (as an argument, a ``reason`` or the cause). Other SSL errors,
@@ -162,7 +178,7 @@ def _retryable(
     default: tuple[type[BaseException], ...],
 ) -> bool:
     """
-    Tell whether a transport error is worth another try under ``policy``.
+    This function tells whether a transport error is worth another try under ``policy``.
 
     Args:
         exc (BaseException): The error a request raised.
@@ -185,7 +201,7 @@ def _retryable(
 
 def _jitter() -> float:
     """
-    Return a random factor that spreads retry waits by plus or minus 20%.
+    This function returns a random factor that spreads retry waits by plus or minus 20%.
 
     Clients that failed together would otherwise retry together. Tests patch
     this (or pass ``jitter=False``) to get exact waits.
@@ -205,7 +221,7 @@ _SECONDS_WITH_UNIT = re.compile(
 
 def _parse_retry_after(header: str) -> float | None:
     """
-    Read a ``Retry-After`` value given in seconds.
+    This function reads a ``Retry-After`` value given in seconds.
 
     Args:
         header (str): The header value.
@@ -228,7 +244,7 @@ def _parse_retry_after(header: str) -> float | None:
 @dataclass(frozen=True)
 class RetryPolicy:
     """
-    When to retry a request and how long to wait.
+    This class defines when to retry a request and how long to wait.
 
     For another shape of backoff, such as a linear ``backoff * attempt``,
     subclass it and override :meth:`wait` (and :meth:`retry_after`, to read
@@ -312,7 +328,7 @@ class RetryPolicy:
 
     def __post_init__(self) -> None:
         """
-        Reject a growth factor that is not positive, and a negative backoff.
+        This method rejects a growth factor that is not positive, and a negative backoff.
 
         Raises:
             ValueError: If ``growth`` is 0 or less or ``backoff`` is negative
@@ -327,7 +343,7 @@ class RetryPolicy:
 
     def retry_after(self, status: int | None, header: str | None) -> float | None:
         """
-        Return the server's ``Retry-After`` in seconds, if it applies.
+        This method returns the server's ``Retry-After`` in seconds, if it applies.
 
         A subclass may override it to read the header differently;
         :meth:`gives_up` and :meth:`wait` call it.
@@ -354,7 +370,7 @@ class RetryPolicy:
 
     def gives_up(self, status: int | None, header: str | None) -> bool:
         """
-        Tell whether the server asks for a longer wait than will be honoured.
+        This method tells whether the server asks for a longer wait than will be honoured.
 
         Args:
             status (int | None): The HTTP status.
@@ -370,7 +386,7 @@ class RetryPolicy:
         self, attempt: int, status: int | None = None, retry_after: str | None = None
     ) -> float:
         """
-        Return how long to wait after failed attempt ``attempt``.
+        This method returns how long to wait after failed attempt ``attempt``.
 
         The only source of waits for the retry functions and
         :class:`ThrottledRetry`; a subclass may override it (see the class
@@ -406,17 +422,17 @@ class RetryPolicy:
 
 
 class RateLimitError(ValueError):
-    """A caller asked for a faster rate than the provider's limit allows."""
+    """This class is raised when a caller asks for a faster rate than the provider's limit allows."""
 
 
 class QuotaExhausted(RuntimeError):  # ruff: ignore[error-suffix-on-exception-name] - reads as a state, like StopIteration
-    """A provider's daily request quota is used up; no request was sent."""
+    """This class is raised when a provider's daily request quota is used up; no request was sent."""
 
 
 @dataclass(frozen=True)
 class RateLimit:
     """
-    A provider's published request limit, enforced by :class:`Throttle`.
+    This class holds a provider's published request limit, enforced by :class:`Throttle`.
 
     The spacing between requests is the strictest of ``requests_per_second``,
     ``per_minute`` and ``per_hour`` (``per_hour=1000`` means one request every
@@ -441,7 +457,7 @@ class RateLimit:
 
     def __post_init__(self) -> None:
         """
-        Reject non-positive limits.
+        This method rejects non-positive limits.
 
         Raises:
             ValueError: If any given limit is zero or negative.
@@ -455,7 +471,7 @@ class RateLimit:
     @property
     def interval(self) -> float:
         """
-        Minimum seconds between two requests (``0.0`` for no spacing).
+        This method returns the minimum seconds between two requests (``0.0`` for no spacing).
 
         Returns:
             float: The strictest spacing implied by the per-second, per-minute
@@ -472,7 +488,7 @@ class RateLimit:
 
     def describe(self) -> str:
         """
-        Return the limit in words, for README tables and error messages.
+        This method returns the limit in words, for README tables and error messages.
 
         Returns:
             str: For example ``"1 request every 2 s; 25 per day"``.
@@ -489,7 +505,7 @@ class RateLimit:
 @dataclass(frozen=True)
 class EndpointLimit:
     """
-    The limit of one endpoint, declared in a client's ``rate_limits``.
+    This class holds the limit of one endpoint, declared in a client's ``rate_limits``.
 
     :class:`~wrapkit.client.BaseClient` and
     :class:`~wrapkit.client.AsyncBaseClient` build a :class:`Throttle` for
@@ -525,10 +541,10 @@ class EndpointLimit:
 
 
 class _SharedState:
-    """Request history shared by every throttle with the same key."""
+    """This class holds the request history shared by every throttle with the same key."""
 
     def __init__(self) -> None:
-        """Start with no request recorded."""
+        """This method starts with no request recorded."""
         self.last: float | None = None
         self.lock = threading.Lock()
         # One daily ledger per key, so every client counts against one quota.
@@ -539,7 +555,7 @@ class _SharedState:
 
     def async_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
         """
-        Return the key's asyncio lock for ``loop``, creating it once.
+        This method returns the key's asyncio lock for ``loop``, creating it once.
 
         Args:
             loop (asyncio.AbstractEventLoop): The running loop.
@@ -567,7 +583,7 @@ _SHARED_LOCK = threading.Lock()
 
 def _shared_state(key: str | None) -> _SharedState:
     """
-    Return the state for ``key``, or a private one when ``key`` is ``None``.
+    This function returns the state for ``key``, or a private one when ``key`` is ``None``.
 
     Args:
         key (str | None): Throttle key, usually the provider's host.
@@ -583,7 +599,7 @@ def _shared_state(key: str | None) -> _SharedState:
 
 class _DayLedger:
     """
-    Rolling 24-hour request count, kept on disk so it survives restarts.
+    This class holds a rolling 24-hour request count, kept on disk so it survives restarts.
 
     The file holds the epoch times of the requests of the last 24 hours. It is
     rewritten atomically after each request. Processes running at the same time
@@ -592,7 +608,7 @@ class _DayLedger:
 
     def __init__(self, limit: int, path: Path | None) -> None:
         """
-        Load the times still inside the window.
+        This method loads the times still inside the window.
 
         Args:
             limit (int): Most requests in any 24 hours.
@@ -611,13 +627,13 @@ class _DayLedger:
         self._prune()
 
     def _prune(self) -> None:
-        """Drop times older than 24 hours."""
+        """This method drops times older than 24 hours."""
         cutoff = time.time() - _DAY
         self.times = [t for t in self.times if t > cutoff]
 
     def check(self) -> None:
         """
-        Raise when the quota is used up.
+        This method raises when the quota is used up.
 
         Raises:
             QuotaExhausted: If ``limit`` requests were made in the last 24 h.
@@ -632,7 +648,7 @@ class _DayLedger:
             raise QuotaExhausted(msg)
 
     def record(self) -> None:
-        """Add a request now and save the ledger."""
+        """This method adds a request now and saves the ledger."""
         self.times.append(time.time())
         if self.path is None:
             return
@@ -648,7 +664,7 @@ _DAY = 86400.0
 
 def _ledger_path(key: str | None, ledger_dir: Path | None) -> Path | None:
     """
-    Return where a key's daily ledger lives.
+    This function returns where a key's daily ledger lives.
 
     Args:
         key (str | None): Throttle key; without one the count stays in memory.
@@ -667,7 +683,7 @@ def _ledger_path(key: str | None, ledger_dir: Path | None) -> Path | None:
 
 class Throttle:
     """
-    Keep requests within a rate, and within a provider's limit if one is given.
+    This class keeps requests within a rate, and within a provider's limit if one is given.
 
     Call :meth:`wait` right before each network request (never for cache hits).
     The first request never waits.
@@ -695,7 +711,7 @@ class Throttle:
         within: Throttle | None = None,
     ) -> None:
         """
-        Set the rate.
+        This method sets the rate.
 
         Args:
             requests_per_second (float | None): The caller's rate; ``None`` or
@@ -732,7 +748,7 @@ class Throttle:
 
     def _shared_ledger(self, per_day: int, path: Path | None) -> _DayLedger:
         """
-        Return the key's daily ledger, creating it on first use.
+        This method returns the key's daily ledger, creating it on first use.
 
         Every throttle of a key counts against one ledger; if two of them
         state different daily limits, the stricter one applies.
@@ -754,7 +770,7 @@ class Throttle:
 
     def _shortfall(self) -> float:
         """
-        Return how long the next request must wait (``0.0`` for none).
+        This method returns how long the next request must wait (``0.0`` for none).
 
         Returns:
             float: Seconds still to wait.
@@ -766,7 +782,7 @@ class Throttle:
 
     def _log(self, wait: float) -> None:
         """
-        Log a sleep at DEBUG.
+        This method logs a sleep at DEBUG.
 
         Args:
             wait (float): The sleep in seconds.
@@ -775,14 +791,14 @@ class Throttle:
             self.logger.debug("Throttling: sleeping %.3fs", wait)
 
     def _admit(self) -> None:
-        """Record the request in the shared history and the daily ledger."""
+        """This method records the request in the shared history and the daily ledger."""
         if self._ledger is not None:
             self._ledger.record()
         self._state.last = time.monotonic()
 
     def _check_quota(self) -> None:
         """
-        Raise when this throttle's daily quota, or an outer one's, is used up.
+        This method raises when this throttle's daily quota, or an outer one's, is used up.
 
         Records nothing. An inner throttle calls it on its ``within`` before
         taking its own slot, so a used-up outer quota costs no inner slot.
@@ -798,7 +814,7 @@ class Throttle:
 
     def wait(self) -> None:
         """
-        Sleep just enough to respect the rate, then record the request.
+        This method sleeps just enough to respect the rate, then records the request.
 
         When a daily quota is used up, :class:`QuotaExhausted` propagates from
         the ledger and nothing is recorded or sent. With ``within``, the outer
@@ -822,7 +838,7 @@ class Throttle:
 
 class AsyncThrottle(Throttle):
     """
-    The async twin of :class:`Throttle`; its waits do not block the loop.
+    This class is the async twin of :class:`Throttle`; its waits do not block the loop.
 
     One throttle can serve several event loops in turn (one ``asyncio.run`` per
     call, for example): its lock is made for the loop that is running, and
@@ -840,7 +856,7 @@ class AsyncThrottle(Throttle):
         within: AsyncThrottle | None = None,
     ) -> None:
         """
-        Set the rate.
+        This method sets the rate.
 
         Args:
             requests_per_second (float | None): As for :class:`Throttle`.
@@ -863,7 +879,7 @@ class AsyncThrottle(Throttle):
 
     async def await_turn(self) -> None:
         """
-        Sleep just enough to respect the rate; concurrent callers queue up.
+        This method sleeps just enough to respect the rate; concurrent callers queue up.
 
         When a daily quota is used up, :class:`QuotaExhausted` propagates from
         the ledger and nothing is recorded or sent. With ``within``, the outer
@@ -890,7 +906,7 @@ class AsyncThrottle(Throttle):
 @dataclass(frozen=True)
 class RetryEvent:
     """
-    A retry about to happen, as passed to an ``on_retry`` callback.
+    This class describes a retry about to happen, as passed to an ``on_retry`` callback.
 
     The retry loops build one before each wait and either log it (the default
     WARNING line, see :func:`request_with_retries`) or hand it to
@@ -933,7 +949,7 @@ class RetryEvent:
 @dataclass(frozen=True)
 class GiveUpEvent:
     """
-    A ``Retry-After`` too long to wait out, as passed to ``on_give_up``.
+    This class describes a ``Retry-After`` too long to wait out, as passed to ``on_give_up``.
 
     The retry functions build one when a server asks for a longer wait than
     ``max_retry_after`` and return its answer at once. With
@@ -970,7 +986,7 @@ type RetryKind = Literal["status", "transport", "answer"]
 @dataclass(frozen=True)
 class AnswerRetry:
     """
-    A retry ``retry_answer`` asks for, when a number of seconds is not enough.
+    This class describes a retry ``retry_answer`` asks for, when a number of seconds is not enough.
 
     ``retry_answer`` may return one instead of the seconds to wait;
     ``AnswerRetry(s)`` means what ``s`` does.
@@ -994,7 +1010,7 @@ class AnswerRetry:
 
 class _Verdict(NamedTuple):
     """
-    How a failed attempt is retried.
+    This class says how a failed attempt is retried.
 
     Attributes:
         kind (RetryKind): Why it is retried.
@@ -1009,7 +1025,7 @@ class _Verdict(NamedTuple):
 
 class _Tally:
     """
-    Where a request stands in its retries: its attempt number and budgets.
+    This class tracks where a request stands in its retries: its attempt number and budgets.
 
     The retries since the start, or since the last restart, are counted
     against ``max_retries``; those ``retry_answer`` asks for are counted
@@ -1027,7 +1043,7 @@ class _Tally:
 
     def __init__(self, policy: RetryPolicy) -> None:
         """
-        Start before the first attempt.
+        This method starts before the first attempt.
 
         Args:
             policy (RetryPolicy): The retry rules.
@@ -1039,7 +1055,7 @@ class _Tally:
 
     def can_retry(self) -> bool:
         """
-        Tell whether a status or transport retry is left.
+        This method tells whether a status or transport retry is left.
 
         Returns:
             bool: ``True`` while ``max_retries`` is not used up.
@@ -1048,7 +1064,7 @@ class _Tally:
 
     def can_retry_answer(self) -> bool:
         """
-        Tell whether ``retry_answer`` may still ask for a retry.
+        This method tells whether ``retry_answer`` may still ask for a retry.
 
         Returns:
             bool: ``True`` while ``answer_retries`` is not used up, or, when
@@ -1062,7 +1078,7 @@ class _Tally:
 
     def advance(self, verdict: _Verdict) -> tuple[int, int]:
         """
-        Count a retry about to be made.
+        This method counts a retry about to be made.
 
         Args:
             verdict (_Verdict): The retry.
@@ -1089,7 +1105,7 @@ class _Tally:
 
 def _log_retry(logger: logging.Logger | None, event: RetryEvent) -> None:
     """
-    Log at WARNING that a request is about to be retried.
+    This function logs at WARNING that a request is about to be retried.
 
     Args:
         logger (logging.Logger | None): Where to log, if anywhere.
@@ -1113,7 +1129,7 @@ def _announce_retry(
     event: RetryEvent,
 ) -> None:
     """
-    Report a retry to ``on_retry``, or log the default line when there is none.
+    This function reports a retry to ``on_retry``, or logs the default line when there is none.
 
     Args:
         logger (logging.Logger | None): Receives the default line.
@@ -1130,7 +1146,7 @@ def _log_gave_up(
     logger: logging.Logger | None, name: str, retry_after: str | None
 ) -> None:
     """
-    Warn that a server's ``Retry-After`` is too long to wait out.
+    This function warns that a server's ``Retry-After`` is too long to wait out.
 
     Args:
         logger (logging.Logger | None): The logger; nothing is logged when
@@ -1157,7 +1173,7 @@ def _received[RespT: (requests.Response, httpx.Response)](
     describe_answer: Callable[[RespT, str, float], str | None] | None = None,
 ) -> None:
     """
-    Log an answer at DEBUG, then pass it to ``on_answer``.
+    This function logs an answer at DEBUG, then passes it to ``on_answer``.
 
     Args:
         resp (RespT): The answer.
@@ -1194,7 +1210,7 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
     give_up_on_last: bool = False,
 ) -> _Verdict | None:
     """
-    Decide what follows an answer: return it, or wait and retry.
+    This function decides what follows an answer: return it, or wait and retry.
 
     Args:
         resp (RespT): The answer.
@@ -1265,7 +1281,7 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
     **kwargs: Any,
 ) -> requests.Response:
     """
-    Send a ``method`` request to ``url`` with ``session``, retrying transient failures.
+    This function sends a ``method`` request to ``url`` with ``session``, retrying transient failures.
 
     A ``GET`` goes through ``session.get`` and any other method through
     ``session.request``, so a test double that only defines ``get`` keeps
@@ -1439,7 +1455,7 @@ def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request
     **kwargs: Any,
 ) -> requests.Response:
     """
-    GET ``url`` with ``session``, retrying transient failures.
+    This function sends a GET request to ``url`` with ``session``, retrying transient failures.
 
     The GET shorthand of :func:`request_with_retries`.
 
@@ -1531,7 +1547,7 @@ async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-o
     **kwargs: Any,
 ) -> httpx.Response:
     """
-    The async twin of :func:`request_with_retries`, for ``httpx``.
+    This function is the async twin of :func:`request_with_retries`, for ``httpx``.
 
     A ``GET`` goes through ``client.get`` and any other method through
     ``client.request``.
@@ -1663,7 +1679,7 @@ async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only 
     **kwargs: Any,
 ) -> httpx.Response:
     """
-    The async twin of :func:`get_with_retries`, for ``httpx``.
+    This function is the async twin of :func:`get_with_retries`, for ``httpx``.
 
     Args:
         client (httpx.AsyncClient): The client to use.
@@ -1730,7 +1746,7 @@ async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only 
 
 class ThrottledRetry(Retry):
     """
-    A urllib3 ``Retry`` whose every retry also waits on a :class:`Throttle`.
+    This class is a urllib3 ``Retry`` whose every retry also waits on a :class:`Throttle`.
 
     urllib3 retries inside the ``HTTPAdapter``, below the client, so a client
     that throttles its own requests only sees the first attempt; this class
@@ -1785,7 +1801,7 @@ class ThrottledRetry(Retry):
         **kwargs: Any,
     ) -> None:
         """
-        Store the throttle, the policy and the refused statuses.
+        This method stores the throttle, the policy and the refused statuses.
 
         Everything else goes to ``Retry``.
 
@@ -1814,7 +1830,7 @@ class ThrottledRetry(Retry):
         refused: Collection[int] = frozenset(),
     ) -> Self:
         """
-        Build a retry that follows ``policy`` and waits on ``throttle``.
+        This method builds a retry that follows ``policy`` and waits on ``throttle``.
 
         Args:
             policy (RetryPolicy | None): The rules; the default
@@ -1854,7 +1870,7 @@ class ThrottledRetry(Retry):
         **retry_kwargs: Any,
     ) -> Self:
         """
-        Build a retry that follows urllib3's own rules and waits on ``throttle``.
+        This method builds a retry that follows urllib3's own rules and waits on ``throttle``.
 
         No :class:`RetryPolicy` is involved: the waits, the ``Retry-After``
         handling and what happens when retries run out are urllib3's, set by
@@ -1884,7 +1900,7 @@ class ThrottledRetry(Retry):
 
     def new(self, **kw: Any) -> Self:
         """
-        Copy the retry state, as urllib3 does after each attempt.
+        This method copies the retry state, as urllib3 does after each attempt.
 
         ``Retry.new`` rebuilds the object from ``Retry``'s own arguments only,
         which would drop the throttle, the policy and the refused statuses.
@@ -1908,7 +1924,7 @@ class ThrottledRetry(Retry):
         has_retry_after: bool = False,
     ) -> bool:
         """
-        Tell whether an answer is retried.
+        This method tells whether an answer is retried.
 
         A status in ``refused`` never is. With a policy, only its
         ``statuses`` are (urllib3 alone would also retry a 413 that carries
@@ -1938,7 +1954,7 @@ class ThrottledRetry(Retry):
         _stacktrace: TracebackType | None = None,
     ) -> Self:
         """
-        Count a failed attempt, or end the retries early.
+        This method counts a failed attempt, or ends the retries early.
 
         A failed certificate check (``error``) is raised again at once, as
         urllib3 does when retries are off, unless the policy sets
@@ -1977,7 +1993,7 @@ class ThrottledRetry(Retry):
 
     def get_backoff_time(self) -> float:
         """
-        Return the wait before the next retry, without a ``Retry-After``.
+        This method returns the wait before the next retry, without a ``Retry-After``.
 
         With a policy, the wait after the n-th consecutive failure is
         ``policy.wait(n)``, as in :func:`request_with_retries`.
@@ -1996,7 +2012,7 @@ class ThrottledRetry(Retry):
 
     def get_retry_after(self, response: BaseHTTPResponse) -> float | None:
         """
-        Return the server's ``Retry-After`` wait, as the policy reads it.
+        This method returns the server's ``Retry-After`` wait, as the policy reads it.
 
         With ``retry_after_floor`` the backoff wait is the lower bound.
 
@@ -2020,7 +2036,7 @@ class ThrottledRetry(Retry):
 
     def sleep(self, response: BaseHTTPResponse | None = None) -> None:
         """
-        Sleep the backoff (or ``Retry-After``), then wait on the throttle.
+        This method sleeps the backoff (or ``Retry-After``), then waits on the throttle.
 
         Args:
             response (BaseHTTPResponse | None): The failed answer, if any.
@@ -2032,7 +2048,7 @@ class ThrottledRetry(Retry):
 
 class RedirectGate:
     """
-    A ``requests`` response hook that waits on a throttle before a redirect.
+    This class is a ``requests`` response hook that waits on a throttle before a redirect.
 
     ``requests`` follows redirects itself, outside urllib3's retries and
     outside a client's own throttle, so each redirect is one more request
@@ -2050,7 +2066,7 @@ class RedirectGate:
 
     def __init__(self, throttle: Throttle) -> None:
         """
-        Keep the throttle.
+        This method keeps the throttle.
 
         Args:
             throttle (Throttle): Waited on before each redirect.
@@ -2059,7 +2075,7 @@ class RedirectGate:
 
     def __call__(self, response: requests.Response, *_: Any, **__: Any) -> None:
         """
-        Wait on the throttle if the answer is a redirect.
+        This method waits on the throttle if the answer is a redirect.
 
         Args:
             response (requests.Response): An answer; only redirects wait.
@@ -2072,7 +2088,7 @@ class RedirectGate:
 
 def _gate_redirects(session: requests.Session, throttle: Throttle | None) -> None:
     """
-    Replace any :class:`RedirectGate` among a session's response hooks.
+    This function replaces any :class:`RedirectGate` among a session's response hooks.
 
     Args:
         session (requests.Session): The session, changed in place; one
@@ -2102,7 +2118,7 @@ def gate_session(
     throttle_redirects: bool = True,
 ) -> None:
     """
-    Make every retry and redirect of a session someone else built wait on a throttle.
+    This function makes every retry and redirect of a session someone else built wait on a throttle.
 
     For a session a client did not create: its retry settings are the
     caller's and stay, but its retries should still count against the
@@ -2152,7 +2168,7 @@ def adapter_session(  # ruff: ignore[too-many-arguments] - keyword-only session 
     throttle_redirects: bool = False,
 ) -> requests.Session:
     """
-    Build a ``requests`` session that retries inside urllib3, throttled.
+    This function builds a ``requests`` session that retries inside urllib3, throttled.
 
     An ``HTTPAdapter`` with a :class:`ThrottledRetry` is mounted on
     ``http://`` and ``https://``: built from ``policy`` by default, or, when
@@ -2233,7 +2249,7 @@ def adapter_session(  # ruff: ignore[too-many-arguments] - keyword-only session 
 
 def user_agent(product: str, version: str, url: str) -> str:
     """
-    Build the browser-like User-Agent the wrappers send.
+    This function builds the browser-like User-Agent the wrappers send.
 
     Some APIs reject requests without a browser-like User-Agent and answer with
     an error page instead of data.

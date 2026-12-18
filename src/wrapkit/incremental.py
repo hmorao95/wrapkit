@@ -1,5 +1,5 @@
 """
-Incremental updates of a long extract: find new or revised rows, upsert them.
+This module handles incremental updates of a long extract: it finds new or revised rows and upserts them.
 
 Each wrapper's ``new_observations`` and ``update_csv`` reduce to three steps:
 read what is already stored (:func:`read_existing`), pick the fresh rows that
@@ -9,15 +9,15 @@ their dtypes (``"01"`` read back as ``1``, a date read back as text) does not
 defeat the match, and two missing values count as equal.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING
+from pathlib import Path  # For the CSV path of a prior extract
+from typing import TYPE_CHECKING  # For the type-only imports below
 
-import pandas as pd
+import pandas as pd  # For the frames, the CSV reader and date parsing
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Sequence  # For type hints of column lists
 
 __all__ = ["key_strings", "read_existing", "select_new", "upsert"]
 
@@ -32,7 +32,7 @@ def key_strings(
     date_cols: Iterable[str] = ("date",),
 ) -> pd.DataFrame:
     """
-    Render a frame's key columns as comparable strings.
+    This function renders a frame's key columns as comparable strings.
 
     Date columns are normalised to one ISO format first, in UTC when they carry
     a time zone (so the two 02:00 hours of a DST change stay apart) and with
@@ -66,7 +66,7 @@ def key_strings(
 
 def _date_text(series: pd.Series) -> pd.Series:
     """
-    Spell dates as ``YYYY-MM-DDTHH:MM:SS``, plus a fraction when there is one.
+    This function spells dates as ``YYYY-MM-DDTHH:MM:SS``, plus a fraction when there is one.
 
     Times with a zone (or an offset) are written in UTC: two stamps that share
     a local wall-clock time, such as the repeated hour when DST ends, are
@@ -98,7 +98,7 @@ def select_new(
     date_cols: Iterable[str] = ("date",),
 ) -> pd.DataFrame:
     """
-    Return the rows of ``fresh`` that are new (or revised) versus ``existing``.
+    This function returns the rows of ``fresh`` that are new (or revised) versus ``existing``.
 
     A fresh row is selected when its key is absent from ``existing``. With
     ``include_revisions``, rows whose key exists but whose value columns differ
@@ -152,7 +152,7 @@ def read_existing(
     text_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
-    Normalise an "already extracted" source into a comparable frame.
+    This function normalises an "already extracted" source into a comparable frame.
 
     A frame is copied, so the caller's is not changed. A CSV is read as text, so
     key columns keep their exact spelling (``"01"`` stays ``"01"``); the value
@@ -197,7 +197,7 @@ def read_existing(
 
 def _to_number(text: pd.Series) -> pd.Series:
     """
-    Parse a column read as text into numbers, exactly.
+    This function parses a column read as text into numbers, exactly.
 
     ``pd.to_numeric`` before pandas 3.1 can land one unit in the last place off
     a full-precision float that ``to_csv`` wrote (about one value in eight), so
@@ -228,7 +228,7 @@ def upsert(
     numeric_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
-    Merge ``fresh`` into ``existing``, the fresh row winning on a key clash.
+    This function merges ``fresh`` into ``existing``, the fresh row winning on a key clash.
 
     Stored history that ``fresh`` no longer covers is kept. Date columns are
     unified to timestamps (stored ones are text after a CSV read; a column with

@@ -1,18 +1,18 @@
-"""Tests for :mod:`wrapkit.log`."""
+"""This module tests :mod:`wrapkit.log`."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import logging
-import logging.handlers
-from typing import TYPE_CHECKING
+import logging  # For loggers, levels and log records
+import logging.handlers  # For the BufferingHandler on a parent logger
+from typing import TYPE_CHECKING  # For importing names for type hints only
 
-import pytest
+import pytest  # For fixtures, parametrize and raises
 
-from wrapkit import log
+from wrapkit import log  # For the module under test
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from pathlib import Path
+    from collections.abc import Iterator  # For the fixtures' type hints
+    from pathlib import Path  # For the tmp_path type hints
 
 # Every logger in urllib3 2.x and httpcore 1.x that writes a request URL or HTTP
 # headers. A filter on a parent logger does not run on its children's records,
@@ -35,7 +35,7 @@ LOCATION = f"https://h/v2/x/?api_key={SECRET}"
 @pytest.fixture
 def logger() -> Iterator[logging.Logger]:
     """
-    Yield a fresh logger and remove its handlers and filters afterwards.
+    This function yields a fresh logger and removes its handlers and filters afterwards.
 
     Yields:
         logging.Logger: The logger ``wrapkit_test``.
@@ -51,7 +51,7 @@ def logger() -> Iterator[logging.Logger]:
 
 
 def test_package_logger_adds_one_null_handler(logger: logging.Logger) -> None:
-    """Calling it twice keeps a single NullHandler."""
+    """This function checks that calling package_logger twice keeps a single NullHandler."""
     again = log.package_logger("wrapkit_test")
     assert again is logger
     nulls = [h for h in logger.handlers if isinstance(h, logging.NullHandler)]
@@ -59,7 +59,7 @@ def test_package_logger_adds_one_null_handler(logger: logging.Logger) -> None:
 
 
 def test_redact_masks_param_and_registered_secret() -> None:
-    """The parameter value and registered secrets become ***."""
+    """This function checks that the parameter value and registered secrets become ***."""
     flt = log.RedactFilter(["api_key"])
     flt.register("SECRETSECRET")
     text = "GET /x?api_key=abc&y=1 used SECRETSECRET"
@@ -67,20 +67,20 @@ def test_redact_masks_param_and_registered_secret() -> None:
 
 
 def test_redact_word_boundary() -> None:
-    """``key`` does not match inside ``api_key``."""
+    """This function checks that ``key`` does not match inside ``api_key``."""
     flt = log.RedactFilter(["key"])
     assert flt.redact("?api_key=abc&key=def") == "?api_key=abc&key=***"
 
 
 def test_redact_without_params_only_masks_secrets() -> None:
-    """With no parameter names only registered secrets are masked."""
+    """This function checks that only registered secrets are masked when there are no parameter names."""
     flt = log.RedactFilter()
     flt.register("longsecret1")
     assert flt.redact("a=1 longsecret1") == "a=1 ***"
 
 
 def test_redact_masks_overlapping_secrets_whole() -> None:
-    """A secret containing a shorter one is masked whole, not in pieces."""
+    """This function checks that a secret containing a shorter one is masked whole, not in pieces."""
     flt = log.RedactFilter()
     for secret in ("username1", "username1-password", "1-password"):
         flt.register(secret)
@@ -88,7 +88,7 @@ def test_redact_masks_overlapping_secrets_whole() -> None:
 
 
 def test_register_ignores_short_and_none() -> None:
-    """Short or missing secrets are not registered."""
+    """This function checks that short or missing secrets are not registered."""
     flt = log.RedactFilter()
     flt.register(None)
     flt.register("short")
@@ -98,7 +98,7 @@ def test_register_ignores_short_and_none() -> None:
 def test_filter_freezes_cleaned_message(
     logger: logging.Logger, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A record with a secret is rewritten; others pass untouched."""
+    """This function checks that a record with a secret is rewritten and others pass untouched."""
     flt = log.RedactFilter(["token"])
     logger.addFilter(flt)
     logger.propagate = True
@@ -113,7 +113,7 @@ def test_filter_freezes_cleaned_message(
 @pytest.fixture
 def installed() -> Iterator[log.RedactFilter]:
     """
-    Yield a filter installed as a wrapper does, then detach it everywhere.
+    This function yields a filter installed as a wrapper does, then detaches it everywhere.
 
     Yields:
         log.RedactFilter: A filter for ``api_key`` with :data:`SECRET`
@@ -127,7 +127,7 @@ def installed() -> Iterator[log.RedactFilter]:
 
 
 def test_install_attaches_once() -> None:
-    """install() covers the HTTP loggers and extra names, without duplicates."""
+    """This function checks that install() covers the HTTP loggers and extra names, without duplicates."""
     assert set(URL_OR_HEADER_LOGGERS) <= set(log.HTTP_LOGGERS)
     flt = log.RedactFilter(["api_key"])
     try:
@@ -194,7 +194,7 @@ def test_install_masks_child_http_loggers(
     msg: str,
     args: tuple[object, ...],
 ) -> None:
-    """A key logged on a URL- or header-writing logger reaches handlers masked."""
+    """This function checks that a key logged on a URL- or header-writing logger reaches handlers masked."""
     assert installed in logging.getLogger(name).filters
     # A handler on the parent ("urllib3" or "httpcore"), besides caplog's on root.
     parent = logging.getLogger(name.split(".", maxsplit=1)[0])
@@ -216,25 +216,25 @@ def test_install_masks_child_http_loggers(
 
 
 def test_loggable_hides_names() -> None:
-    """Hidden parameters are left out of the log text."""
+    """This function checks that hidden parameters are left out of the log text."""
     params = [("api_key", "s"), ("a", "1"), ("b", "2")]
     assert log.loggable(params, ["api_key"]) == "a=1&b=2"
 
 
 def test_configure_logging_rejects_unknown_level(logger: logging.Logger) -> None:
-    """An unknown level fails before any handler is touched."""
+    """This function checks that an unknown level fails before any handler is touched."""
     with pytest.raises(ValueError, match="log_level must be one of"):
         log.configure_logging(logger, "loud")
 
 
 def test_configure_logging_rejects_numeric_level(logger: logging.Logger) -> None:
-    """Fire turns ``--log-level 10`` into an int; it fails cleanly, no crash."""
+    """This function checks that the int Fire makes of ``--log-level 10`` fails cleanly, with no crash."""
     with pytest.raises(ValueError, match="got 10"):
         log.configure_logging(logger, 10)
 
 
 def test_configure_logging_replaces_its_handlers(logger: logging.Logger) -> None:
-    """A second call replaces the CLI handlers instead of stacking them."""
+    """This function checks that a second call replaces the CLI handlers instead of stacking them."""
     log.configure_logging(logger, "INFO")
     log.configure_logging(logger, "debug")
     ours = [h for h in logger.handlers if getattr(h, log.CLI_HANDLER_FLAG, False)]
@@ -243,14 +243,14 @@ def test_configure_logging_replaces_its_handlers(logger: logging.Logger) -> None
 
 
 def test_configure_logging_custom_flag(logger: logging.Logger) -> None:
-    """The marker attribute can be chosen by the caller."""
+    """This function checks that the marker attribute can be chosen by the caller."""
     log.configure_logging(logger, "WARNING", flag="_mine")
     assert any(getattr(h, "_mine", False) for h in logger.handlers)
     assert logger.level == logging.WARNING
 
 
 def test_file_log_is_plain_debug(logger: logging.Logger, tmp_path: Path) -> None:
-    """The file gets DEBUG records and tracebacks with no ANSI codes."""
+    """This function checks that the file gets DEBUG records and tracebacks with no ANSI codes."""
     path = tmp_path / "run.log"
     log.configure_logging(logger, "ERROR", str(path))
     logger.debug("detail")
@@ -269,12 +269,12 @@ def test_file_log_is_plain_debug(logger: logging.Logger, tmp_path: Path) -> None
 
 
 def test_plain_formatter_restores_cache() -> None:
-    """A colored cache is re-rendered plain, then put back after formatting."""
+    """This function checks that a colored cache is re-rendered plain, then put back after formatting."""
     try:
         msg = "boom"
         raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
     except RuntimeError:
-        import sys
+        import sys  # For the exception info of the caught error
 
         record = logging.LogRecord(
             "n", logging.ERROR, __file__, 1, "m", (), sys.exc_info()
@@ -287,7 +287,7 @@ def test_plain_formatter_restores_cache() -> None:
 
 
 def test_plain_formatter_uses_redacted_text() -> None:
-    """A record cleaned by RedactFilter has only text; it is written as is."""
+    """This function checks that a record cleaned by RedactFilter has only text and is written as is."""
     record = logging.LogRecord("n", logging.ERROR, __file__, 1, "m", (), None)
     record.exc_text = "Traceback: api_key=***"
     out = log.PlainFormatter("%(message)s").format(record)
@@ -297,7 +297,7 @@ def test_plain_formatter_uses_redacted_text() -> None:
 def test_filter_redacts_tracebacks_in_the_log_file(
     logger: logging.Logger, tmp_path: Path
 ) -> None:
-    """A key quoted in an exception message is masked in the logged traceback."""
+    """This function checks that a key quoted in an exception message is masked in the logged traceback."""
     path = tmp_path / "run.log"
     log.configure_logging(logger, "ERROR", str(path))
     flt = log.RedactFilter(["api_key"]).install(logger.name)
@@ -322,7 +322,7 @@ def test_filter_redacts_tracebacks_in_the_log_file(
 def test_cli_handlers_mask_records_of_child_loggers(
     logger: logging.Logger, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A child logger's records reach the console and file masked."""
+    """This function checks that a child logger's records reach the console and file masked."""
     path = tmp_path / "run.log"
     log.configure_logging(logger, "WARNING", str(path))
     # Installed after the handlers: they look the filters up on each record.
@@ -350,13 +350,13 @@ def test_cli_handlers_mask_records_of_child_loggers(
 
 
 def test_filter_keeps_clean_tracebacks_structured() -> None:
-    """A traceback without a secret keeps its exc_info for other handlers."""
+    """This function checks that a traceback without a secret keeps its exc_info for other handlers."""
     flt = log.RedactFilter(["api_key"])
     try:
         msg = "boom"
         raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
     except RuntimeError:
-        import sys
+        import sys  # For the exception info of the caught error
 
         record = logging.LogRecord(
             "n", logging.ERROR, __file__, 1, "m", (), sys.exc_info()
@@ -367,7 +367,7 @@ def test_filter_keeps_clean_tracebacks_structured() -> None:
 
 
 def test_filter_redacts_a_cached_traceback() -> None:
-    """Traceback text another handler already rendered is cleaned too."""
+    """This function checks that traceback text another handler already rendered is cleaned too."""
     flt = log.RedactFilter(["token"])
     record = logging.LogRecord("n", logging.ERROR, __file__, 1, "m", (), None)
     record.exc_text = "Traceback ... ValueError: /x?token=abc"

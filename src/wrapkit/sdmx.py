@@ -1,5 +1,5 @@
 """
-SDMX parsing shared by the wrappers of SDMX REST services.
+This module holds the SDMX parsing shared by the wrappers of SDMX REST services.
 
 The ECB, BIS and OECD wrappers each carried the same SDMX code: period labels,
 dataflow references and series keys, structure messages (SDMX-ML 2.1 or
@@ -19,24 +19,24 @@ codes joined by dots), each dimension's code and, with labels, its label
 component ids in lower case.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import io
-import json
-import math
-import re
-import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import] - safe for this input; see parse_xml
-from collections.abc import Iterable
-from itertools import starmap
-from typing import TYPE_CHECKING, Any, NamedTuple
+import datetime as dt  # For period start dates and date bounds
+import io  # For reading CSV text with pandas
+import json  # For parsing SDMX-JSON messages
+import math  # For spotting NaN cells
+import re  # For the period, reference and key patterns
+import xml.etree.ElementTree as ET  # For parsing SDMX-ML  # ruff: ignore[suspicious-xml-etree-import] - safe for this input; see parse_xml
+from collections.abc import Iterable  # For telling code lists from single codes
+from itertools import starmap  # For the unit labels, row by row
+from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and result tuples
 
-import pandas as pd
+import pandas as pd  # For the CSV frames and timestamps
 
-from wrapkit.frames import empty_tidy, tidy_frame
+from wrapkit.frames import empty_tidy, tidy_frame  # For the tidy shape
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence  # For type hints
 
 __all__ = [
     "DATE",
@@ -170,7 +170,7 @@ _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 
 
 class SDMXError(RuntimeError):
-    """An SDMX service sent something that is not the SDMX message expected."""
+    """This class signals that an SDMX service sent something that is not the SDMX message expected."""
 
 
 # --------------------------------------------------------------------------- #
@@ -178,7 +178,7 @@ class SDMXError(RuntimeError):
 # --------------------------------------------------------------------------- #
 def period_start(label: object) -> pd.Timestamp | None:
     """
-    Return the first day of an SDMX period label, or ``None`` if it is not one.
+    This function returns the first day of an SDMX period label, or ``None`` if it is not one.
 
     Unlike :func:`wrapkit.frames.period_start`, which reads loose user input,
     this reads the labels SDMX services write, including half-years and ISO
@@ -205,7 +205,7 @@ def period_start(label: object) -> pd.Timestamp | None:
 
 def parse_period(label: str) -> pd.Timestamp:
     """
-    Turn an SDMX period label into the first day of the period.
+    This function turns an SDMX period label into the first day of the period.
 
     Args:
         label (str): The label (see :func:`period_start`).
@@ -225,7 +225,7 @@ def parse_period(label: str) -> pd.Timestamp:
 
 def period_after(label: str) -> pd.Timestamp:
     """
-    Return the first day after the period of a label.
+    This function returns the first day after the period of a label.
 
     An end bound covers its whole period: ``end="2024"`` runs to the end of
     2024, so the day after is 2025-01-01.
@@ -244,7 +244,7 @@ def period_after(label: str) -> pd.Timestamp:
 
 def period_bound(value: str | dt.date | None, name: str) -> str | None:
     """
-    Check a ``start``/``end`` argument and return it as a query parameter.
+    This function checks a ``start``/``end`` argument and returns it as a query parameter.
 
     Args:
         value (str | dt.date | None): A period label or a date.
@@ -273,7 +273,7 @@ def period_bound(value: str | dt.date | None, name: str) -> str | None:
 # --------------------------------------------------------------------------- #
 class FlowRef(NamedTuple):
     """
-    A dataflow reference: agency (if known), id and version (if pinned).
+    This class holds a dataflow reference: agency (if known), id and version (if pinned).
 
     Attributes:
         agency (str | None): The maintenance agency, ``None`` when not given.
@@ -287,7 +287,7 @@ class FlowRef(NamedTuple):
 
     def data_ref(self) -> str:
         """
-        Return the reference a data query takes.
+        This method returns the reference a data query takes.
 
         Returns:
             str: ``AGENCY,ID,VERSION`` (an empty version means the latest).
@@ -296,7 +296,7 @@ class FlowRef(NamedTuple):
 
     def structure_path(self) -> str:
         """
-        Return the dataflow's path in a structure query.
+        This method returns the dataflow's path in a structure query.
 
         Returns:
             str: ``AGENCY/ID/VERSION``, with ``all`` for an unknown agency and
@@ -306,7 +306,7 @@ class FlowRef(NamedTuple):
 
     def text(self) -> str:
         """
-        Return the reference as a user writes it.
+        This method returns the reference as a user writes it.
 
         Returns:
             str: ``AGENCY,ID`` or ``ID``, with ``,VERSION`` when pinned.
@@ -319,7 +319,7 @@ def parse_flow(
     flow: str, *, default_agency: str | None = None, example: str = "AGENCY,ID"
 ) -> FlowRef:
     """
-    Parse and check a dataflow reference.
+    This function parses and checks a dataflow reference.
 
     Case is kept: services match identifiers exactly.
 
@@ -350,7 +350,7 @@ def parse_flow(
 
 def codes_text(value: object) -> str:
     """
-    Render one dimension's value in a key: a code, ``+`` alternatives or a wildcard.
+    This function renders one dimension's value in a key: a code, ``+`` alternatives or a wildcard.
 
     Args:
         value (object): A code (``"USA"`` or ``"USA+DEU"``), several codes,
@@ -369,7 +369,7 @@ def codes_text(value: object) -> str:
 
 def build_key(dimensions: Sequence[str], values: Mapping[str, Any]) -> str:
     """
-    Build a series key from dimension values, in the data structure's order.
+    This function builds a series key from dimension values, in the data structure's order.
 
     Dimension ids match ignoring case (``ref_area`` or ``REF_AREA``). A
     dimension left out, or given ``None`` or an empty list, is a wildcard.
@@ -399,7 +399,7 @@ def build_key(dimensions: Sequence[str], values: Mapping[str, Any]) -> str:
 
 def key_text(key: str, *, example: str = "USA.M.LI") -> str:
     """
-    Normalise and check a key string.
+    This function normalises and checks a key string.
 
     Args:
         key (str): Codes joined by dots; ``all`` (or nothing) for every
@@ -426,7 +426,7 @@ def key_text(key: str, *, example: str = "USA.M.LI") -> str:
 # --------------------------------------------------------------------------- #
 class Component(NamedTuple):
     """
-    A dimension or attribute of a data structure.
+    This class describes a dimension or attribute of a data structure.
 
     Attributes:
         id (str): The component id (``REF_AREA``).
@@ -444,7 +444,7 @@ class Component(NamedTuple):
 
 class Availability(NamedTuple):
     """
-    What a dataflow (or a key of it) holds, from an "actual" content constraint.
+    This class records what a dataflow (or a key of it) holds, from an "actual" content constraint.
 
     Attributes:
         flow (str): The dataflow, ``AGENCY,ID`` (empty when not attached).
@@ -471,7 +471,7 @@ class Availability(NamedTuple):
 
 class Structure(NamedTuple):
     """
-    The parts of a dataflow's structure message the wrappers use.
+    This class holds the parts of a dataflow's structure message the wrappers use.
 
     Attributes:
         flow (FlowRef): The dataflow, with its agency.
@@ -498,7 +498,7 @@ class Structure(NamedTuple):
 
 def concept_name(structure: Structure, component: Component) -> str:
     """
-    Return a component's concept name.
+    This function returns a component's concept name.
 
     Args:
         structure (Structure): The structure.
@@ -518,7 +518,7 @@ def concept_name(structure: Structure, component: Component) -> str:
 
 def _utc(text: object) -> pd.Timestamp | None:
     """
-    Parse a timestamp from a structure message.
+    This function parses a timestamp from a structure message.
 
     Args:
         text (object): Such as ``2026-11-09T11:29:45Z``, or ``None``.
@@ -539,7 +539,7 @@ def _utc(text: object) -> pd.Timestamp | None:
 
 def _naive(stamp: pd.Timestamp | None) -> pd.Timestamp | None:
     """
-    Drop the zone of a UTC timestamp, for a period start or end.
+    This function drops the zone of a UTC timestamp, for a period start or end.
 
     Args:
         stamp (pd.Timestamp | None): A UTC timestamp.
@@ -552,7 +552,7 @@ def _naive(stamp: pd.Timestamp | None) -> pd.Timestamp | None:
 
 def _count(text: object) -> int | None:
     """
-    Read a count from an annotation title.
+    This function reads a count from an annotation title.
 
     Args:
         text (object): The title.
@@ -569,7 +569,7 @@ def parse_xml(
     text: str, *, source: str = "the service", error: type[Exception] = SDMXError
 ) -> ET.Element:
     """
-    Parse an SDMX-ML message.
+    This function parses an SDMX-ML message.
 
     The message comes from a statistics service over HTTPS. The standard-library
     parser (expat >= 2.4.1, bundled with every supported Python) never resolves
@@ -596,7 +596,7 @@ def parse_xml(
 
 def _xml_name(element: ET.Element) -> str:
     """
-    Return an element's English name (or its first name, or its id).
+    This function returns an element's English name (or its first name, or its id).
 
     Args:
         element (ET.Element): A dataflow, concept, codelist or code.
@@ -617,7 +617,7 @@ def parse_dataflows_xml(
     text: str, *, source: str = "the service", error: type[Exception] = SDMXError
 ) -> pd.DataFrame:
     """
-    Read a dataflow list in SDMX-ML.
+    This function reads a dataflow list in SDMX-ML.
 
     Args:
         text (str): A ``dataflow/...`` structure message (stubs suffice).
@@ -646,7 +646,7 @@ def parse_dataflows_xml(
 
 def _xml_component(element: ET.Element) -> Component:
     """
-    Read a dimension or attribute definition.
+    This function reads a dimension or attribute definition.
 
     Args:
         element (ET.Element): A ``str:Dimension`` or ``str:Attribute``.
@@ -672,7 +672,7 @@ def _xml_component(element: ET.Element) -> Component:
 
 def availability_xml(constraint: ET.Element) -> Availability:
     """
-    Read an "actual" content constraint in SDMX-ML.
+    This function reads an "actual" content constraint in SDMX-ML.
 
     Args:
         constraint (ET.Element): A ``str:ContentConstraint`` of type Actual.
@@ -709,7 +709,7 @@ def availability_xml(constraint: ET.Element) -> Availability:
 
 def actual_constraints_xml(root: ET.Element) -> list[ET.Element]:
     """
-    Return the "actual" content constraints of an SDMX-ML message.
+    This function returns the "actual" content constraints of an SDMX-ML message.
 
     Args:
         root (ET.Element): The message.
@@ -733,7 +733,7 @@ def parse_structure_xml(
     error: type[Exception] = SDMXError,
 ) -> Structure:
     """
-    Read a dataflow's SDMX-ML structure message (with its references).
+    This function reads a dataflow's SDMX-ML structure message (with its references).
 
     Only the dimensions of the dimension list count: ``str:Dimension`` also
     appears inside attribute relationships.
@@ -812,7 +812,7 @@ def parse_json(
     text: str, *, source: str = "the service", error: type[Exception] = SDMXError
 ) -> dict[str, Any]:
     """
-    Parse an SDMX-JSON structure message and return its ``data`` part.
+    This function parses an SDMX-JSON structure message and returns its ``data`` part.
 
     Args:
         text (str): The SDMX-JSON document.
@@ -839,7 +839,7 @@ def parse_json(
 
 def _urn(urn: object) -> tuple[str, str, str, str]:
     """
-    Split an SDMX URN.
+    This function splits an SDMX URN.
 
     Args:
         urn (object): Such as ``urn:...Codelist=BIS:CL_FREQ(1.0)`` or
@@ -857,7 +857,7 @@ def _urn(urn: object) -> tuple[str, str, str, str]:
 
 def _json_name(item: Mapping[str, Any]) -> str:
     """
-    Return an item's English name (or its name, or its id).
+    This function returns an item's English name (or its name, or its id).
 
     Args:
         item (Mapping[str, Any]): A dataflow, concept, codelist or code.
@@ -877,7 +877,7 @@ def parse_dataflows_json(
     text: str, *, source: str = "the service", error: type[Exception] = SDMXError
 ) -> pd.DataFrame:
     """
-    Read a dataflow list in SDMX-JSON.
+    This function reads a dataflow list in SDMX-JSON.
 
     Args:
         text (str): A ``dataflow/...`` structure message (stubs suffice).
@@ -906,7 +906,7 @@ def parse_dataflows_json(
 
 def _json_component(item: Mapping[str, Any]) -> Component:
     """
-    Read a dimension or attribute definition.
+    This function reads a dimension or attribute definition.
 
     Args:
         item (Mapping[str, Any]): A dimension or attribute object.
@@ -929,7 +929,7 @@ def _json_component(item: Mapping[str, Any]) -> Component:
 
 def availability_json(constraint: Mapping[str, Any]) -> Availability:
     """
-    Read an "actual" content constraint in SDMX-JSON.
+    This function reads an "actual" content constraint in SDMX-JSON.
 
     Args:
         constraint (Mapping[str, Any]): A content constraint of type actual.
@@ -970,7 +970,7 @@ def availability_json(constraint: Mapping[str, Any]) -> Availability:
 
 def actual_constraint_json(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """
-    Pick the "actual" content constraint of an SDMX-JSON message.
+    This function picks the "actual" content constraint of an SDMX-JSON message.
 
     Args:
         data (Mapping[str, Any]): A structure message's ``data`` object.
@@ -995,7 +995,7 @@ def parse_structure_json(
     error: type[Exception] = SDMXError,
 ) -> Structure:
     """
-    Read a dataflow's SDMX-JSON structure message (with its references).
+    This function reads a dataflow's SDMX-JSON structure message (with its references).
 
     Args:
         text (str): The structure message.
@@ -1051,7 +1051,7 @@ def parse_structure_json(
 
 def _json_concepts(data: Mapping[str, Any]) -> dict[tuple[str, str], str]:
     """
-    Read the concept names of an SDMX-JSON message.
+    This function reads the concept names of an SDMX-JSON message.
 
     Args:
         data (Mapping[str, Any]): The message's ``data`` object.
@@ -1070,7 +1070,7 @@ def _json_codelists(
     data: Mapping[str, Any],
 ) -> dict[tuple[str, str, str], dict[str, str]]:
     """
-    Read the code lists of an SDMX-JSON message.
+    This function reads the code lists of an SDMX-JSON message.
 
     Args:
         data (Mapping[str, Any]): The message's ``data`` object.
@@ -1091,7 +1091,7 @@ def _json_codelists(
 
 def _capital(text: str) -> str:
     """
-    Capitalise the first letter of a source name for the start of a sentence.
+    This function capitalises a source name's first letter to start a sentence.
 
     Args:
         text (str): Such as ``"the OECD"``.
@@ -1107,7 +1107,7 @@ def _capital(text: str) -> str:
 # --------------------------------------------------------------------------- #
 def read_csv(text: str) -> pd.DataFrame:
     """
-    Read an SDMX-CSV answer as text, header row included as the first row.
+    This function reads an SDMX-CSV answer as text, header row included as the first row.
 
     Only empty cells count as missing: ``NA`` is a code (Namibia). Keeping
     the header as a row lets repeated label names survive.
@@ -1134,7 +1134,7 @@ def csv_columns(
     error: type[Exception] = SDMXError,
 ) -> tuple[list[str], list[str], bool]:
     """
-    Name the columns of an SDMX-CSV answer.
+    This function names the columns of an SDMX-CSV answer.
 
     SDMX-CSV 2.0 starts with ``STRUCTURE``, ``STRUCTURE_ID``, (with labels)
     ``STRUCTURE_NAME`` and ``ACTION``; SDMX-CSV 1.0 with ``DATAFLOW``. Then
@@ -1201,7 +1201,7 @@ def _paired_columns(
     cells: Sequence[str], lead: int
 ) -> tuple[list[str], list[str], bool]:
     """
-    Name the columns of an SDMX-CSV header whose components all have labels.
+    This function names the columns of an SDMX-CSV header whose components all have labels.
 
     Args:
         cells (Sequence[str]): The header cells.
@@ -1224,7 +1224,7 @@ def _paired_columns(
 
 def spread_attributes(frame: pd.DataFrame, dims: Sequence[str]) -> pd.DataFrame:
     """
-    Spread attribute-only rows over the observations they describe.
+    This function spreads attribute-only rows over the observations they describe.
 
     An attribute attached to some of the dimensions comes as a row of its
     own: the dimensions it is attached to, the attribute, and no period or
@@ -1266,7 +1266,7 @@ def spread_attributes(frame: pd.DataFrame, dims: Sequence[str]) -> pd.DataFrame:
 
 def with_dates(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Add ``date`` after ``time_period``, type ``obs_value`` and sort.
+    This function adds ``date`` after ``time_period``, types ``obs_value`` and sorts.
 
     Useful on its own for a service whose CSV is not SDMX-CSV (the ECB's
     ``csvdata`` has a ``key`` column of its own).
@@ -1297,7 +1297,7 @@ def typed_frame(
     error: type[Exception] = SDMXError,
 ) -> tuple[pd.DataFrame, list[str]]:
     """
-    Build the typed long frame from an SDMX-CSV answer (1.0 or 2.0).
+    This function builds the typed long frame from an SDMX-CSV answer (1.0 or 2.0).
 
     The leading columns are dropped, except ``ACTION`` (as ``action``) when
     it marks deletions. Label columns of the period and value, which some
@@ -1344,7 +1344,7 @@ def typed_frame(
 # --------------------------------------------------------------------------- #
 def cell_text(value: object) -> str:
     """
-    Return a cell as trimmed text, with missing values as ``""``.
+    This function returns a cell as trimmed text, with missing values as ``""``.
 
     Args:
         value (object): A cell (text, NaN, ``pd.NA`` or ``None``).
@@ -1363,7 +1363,7 @@ def cell_text(value: object) -> str:
 
 def unit_label(unit: object, mult: object) -> object:
     """
-    Combine a unit code and a ``UNIT_MULT`` power of ten into the tidy ``unit``.
+    This function combines a unit code and a ``UNIT_MULT`` power of ten into the tidy ``unit``.
 
     Args:
         unit (object): The unit code (``USD``, ``IX``) or NaN.
@@ -1384,7 +1384,7 @@ def unit_label(unit: object, mult: object) -> object:
 
 def dimension_columns(frame: pd.DataFrame) -> list[str]:
     """
-    Return a long frame's dimension code columns.
+    This function returns a long frame's dimension code columns.
 
     They sit between ``key`` and ``time_period``, each possibly followed by
     its label column.
@@ -1405,7 +1405,7 @@ def dimension_columns(frame: pd.DataFrame) -> list[str]:
 
 def deleted(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Return the observations an answer marks as deleted.
+    This function returns the observations an answer marks as deleted.
 
     Args:
         frame (pd.DataFrame): A long frame.
@@ -1422,7 +1422,7 @@ def deleted(frame: pd.DataFrame) -> pd.DataFrame:
 
 def live(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Drop the observations an answer marks as deleted.
+    This function drops the observations an answer marks as deleted.
 
     Args:
         frame (pd.DataFrame): A long frame.
@@ -1444,7 +1444,7 @@ def to_tidy(
     dims: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """
-    Reshape a long frame to the tidy shape.
+    This function reshapes a long frame to the tidy shape.
 
     Columns ``date``, the key's dimensions (their codes), ``value`` and
     ``unit`` (the unit column with ``unit_mult`` folded in, see
@@ -1492,7 +1492,7 @@ def to_tidy(
 
 def to_wide(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Pivot a long frame to one column per series key.
+    This function pivots a long frame to one column per series key.
 
     Args:
         frame (pd.DataFrame): The typed long frame.

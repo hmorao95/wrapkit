@@ -1,5 +1,5 @@
 """
-Base classes for a wrapper's client: the plumbing every client repeats.
+This module provides the base classes for a wrapper's client: the plumbing every client repeats.
 
 A wrapper's client subclasses :class:`BaseClient` (``requests``) or
 :class:`AsyncBaseClient` (``httpx``), declares what is specific to its API as
@@ -87,51 +87,78 @@ Example:
     ...         return self._decode_json(resp, code)
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import base64
-import contextlib
-import dataclasses
-import functools
-import hashlib
-import io
-import json
-import os
-import textwrap
-from collections.abc import Mapping, Sequence
-from importlib import metadata
-from itertools import pairwise
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypedDict, Unpack
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-import httpx
-import requests
-from requests.adapters import Retry
-from requests.structures import CaseInsensitiveDict
-
-from wrapkit.cache import DiskCache, cache_key, resolve_cache_dir
-from wrapkit.http import (
-    AsyncThrottle,
-    EndpointLimit,
-    RetryPolicy,
-    Throttle,
-    ThrottledRetry,
-    adapter_session,
-    arequest_with_retries,
-    gate_session,
-    request_with_retries,
-    user_agent,
+import base64  # For storing cached answer bodies as text
+import contextlib  # For the no-op guard held around each attempt
+import dataclasses  # For the frozen records and copies of a retry policy
+import functools  # For caching version and redaction-filter lookups
+import hashlib  # For the SHA-256 digests in cache keys
+import io  # For the raw stream of an answer rebuilt from the cache
+import json  # For the canonical JSON in body signatures and cache keys
+import os  # For environment variables (the API key)
+import textwrap  # For wrapping the docstring's exclude-members line
+from collections.abc import Mapping, Sequence  # For Params and mapping checks
+from importlib import metadata  # For the installed version in the User-Agent
+from itertools import pairwise  # For linking the masked causes into a chain
+from types import MappingProxyType  # For read-only class-level mappings
+from typing import (
+    TYPE_CHECKING,  # For the type-only imports below
+    Any,  # For type hints
+    ClassVar,  # For the settings attributes
+    Literal,  # For the RetryMode type
+    Self,  # For the return type of __enter__ and __aenter__
+    TypedDict,  # For the constructor options
+    Unpack,  # For typing the constructors' keyword options
 )
-from wrapkit.log import RedactFilter, loggable, package_logger
+from urllib.parse import (
+    parse_qsl,  # For reading a URL's query parameters
+    urlencode,  # For writing a URL's query back
+    urlsplit,  # For taking URLs apart
+    urlunsplit,  # For putting URLs back together
+)
+
+import httpx  # For the async client, its answers and its errors
+import requests  # For the sync session, its answers and its errors
+from requests.adapters import Retry  # For urllib3's default retry methods
+from requests.structures import CaseInsensitiveDict  # For cached answer headers
+
+from wrapkit.cache import (
+    DiskCache,  # For the on-disk answer cache
+    cache_key,  # For the default cache key of a request
+    resolve_cache_dir,  # For turning cache_dir into a directory
+)
+from wrapkit.http import (
+    AsyncThrottle,  # For the async client's throttles
+    EndpointLimit,  # For the per-endpoint limits in rate_limits
+    RetryPolicy,  # For the retry rules
+    Throttle,  # For the sync client's throttles
+    ThrottledRetry,  # For the urllib3 retry of retries="adapter"
+    adapter_session,  # For mounting the throttled urllib3 adapter
+    arequest_with_retries,  # For the async retry loop
+    gate_session,  # For gating a caller's session with the throttle
+    request_with_retries,  # For the sync retry loop
+    user_agent,  # For building the User-Agent header
+)
+from wrapkit.log import (
+    RedactFilter,  # For masking the key in logs and errors
+    loggable,  # For logging request parameters without the key
+    package_logger,  # For the default logger of the package
+)
 
 if TYPE_CHECKING:
-    import logging
-    from collections.abc import Callable, Iterable
-    from types import TracebackType
+    import logging  # For the logger type hints
+    from collections.abc import Callable, Iterable  # For type hints
+    from types import TracebackType  # For the __exit__ and __aexit__ type hints
 
-    from wrapkit.cache import CacheDir
-    from wrapkit.http import AnswerRetry, GiveUpEvent, RateLimit, RetryEvent, RetryKind
+    from wrapkit.cache import CacheDir  # For the cache_dir option's type
+    from wrapkit.http import (
+        AnswerRetry,  # For the return type of the _retry_answer hook
+        GiveUpEvent,  # For the give-up hook's event type
+        RateLimit,  # For the client's published limit
+        RetryEvent,  # For the retry hook's event type
+        RetryKind,  # For the retry kinds a retry is announced for
+    )
 
 __all__ = [
     "SETTINGS_ATTRIBUTES",
@@ -196,7 +223,7 @@ SETTINGS_ATTRIBUTES: tuple[str, ...] = (
 
 def _exclude_members_line() -> str:
     """
-    Return the recommended ``:exclude-members:`` line, wrapped as in the docs.
+    This function returns the recommended ``:exclude-members:`` line, wrapped as in the docs.
 
     Returns:
         str: The option and every name of :data:`SETTINGS_ATTRIBUTES`, on
@@ -240,7 +267,7 @@ _CAUSE_DEPTH = 5
 
 def _squash(text: str, limit: int) -> str:
     """
-    Collapse whitespace and cut ``text`` to ``limit`` characters.
+    This function collapses whitespace and cuts ``text`` to ``limit`` characters.
 
     Args:
         text (str): Any text.
@@ -254,7 +281,7 @@ def _squash(text: str, limit: int) -> str:
 
 def _message(body: object, keys: Sequence[str]) -> str | None:
     """
-    Find an error message in a decoded JSON answer.
+    This function finds an error message in a decoded JSON answer.
 
     Args:
         body (object): The decoded answer.
@@ -282,7 +309,7 @@ def error_text(
     limit: int = 300,
 ) -> str:
     """
-    Return a short message for an error answer, for an exception.
+    This function returns a short message for an error answer, for an exception.
 
     The message is the first of ``keys`` found in a JSON object answer (an
     object under a key, such as ``{"error": {"message": ...}}``, gives its
@@ -319,7 +346,7 @@ def is_challenge(
     statuses: frozenset[int] = frozenset({403, 429, 503}),
 ) -> bool:
     """
-    Tell whether an answer is a bot challenge (a CAPTCHA or JavaScript check).
+    This function tells whether an answer is a bot challenge (a CAPTCHA or JavaScript check).
 
     Such an answer is not the API's error: retrying will not help and its
     HTML is no message to show. An answer counts when it carries
@@ -350,7 +377,7 @@ def is_challenge(
 @functools.cache
 def _dist_version(distribution: str) -> str:
     """
-    Return the installed version of a distribution.
+    This function returns the installed version of a distribution.
 
     Args:
         distribution (str): The distribution name.
@@ -367,7 +394,7 @@ def _dist_version(distribution: str) -> str:
 @functools.cache
 def _redact_filter(logger_name: str, params: tuple[str, ...]) -> RedactFilter:
     """
-    Return the redaction filter of a logger and key parameters, installed once.
+    This function returns the redaction filter of a logger and key parameters, installed once.
 
     Args:
         logger_name (str): The package logger.
@@ -382,7 +409,7 @@ def _redact_filter(logger_name: str, params: tuple[str, ...]) -> RedactFilter:
 
 def _pairs(params: Params | None) -> list[tuple[str, Any]]:
     """
-    Turn request parameters into (name, value) pairs.
+    This function turns request parameters into (name, value) pairs.
 
     Args:
         params (Params | None): A mapping, pairs, or ``None``.
@@ -398,7 +425,7 @@ def _pairs(params: Params | None) -> list[tuple[str, Any]]:
 
 def _body_signature(body: object, hidden: Iterable[str]) -> list[str] | None:
     """
-    Describe a request body for a cache key.
+    This function describes a request body for a cache key.
 
     Args:
         body (object): The JSON body, else the ``data`` body, else ``None``.
@@ -436,7 +463,7 @@ def _body_signature(body: object, hidden: Iterable[str]) -> list[str] | None:
 
 def _is_stored_answer(payload: Mapping[str, Any]) -> bool:
     """
-    Tell whether a cache entry is an answer as ``_accept`` stores one.
+    This function tells whether a cache entry is an answer as ``_accept`` stores one.
 
     Args:
         payload (Mapping[str, Any]): A JSON object read from the cache.
@@ -465,7 +492,7 @@ def _is_stored_answer(payload: Mapping[str, Any]) -> bool:
 
 def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
     """
-    Return the headers of an answer that may be cached.
+    This function returns the headers of an answer that may be cached.
 
     Args:
         headers (Iterable[tuple[str, str]]): The answer's (name, value) pairs.
@@ -479,7 +506,7 @@ def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 def _without_params(url: str, names: Iterable[str]) -> str:
     """
-    Return ``url`` without the query parameters in ``names``.
+    This function returns ``url`` without the query parameters in ``names``.
 
     Args:
         url (str): The URL of an answer.
@@ -499,7 +526,7 @@ def _without_params(url: str, names: Iterable[str]) -> str:
 
 class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name] - names a cause, not an error of its own
     """
-    A masked copy of one cause of a transport error.
+    This class is a masked copy of one cause of a transport error.
 
     With ``chain_transport_cause`` set, ``_send`` raises a transport error
     from a chain of these, one per cause of the original error (urllib3's
@@ -516,7 +543,7 @@ class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name]
 
     def __init__(self, type_name: str, message: str) -> None:
         """
-        Keep the class name and the masked message.
+        This method keeps the class name and the masked message.
 
         Args:
             type_name (str): The original's class name.
@@ -528,7 +555,7 @@ class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name]
 
     def __reduce__(self) -> tuple[type[TransportCause], tuple[str, str]]:
         """
-        Pickle by the class name and the message.
+        This method pickles by the class name and the message.
 
         Returns:
             tuple[type[TransportCause], tuple[str, str]]: How to rebuild it.
@@ -538,7 +565,7 @@ class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name]
 
 def _next_cause(exc: BaseException) -> BaseException | None:
     """
-    Return the error an error was raised from, as a traceback shows it.
+    This function returns the error an error was raised from, as a traceback shows it.
 
     Args:
         exc (BaseException): An error.
@@ -554,7 +581,7 @@ def _next_cause(exc: BaseException) -> BaseException | None:
 
 def _type_name(exc: BaseException) -> str:
     """
-    Name an error's class as a traceback does.
+    This function names an error's class as a traceback does.
 
     Args:
         exc (BaseException): An error.
@@ -570,7 +597,7 @@ def _type_name(exc: BaseException) -> str:
 
 def _masked_causes(exc: BaseException, mask: Callable[[str], str]) -> TransportCause:
     """
-    Copy the causes of a transport error as a chain of :class:`TransportCause`.
+    This function copies the causes of a transport error as a chain of :class:`TransportCause`.
 
     Args:
         exc (BaseException): The error the HTTP library raised.
@@ -596,7 +623,7 @@ def _masked_causes(exc: BaseException, mask: Callable[[str], str]) -> TransportC
 
 
 class _CommonOptions(TypedDict, total=False):
-    """Constructor options shared by both client classes (see their docs)."""
+    """This class holds the constructor options shared by both client classes (see their docs)."""
 
     base_url: str
     timeout: float
@@ -610,14 +637,14 @@ class _CommonOptions(TypedDict, total=False):
 
 
 class ClientOptions(_CommonOptions, total=False):
-    """Keyword-only options of :class:`BaseClient` (documented there)."""
+    """This class holds the keyword-only options of :class:`BaseClient` (documented there)."""
 
     session: requests.Session | None
     throttle: Throttle | None
 
 
 class AsyncClientOptions(_CommonOptions, total=False):
-    """Keyword-only options of :class:`AsyncBaseClient` (documented there)."""
+    """This class holds the keyword-only options of :class:`AsyncBaseClient` (documented there)."""
 
     session: httpx.AsyncClient | None
     throttle: AsyncThrottle | None
@@ -626,7 +653,7 @@ class AsyncClientOptions(_CommonOptions, total=False):
 @dataclasses.dataclass(frozen=True)
 class _Prepared:
     """
-    What ``_send`` works out before it sends a request.
+    This class holds what ``_send`` works out before it sends a request.
 
     Attributes:
         verb (str): The HTTP method, upper case.
@@ -652,7 +679,7 @@ class _Prepared:
 @dataclasses.dataclass(frozen=True)
 class _Endpoint:
     """
-    An entry of a client's ``rate_limits``, resolved at construction.
+    This class is an entry of a client's ``rate_limits``, resolved at construction.
 
     Attributes:
         entry (EndpointLimit): The entry as declared.
@@ -669,7 +696,7 @@ class _Endpoint:
 
 def _is_absolute(path_or_url: str) -> bool:
     """
-    Tell whether a path or URL is a full ``http`` or ``https`` URL.
+    This function tells whether a path or URL is a full ``http`` or ``https`` URL.
 
     Args:
         path_or_url (str): A path or a URL.
@@ -683,7 +710,7 @@ def _is_absolute(path_or_url: str) -> bool:
 
 def _match_form(url: str) -> str:
     """
-    Return a URL in the form ``rate_limits`` entries are compared in.
+    This function returns a URL in the form ``rate_limits`` entries are compared in.
 
     Args:
         url (str): A URL (or a path, when the client has no base URL).
@@ -699,7 +726,7 @@ def _match_form(url: str) -> str:
 
 def _limit_key(name: str, stem: str | None) -> str | None:
     """
-    Derive the throttle key of a ``rate_limits`` entry from its name.
+    This function derives the throttle key of a ``rate_limits`` entry from its name.
 
     Args:
         name (str): The entry's name: a full URL, or a path or free name.
@@ -721,7 +748,7 @@ def _limit_key(name: str, stem: str | None) -> str | None:
 
 
 class _Reannouncer:
-    """Logs the request line again before the retries of some kinds only."""
+    """This class logs the request line again before the retries of some kinds only."""
 
     def __init__(
         self,
@@ -731,7 +758,7 @@ class _Reannouncer:
         announce: Callable[[_Prepared], None],
     ) -> None:
         """
-        Keep what to watch for and what to call.
+        This method keeps what to watch for and what to call.
 
         Args:
             kinds (frozenset[RetryKind]): Retries followed by a request line.
@@ -747,7 +774,7 @@ class _Reannouncer:
 
     def on_retry(self, event: RetryEvent) -> None:
         """
-        Note whether the coming attempt is announced, then report the retry.
+        This method notes whether the coming attempt is announced, then reports the retry.
 
         Args:
             event (RetryEvent): The retry.
@@ -757,7 +784,7 @@ class _Reannouncer:
 
     def before_attempt(self, attempt: int) -> None:
         """
-        Log the request line if the retry that led here asks for it.
+        This method logs the request line if the retry that led here asks for it.
 
         Args:
             attempt (int): The attempt about to be sent.
@@ -770,7 +797,7 @@ class _Reannouncer:
 
 class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     """
-    What both client classes share: settings, the key, logging and the cache.
+    This class holds what both client classes share: settings, the key, logging and the cache.
 
     Generic over the answer type, so the hooks of :class:`BaseClient` take a
     ``requests.Response`` and those of :class:`AsyncBaseClient` an
@@ -890,7 +917,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """
-        Give the subclass the redaction filter of its logger and key parameters.
+        This method gives the subclass the redaction filter of its logger and key parameters.
 
         Args:
             **kwargs (Any): Passed on to ``object.__init_subclass__``.
@@ -900,7 +927,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _configure(self, options: Mapping[str, Any], allowed: frozenset[str]) -> None:
         """
-        Apply the options both classes share; nothing touches the network.
+        This method applies the options both classes share; nothing touches the network.
 
         The key is resolved here, before the constructor builds the throttle,
         so ``_rate_limit``, ``_throttle_key`` and ``_retry_policy`` can look
@@ -962,7 +989,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _user_agent(self) -> str:
         """
-        Return the User-Agent the client sends.
+        This method returns the User-Agent the client sends.
 
         Called once by the constructor, which stores the result as
         ``self.user_agent``; every request sends that attribute. Override
@@ -979,7 +1006,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _resolve_key(self, api_key: str | None) -> str | None:
         """
-        Return the API key to use, stripped.
+        This method returns the API key to use, stripped.
 
         ``None`` reads the ``key_env`` variables; any string given, ``""``
         included, is used as is and never falls back to the environment. An
@@ -1005,7 +1032,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _require_key(self) -> str:
         """
-        Return the API key, or raise the error class when there is none.
+        This method returns the API key, or raises the error class when there is none.
 
         Returns:
             str: The key.
@@ -1022,7 +1049,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _repr_fields(self) -> dict[str, object]:
         """
-        Return what ``repr`` shows of the client.
+        This method returns what ``repr`` shows of the client.
 
         Override to add the settings that tell two clients apart (a language,
         a region), for example ``{**super()._repr_fields(), "lang": self.lang}``.
@@ -1046,7 +1073,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         self, timeout: float | tuple[float, float] | None = None
     ) -> float | tuple[float, float]:
         """
-        Return the timeout of a request, as ``requests`` takes it.
+        This method returns the timeout of a request, as ``requests`` takes it.
 
         Args:
             timeout (float | tuple[float, float] | None): The timeout given
@@ -1064,7 +1091,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def __repr__(self) -> str:
         """
-        Describe the client without revealing the key.
+        This method describes the client without revealing the key.
 
         Returns:
             str: ``ClassName(name=value, ...)`` from :meth:`_repr_fields`,
@@ -1080,7 +1107,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _url(self, path_or_url: str) -> str:
         """
-        Join a path to the base URL; a full URL is kept as it is.
+        This method joins a path to the base URL; a full URL is kept as it is.
 
         Args:
             path_or_url (str): A path below ``base_url``, or a full URL.
@@ -1096,7 +1123,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _rate_limit(self) -> RateLimit | None:
         """
-        Return the limit the client's throttle enforces.
+        This method returns the limit the client's throttle enforces.
 
         Called once by the constructor, after the key is resolved. Override
         when the limit depends on the instance, such as a higher limit for
@@ -1110,7 +1137,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _throttle_key(self) -> str | None:
         """
-        Return the key the default throttle shares its history under.
+        This method returns the key the default throttle shares its history under.
 
         Called once by the constructor, after the key is resolved. Override
         when clients of one host must not share a budget, such as callers
@@ -1123,7 +1150,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _rate_limits(self) -> Mapping[str, RateLimit | EndpointLimit]:
         """
-        Return the limits of single endpoints, by name.
+        This method returns the limits of single endpoints, by name.
 
         Called once by the constructor, after the key is resolved and the
         default throttle is built. Override when the table depends on the
@@ -1138,7 +1165,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _configure_rate_limits(self, options: Mapping[str, Any]) -> None:
         """
-        Resolve the ``rate_limits`` entries; their throttles are built later.
+        This method resolves the ``rate_limits`` entries; their throttles are built later.
 
         Entry names that are URLs or paths are joined to the base URL here,
         once. Nothing is built, and ``_throttle_key`` is not called again,
@@ -1185,7 +1212,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _endpoint_for(self, path_or_url: str) -> str | None:
         """
-        Return the ``rate_limits`` entry a request's URL falls under.
+        This method returns the ``rate_limits`` entry a request's URL falls under.
 
         The URL is joined to the base URL and compared without its query
         and fragment, case-insensitively. The longest entry that is a prefix
@@ -1211,7 +1238,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _endpoint_spec(self, name: str) -> tuple[_Endpoint, float | None]:
         """
-        Return a ``rate_limits`` entry and the rate its throttle keeps.
+        This method returns a ``rate_limits`` entry and the rate its throttle keeps.
 
         Args:
             name (str): The entry's name.
@@ -1238,7 +1265,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _retry_options(self, policy: RetryPolicy) -> RetryPolicy:
         """
-        Apply the ``max_retries`` and ``retries`` options to a policy.
+        This method applies the ``max_retries`` and ``retries`` options to a policy.
 
         Args:
             policy (RetryPolicy): The policy to start from.
@@ -1256,7 +1283,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _retry_policy(self) -> RetryPolicy:
         """
-        Return the retry rules of this instance.
+        This method returns the retry rules of this instance.
 
         Called once by the constructor, after the key is resolved (and
         again for every request with ``live_retry_policy``). Override when
@@ -1273,7 +1300,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _retry_answer(self, resp: RespT, attempt: int) -> float | AnswerRetry | None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Tell whether to retry an answer the status rules would return.
+        This method tells whether to retry an answer the status rules would return.
 
         Called by the retry loop with each answer while a retry is still
         allowed, before the status rules, with ``response_encoding`` set.
@@ -1298,7 +1325,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _retry_error(self, exc: BaseException, attempt: int) -> bool:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Tell whether to retry a transport error the policy's types would retry.
+        This method tells whether to retry a transport error the policy's types would retry.
 
         Called by the retry loop once ``_policy``'s ``transport_errors`` and
         ``transport_exclude`` say "retry" and a retry is left. Override to
@@ -1319,7 +1346,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _on_retry(self, event: RetryEvent) -> None:
         """
-        Report a retry before its wait.
+        This method reports a retry before its wait.
 
         Override to log the retry in the wrapper's own words. The event's
         ``label`` and ``reason`` hold no secret; mask anything else taken
@@ -1341,7 +1368,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _on_give_up(self, event: GiveUpEvent) -> None:
         """
-        Report a ``Retry-After`` too long to wait out.
+        This method reports a ``Retry-After`` too long to wait out.
 
         Called instead of retrying when the server asks for a longer wait
         than ``_policy.max_retry_after``; the answer then goes to ``_check``.
@@ -1366,7 +1393,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _on_answer(self, resp: RespT, attempt: int) -> None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        See every answer from the network, retried ones included.
+        This method sees every answer from the network, retried ones included.
 
         Called by the retry loop with each answer and the attempt that got
         it, before the retry decision, with ``response_encoding`` set. Not
@@ -1382,7 +1409,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _describe_answer(self, resp: RespT, label: str, seconds: float) -> str | None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Return the DEBUG line logged for an answer from the network.
+        This method returns the DEBUG line logged for an answer from the network.
 
         Called by the retry loop with each answer, retried ones included,
         before ``_on_answer``, with ``response_encoding`` set; not for a
@@ -1403,7 +1430,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _no_attempts(self, label: str) -> Exception | None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Return the error to raise when the policy allows no attempt at all.
+        This method returns the error to raise when the policy allows no attempt at all.
 
         ``_send`` calls it for every request whose policy (``_policy``, or
         the ``retry_policy`` given to ``_send``) has a negative
@@ -1423,7 +1450,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _policy_for(self, retry_policy: RetryPolicy | None, label: str) -> RetryPolicy:
         """
-        Return the retry rules of one request, refusing it if they allow no attempt.
+        This method returns the retry rules of one request, refusing it if they allow no attempt.
 
         Args:
             retry_policy (RetryPolicy | None): The request's own rules, to
@@ -1453,7 +1480,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _mask(self, text: str) -> str:
         """
-        Return ``text`` with every registered secret masked.
+        This method returns ``text`` with every registered secret masked.
 
         The key, any value given to :meth:`_register_secret`, and the values
         of the ``key_params`` query parameters are replaced by ``***``, as in
@@ -1470,7 +1497,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _cause_chain(self, exc: BaseException) -> TransportCause | None:
         """
-        Return what ``_send`` raises a transport error from.
+        This method returns what ``_send`` raises a transport error from.
 
         Args:
             exc (BaseException): The error the HTTP library raised.
@@ -1485,7 +1512,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _register_secret(self, value: str | None) -> None:
         """
-        Mask another secret in the client's logs and errors, like the key.
+        This method masks another secret in the client's logs and errors, like the key.
 
         For a second credential, such as a client ID sent in a header next
         to the key. ``None`` and ``""`` are ignored; like the key, a value
@@ -1500,7 +1527,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _key_header_for(self, path_or_url: str) -> str | None:
         """
-        Return the header that carries the key on a request.
+        This method returns the header that carries the key on a request.
 
         Called by ``_send`` for every request sent (not for cache hits).
         Override to send the key only to some routes, or under different
@@ -1524,7 +1551,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         path_or_url: str | None = None,
     ) -> dict[str, str] | None:
         """
-        Add the client's own headers to a request's headers.
+        This method adds the client's own headers to a request's headers.
 
         The User-Agent is added unless the session has its own (and
         ``force_user_agent`` is false); the key is added under the header
@@ -1576,7 +1603,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         path_or_url: str | None = None,
     ) -> dict[str, Any]:
         """
-        Return the keyword arguments of a request; absent ones are left out.
+        This method returns the keyword arguments of a request; absent ones are left out.
 
         Args:
             params (Params | None): Query parameters.
@@ -1609,7 +1636,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         body: object = None,
     ) -> None:
         """
-        Log a request at DEBUG, without the key parameters.
+        This method logs a request at DEBUG, without the key parameters.
 
         Called by ``_send`` before every request, cache hits included.
         Override to change the request line, for example to name the
@@ -1635,7 +1662,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         body: object,
     ) -> str:
         """
-        Return the cache key of a request; it names the cache file.
+        This method returns the cache key of a request; it names the cache file.
 
         Called only when ``_send`` is asked to cache and the client has a
         cache. Override to leave out what does not change the answer (a
@@ -1674,7 +1701,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _cacheable(self, resp: RespT) -> bool:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Tell whether an answer may be cached.
+        This method tells whether an answer may be cached.
 
         Called after ``_check`` passed, for requests that use the cache.
         Override to keep answers out of the cache that should be asked again
@@ -1701,7 +1728,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         cache: bool,
     ) -> _Prepared:
         """
-        Work out a request's URL, names and cache key, and log it.
+        This method works out a request's URL, names and cache key, and logs it.
 
         The request line is left to the retry loop when
         ``announce_each_attempt`` is set.
@@ -1736,7 +1763,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         self, prepared: _Prepared
     ) -> tuple[Callable[[RetryEvent], None], Callable[[int], None] | None]:
         """
-        Return what the retry loop calls before each retry and each attempt.
+        This method returns what the retry loop calls before each retry and each attempt.
 
         Args:
             prepared (_Prepared): The request.
@@ -1758,7 +1785,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _announce_prepared(self, prepared: _Prepared) -> None:
         """
-        Log the request line of a prepared request.
+        This method logs the request line of a prepared request.
 
         Args:
             prepared (_Prepared): The request.
@@ -1767,7 +1794,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _cached(self, prepared: _Prepared) -> dict[str, Any] | None:
         """
-        Return a fresh cached answer, if there is one.
+        This method returns a fresh cached answer, if there is one.
 
         Args:
             prepared (_Prepared): The request.
@@ -1795,7 +1822,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _accept(self, prepared: _Prepared, resp: RespT) -> None:
         """
-        Check an answer from the network, then cache it if it may be.
+        This method checks an answer from the network, then caches it if it may be.
 
         Args:
             prepared (_Prepared): The request.
@@ -1815,7 +1842,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _masked_text(self, exc: BaseException) -> str:
         """
-        Return an error's message with the key masked.
+        This method returns an error's message with the key masked.
 
         Args:
             exc (BaseException): The error, whose message may quote the URL.
@@ -1827,7 +1854,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _check(self, resp: RespT, label: str) -> None:
         """
-        Raise the error class for an error answer.
+        This method raises the error class for an error answer.
 
         Runs on every answer ``_send`` gets from the network. A subclass
         overrides it for its API: a 404 that means "no data", an error
@@ -1851,7 +1878,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
     def _decode_json(self, resp: RespT, label: str) -> Any:  # ruff: ignore[any-type] - whatever the API answers
         """
-        Decode a JSON answer.
+        This method decodes a JSON answer.
 
         Args:
             resp (RespT): The answer.
@@ -1872,7 +1899,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
 class BaseClient(_ClientCore[requests.Response]):
     """
-    Base class of a ``requests``-based wrapper client.
+    This class is the base class of a ``requests``-based wrapper client.
 
     Subclasses set the class attributes listed below and call :meth:`_send`.
     Use it as a context manager, or call :meth:`close`, to close a session the
@@ -2018,7 +2045,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def __init__(self, **options: Unpack[ClientOptions]) -> None:
         """
-        Set the client up; performs no network access.
+        This method sets the client up; it performs no network access.
 
         Args:
             **options (Unpack[ClientOptions]): Keyword-only options:
@@ -2082,7 +2109,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _adapter_throttle(self) -> Throttle:
         """
-        Return the throttle urllib3's retries wait on with ``retries="adapter"``.
+        This method returns the throttle urllib3's retries wait on with ``retries="adapter"``.
 
         Called by the constructor, after ``_throttle`` is built, and when a
         session is assigned with ``caller_session="gate"``. Override to give
@@ -2096,7 +2123,7 @@ class BaseClient(_ClientCore[requests.Response]):
         return self._throttle
 
     def _mount_adapter(self) -> None:
-        """Mount the throttled urllib3 retry of ``retries="adapter"`` on the session."""
+        """This method mounts the throttled urllib3 retry of ``retries="adapter"`` on the session."""
         retry_args = self.adapter_retry_args
         if retry_args is not None and self._max_retries_option is not None:
             retry_args = {**retry_args, "total": self._max_retries_option}
@@ -2114,7 +2141,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _gate_caller_session(self, session: requests.Session) -> None:
         """
-        Gate a caller's session with ``caller_session="gate"``; else leave it.
+        This method gates a caller's session with ``caller_session="gate"``, and otherwise leaves it as it is.
 
         Args:
             session (requests.Session): A session passed in or assigned.
@@ -2131,7 +2158,7 @@ class BaseClient(_ClientCore[requests.Response]):
     @property
     def session(self) -> requests.Session:
         """
-        The ``requests`` session the client sends through.
+        This method returns the ``requests`` session the client sends through.
 
         Assigning a session makes the client send through it from then on.
         A session the client created is closed when replaced; one that was
@@ -2149,7 +2176,7 @@ class BaseClient(_ClientCore[requests.Response]):
     @session.setter
     def session(self, session: requests.Session) -> None:
         """
-        Send through ``session`` from now on.
+        This method makes the client send through ``session`` from now on.
 
         Args:
             session (requests.Session): The caller's session.
@@ -2164,13 +2191,13 @@ class BaseClient(_ClientCore[requests.Response]):
             self._gate_caller_session(session)
 
     def close(self) -> None:
-        """Close the session if the client created it."""
+        """This method closes the session if the client created it."""
         if self._owns_session:
             self._session.close()
 
     def __enter__(self) -> Self:
         """
-        Enter a ``with`` block.
+        This method enters a ``with`` block.
 
         Returns:
             Self: The client.
@@ -2184,7 +2211,7 @@ class BaseClient(_ClientCore[requests.Response]):
         tb: TracebackType | None,
     ) -> None:
         """
-        Close the client's own session on leaving a ``with`` block.
+        This method closes the client's own session on leaving a ``with`` block.
 
         Args:
             exc_type (type[BaseException] | None): The exception type, if any.
@@ -2195,7 +2222,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _attempt_guard(self) -> contextlib.AbstractContextManager[object]:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Return a context manager held around each attempt's send.
+        This method returns a context manager held around each attempt's send.
 
         Called by the retry loop before every attempt; the context is
         entered right around the send (after the throttle wait) and exited
@@ -2211,7 +2238,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _throttle_for(self, path_or_url: str) -> Throttle:
         """
-        Return the throttle a request waits on.
+        This method returns the throttle a request waits on.
 
         Picks the ``rate_limits`` entry the URL falls under (the longest
         matching prefix, see ``rate_limits``). Override for limits a table
@@ -2231,7 +2258,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _endpoint_throttle(self, name: str) -> Throttle:
         """
-        Return the throttle of a ``rate_limits`` entry, built on first use.
+        This method returns the throttle of a ``rate_limits`` entry, built on first use.
 
         The throttle keeps the entry's limit under its key, at the client's
         rate (``requests_per_second``, else ``default_rate``) when that is no
@@ -2279,7 +2306,7 @@ class BaseClient(_ClientCore[requests.Response]):
         timeout: float | tuple[float, float] | None = None,
     ) -> requests.Response:
         """
-        Send a request through the throttle, the retries and ``_check``.
+        This method sends a request through the throttle, the retries and ``_check``.
 
         Args:
             method (str): The HTTP method.
@@ -2410,7 +2437,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _encoded(self, resp: requests.Response) -> requests.Response:
         """
-        Set ``response_encoding`` on an answer, if the class has one.
+        This method sets ``response_encoding`` on an answer, if the class has one.
 
         Args:
             resp (requests.Response): The answer.
@@ -2424,7 +2451,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _transport_error(self, exc: BaseException, label: str) -> BaseException:
         """
-        Return the error ``_send`` raises for a transport failure.
+        This method returns the error ``_send`` raises for a transport failure.
 
         Called once retries are used up (or at once for an error not worth
         retrying), with the error ``requests`` raised, whose message may
@@ -2453,7 +2480,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
     def _masked(self, exc: requests.RequestException) -> requests.RequestException:
         """
-        Copy a transport error with the key masked in its message.
+        This method copies a transport error with the key masked in its message.
 
         The copy's ``request`` holds only the method and the masked URL (the
         original's headers and body may carry the key), and it has no
@@ -2478,7 +2505,7 @@ class BaseClient(_ClientCore[requests.Response]):
         self, request: requests.PreparedRequest | requests.Request | None
     ) -> requests.PreparedRequest | None:
         """
-        Copy a request's method and URL, with the key masked in the URL.
+        This method copies a request's method and URL, with the key masked in the URL.
 
         Args:
             request (requests.PreparedRequest | requests.Request | None): The
@@ -2498,7 +2525,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
 def _requests_response(stored: Mapping[str, Any]) -> requests.Response:
     """
-    Rebuild a ``requests`` answer from the cache.
+    This function rebuilds a ``requests`` answer from the cache.
 
     Args:
         stored (Mapping[str, Any]): What ``_ClientCore._accept`` saved.
@@ -2517,7 +2544,7 @@ def _requests_response(stored: Mapping[str, Any]) -> requests.Response:
 
 class AsyncBaseClient(_ClientCore[httpx.Response]):
     """
-    Base class of an ``httpx``-based async wrapper client.
+    This class is the base class of an ``httpx``-based async wrapper client.
 
     The async twin of :class:`BaseClient`, with the same class attributes,
     hooks and options: it sends through an ``httpx.AsyncClient`` (one it
@@ -2541,7 +2568,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def __init__(self, **options: Unpack[AsyncClientOptions]) -> None:
         """
-        Set the client up; performs no network access.
+        This method sets the client up; it performs no network access.
 
         Args:
             **options (Unpack[AsyncClientOptions]): As for
@@ -2584,7 +2611,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
     @property
     def session(self) -> httpx.AsyncClient:
         """
-        The ``httpx`` client the client sends through.
+        This method returns the ``httpx`` client the client sends through.
 
         Assigning an ``httpx.AsyncClient`` makes the client send through it
         from then on; it is the caller's and is never closed by the client.
@@ -2602,7 +2629,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
     @session.setter
     def session(self, session: httpx.AsyncClient) -> None:
         """
-        Send through ``session`` from now on.
+        This method makes the client send through ``session`` from now on.
 
         Args:
             session (httpx.AsyncClient): The caller's ``httpx`` client.
@@ -2623,13 +2650,13 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         self._owns_session = False
 
     async def aclose(self) -> None:
-        """Close the ``httpx`` client if this client created it."""
+        """This method closes the ``httpx`` client if this client created it."""
         if self._owns_session:
             await self._session.aclose()
 
     async def __aenter__(self) -> Self:
         """
-        Enter an ``async with`` block.
+        This method enters an ``async with`` block.
 
         Returns:
             Self: The client.
@@ -2643,7 +2670,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         tb: TracebackType | None,
     ) -> None:
         """
-        Close the client's own ``httpx`` client on leaving the block.
+        This method closes the client's own ``httpx`` client on leaving the block.
 
         Args:
             exc_type (type[BaseException] | None): The exception type, if any.
@@ -2654,7 +2681,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _attempt_guard(self) -> contextlib.AbstractAsyncContextManager[object]:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
-        Return an async context manager held around each attempt's send.
+        This method returns an async context manager held around each attempt's send.
 
         As for :meth:`BaseClient._attempt_guard`, entered with
         ``async with`` (an ``asyncio.Semaphore``, say).
@@ -2667,7 +2694,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _throttle_for(self, path_or_url: str) -> AsyncThrottle:
         """
-        Return the throttle a request waits on.
+        This method returns the throttle a request waits on.
 
         As for :meth:`BaseClient._throttle_for`: the matching ``rate_limits``
         entry's throttle, else the client's; a ``throttle`` passed to
@@ -2684,7 +2711,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _endpoint_throttle(self, name: str) -> AsyncThrottle:
         """
-        Return the throttle of a ``rate_limits`` entry, built on first use.
+        This method returns the throttle of a ``rate_limits`` entry, built on first use.
 
         As for :meth:`BaseClient._endpoint_throttle`, an
         :class:`~wrapkit.http.AsyncThrottle`.
@@ -2728,7 +2755,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         timeout: float | tuple[float, float] | None = None,  # ruff: ignore[async-function-with-timeout] - passed to httpx for this request, not a deadline on the coroutine
     ) -> httpx.Response:
         """
-        Send a request through the throttle, the retries and ``_check``.
+        This method sends a request through the throttle, the retries and ``_check``.
 
         Args:
             method (str): The HTTP method.
@@ -2844,7 +2871,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         self, timeout: float | tuple[float, float] | None = None
     ) -> float | httpx.Timeout:
         """
-        Return a timeout in the form ``httpx`` takes.
+        This method returns a timeout in the form ``httpx`` takes.
 
         Args:
             timeout (float | tuple[float, float] | None): The timeout given
@@ -2863,7 +2890,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _encoded(self, resp: httpx.Response) -> httpx.Response:
         """
-        Set ``response_encoding`` on an answer, if the class has one.
+        This method sets ``response_encoding`` on an answer, if the class has one.
 
         An answer that already has it is left alone: ``httpx`` refuses to
         change the encoding once the text was read (by ``_retry_answer``,
@@ -2881,7 +2908,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _transport_error(self, exc: BaseException, label: str) -> BaseException:
         """
-        Return the error ``_send`` raises for a transport failure.
+        This method returns the error ``_send`` raises for a transport failure.
 
         As for :meth:`BaseClient._transport_error`, with the error ``httpx``
         raised, except that the copy has no ``request`` at all (reading it
@@ -2905,7 +2932,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
     def _masked(self, exc: httpx.HTTPError) -> httpx.HTTPError:
         """
-        Copy a transport error with the key masked in its message.
+        This method copies a transport error with the key masked in its message.
 
         Unlike :meth:`BaseClient._masked`, the copy is built from the message
         alone: it has no ``request`` (reading it raises ``httpx``'s
@@ -2929,7 +2956,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
 def _httpx_response(stored: Mapping[str, Any], method: str) -> httpx.Response:
     """
-    Rebuild an ``httpx`` answer from the cache.
+    This function rebuilds an ``httpx`` answer from the cache.
 
     Args:
         stored (Mapping[str, Any]): What ``_ClientCore._accept`` saved.

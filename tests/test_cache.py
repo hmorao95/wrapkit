@@ -1,22 +1,22 @@
-"""Tests for :mod:`wrapkit.cache`."""
+"""This module tests :mod:`wrapkit.cache`."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import logging
-import os
-import stat
-import sys
-import time
-from pathlib import Path
+import logging  # For the test loggers and caplog levels
+import os  # For utime, getpid, mkfifo and the OS name
+import stat  # For checking file modes and regular files
+import sys  # For skipping the FIFO test on Windows
+import time  # For dating entries in the past and the future
+from pathlib import Path  # For the cache paths and the real Path.replace
 
-import pytest
+import pytest  # For fixtures, parametrize, skips and raises
 
-from wrapkit import cache
+from wrapkit import cache  # For the module under test
 
 
 def _temp_files(directory: Path) -> list[str]:
     """
-    List the temp files in a cache directory.
+    This function lists the temp files in a cache directory.
 
     Args:
         directory (Path): The cache directory.
@@ -29,7 +29,7 @@ def _temp_files(directory: Path) -> list[str]:
 
 def _link_or_skip(kind: str, link: Path, target: Path) -> None:
     """
-    Create a hard or symbolic link, or skip the test where the OS refuses.
+    This function creates a hard or symbolic link, or skips the test where the OS refuses.
 
     Creating a symlink on Windows needs a privilege (or Developer Mode).
 
@@ -48,12 +48,12 @@ def _link_or_skip(kind: str, link: Path, target: Path) -> None:
 
 
 def test_default_sentinel_repr() -> None:
-    """The sentinel reads as its public name."""
+    """This function checks that the sentinel reads as its public name."""
     assert repr(cache.DEFAULT_CACHE_DIR) == "DEFAULT_CACHE_DIR"
 
 
 def test_resolve_default_uses_current_home(home: Path) -> None:
-    """The default resolves under the home directory at call time."""
+    """This function checks that the default resolves under the home directory at call time."""
     assert cache.resolve_cache_dir(cache.DEFAULT_CACHE_DIR, "pkg") == (
         home / ".cache" / "pkg"
     )
@@ -61,17 +61,17 @@ def test_resolve_default_uses_current_home(home: Path) -> None:
 
 @pytest.mark.parametrize("value", [None, ""])
 def test_resolve_falsy_disables(value: str | None) -> None:
-    """None and "" mean no cache."""
+    """This function checks that None and "" mean no cache."""
     assert cache.resolve_cache_dir(value, "pkg") is None
 
 
 def test_resolve_path(tmp_path: Path) -> None:
-    """Any other value is the directory."""
+    """This function checks that any other value is the directory."""
     assert cache.resolve_cache_dir(str(tmp_path), "pkg") == tmp_path
 
 
 def test_cache_path_hides_secrets_and_ignores_order(tmp_path: Path) -> None:
-    """Secret parameters and parameter order do not change the name."""
+    """This function checks that secret parameters and parameter order do not change the name."""
     a = cache.cache_path(
         tmp_path, "e", [("api_key", "1"), ("x", "a"), ("y", 2)], hidden=["api_key"]
     )
@@ -85,14 +85,14 @@ def test_cache_path_hides_secrets_and_ignores_order(tmp_path: Path) -> None:
 
 
 def test_cache_path_off() -> None:
-    """No directory means no path."""
+    """This function checks that no directory means no path."""
     assert cache.cache_path(None, "e", None) is None
 
 
 def test_disk_cache_round_trip(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A stored answer is a hit while fresh, a miss once expired."""
+    """This function checks that a stored answer is a hit while fresh and a miss once expired."""
     lg = logging.getLogger("wrapkit_cache_test")
     store = cache.DiskCache(tmp_path / "c", 60.0, hidden=["k"], logger=lg)
     assert (tmp_path / "c").is_dir()
@@ -110,14 +110,14 @@ def test_disk_cache_round_trip(
 
 
 def test_disk_cache_off_never_stores() -> None:
-    """A cache with no directory never hits and never writes."""
+    """This function checks that a cache with no directory never hits and never writes."""
     store = cache.DiskCache(None, 60.0)
     store.put("e", [], {"a": 1})
     assert store.get("e", []) == (False, None)
 
 
 def test_disk_cache_without_logger(tmp_path: Path) -> None:
-    """A hit works with no logger configured."""
+    """This function checks that a hit works with no logger configured."""
     store = cache.DiskCache(tmp_path, 60.0)
     store.put("e", None, {"a": [1, 2]})
     assert store.get("e", None) == (True, {"a": [1, 2]})
@@ -126,7 +126,7 @@ def test_disk_cache_without_logger(tmp_path: Path) -> None:
 def test_disk_cache_unreadable_entry_is_a_miss(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A truncated entry (say, an interrupted write) is a miss, not an error."""
+    """This function checks that a truncated entry (say, an interrupted write) is a miss, not an error."""
     lg = logging.getLogger("wrapkit_cache_test")
     store = cache.DiskCache(tmp_path, 60.0, logger=lg)
     file = store.path("e", [])
@@ -142,12 +142,12 @@ def test_disk_cache_unreadable_entry_is_a_miss(
 def test_disk_cache_put_leaves_no_partial_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write that fails part way leaves the old entry and no temp file."""
+    """This function checks that a write that fails part way leaves the old entry and no temp file."""
     store = cache.DiskCache(tmp_path, 60.0)
     store.put("e", [], {"a": 1})
 
     def _fail(*_a: object, **_k: object) -> None:
-        """Simulate the swap failing (disk full, killed process)."""
+        """This function simulates the swap failing (disk full, killed process)."""
         msg = "disk full"
         raise OSError(msg)
 
@@ -162,7 +162,7 @@ def test_disk_cache_put_leaves_no_partial_file(
 def test_disk_cache_put_never_writes_through_a_planted_temp_name(
     tmp_path: Path, kind: str
 ) -> None:
-    """A link planted at the old guessable temp name, and its target, stay as they were."""
+    """This function checks that a link planted at the old guessable temp name, and its target, stay as they were."""
     directory = tmp_path / "c"
     store = cache.DiskCache(directory, 60.0)
     file = store.path("e", [("x", "1")])
@@ -185,7 +185,7 @@ def test_disk_cache_put_never_writes_through_a_planted_temp_name(
 def test_disk_cache_puts_never_share_a_temp_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A second put of the same key, landing mid-put, writes its own temp file."""
+    """This function checks that a second put of the same key, landing mid-put, writes its own temp file."""
     store = cache.DiskCache(tmp_path, 60.0)
     file = store.path("e", [])
     assert file is not None
@@ -193,7 +193,7 @@ def test_disk_cache_puts_never_share_a_temp_file(
     temps: list[Path] = []
 
     def _replace(self: Path, target: Path) -> Path:
-        """Run a whole second put between the first one's write and its swap."""
+        """This function runs a whole second put between the first one's write and its swap."""
         temps.append(self)
         if len(temps) == 1:
             store.put("e", [], {"by": "second"})
@@ -214,7 +214,7 @@ def test_disk_cache_puts_never_share_a_temp_file(
 
 
 def test_disk_cache_put_unserialisable_creates_nothing(tmp_path: Path) -> None:
-    """An answer JSON cannot encode raises before any file is created."""
+    """This function checks that an answer JSON cannot encode raises before any file is created."""
     store = cache.DiskCache(tmp_path, 60.0)
     with pytest.raises(TypeError, match="not JSON serializable"):
         store.put("e", [], {1, 2})
@@ -223,7 +223,7 @@ def test_disk_cache_put_unserialisable_creates_nothing(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
 def test_disk_cache_entry_is_owner_only(tmp_path: Path) -> None:
-    """On POSIX an entry is created readable and writable by its owner only."""
+    """This function checks that on POSIX an entry is created readable and writable by its owner only."""
     store = cache.DiskCache(tmp_path, 60.0)
     store.put("e", [], {"a": 1})
     file = store.path("e", [])
@@ -234,7 +234,7 @@ def test_disk_cache_entry_is_owner_only(tmp_path: Path) -> None:
 def test_disk_cache_symlinked_entry_is_a_miss(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A symlink at the entry name is a miss, and put replaces the link itself."""
+    """This function checks that a symlink at the entry name is a miss and that put replaces the link itself."""
     lg = logging.getLogger("wrapkit_cache_test")
     store = cache.DiskCache(tmp_path / "c", 60.0, logger=lg)
     file = store.path("e", [])
@@ -254,7 +254,7 @@ def test_disk_cache_symlinked_entry_is_a_miss(
 def test_disk_cache_entry_that_is_not_a_file_is_never_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A directory at the entry name is a miss, decided without opening it."""
+    """This function checks that a directory at the entry name is a miss, decided without opening it."""
     lg = logging.getLogger("wrapkit_cache_test")
     store = cache.DiskCache(tmp_path, 60.0, logger=lg)
     file = store.path("e", [])
@@ -262,7 +262,7 @@ def test_disk_cache_entry_that_is_not_a_file_is_never_opened(
     file.mkdir()
 
     def _no_read(*_a: object, **_k: object) -> str:
-        """Fail the test if get opens the entry."""
+        """This function fails the test if get opens the entry."""
         msg = "get opened an entry that is not a regular file"
         raise AssertionError(msg)
 
@@ -273,7 +273,7 @@ def test_disk_cache_entry_that_is_not_a_file_is_never_opened(
 
 
 def test_disk_cache_fifo_entry_is_a_miss(tmp_path: Path) -> None:
-    """A FIFO at the entry name is a miss instead of blocking the read forever."""
+    """This function checks that a FIFO at the entry name is a miss instead of blocking the read forever."""
     if sys.platform == "win32":
         pytest.skip("FIFOs are POSIX only")
     store = cache.DiskCache(tmp_path, 60.0)
@@ -284,7 +284,7 @@ def test_disk_cache_fifo_entry_is_a_miss(tmp_path: Path) -> None:
 
 
 def test_disk_cache_zero_ttl_never_hits(tmp_path: Path) -> None:
-    """A zero TTL refetches even when the file's time is ahead of the clock."""
+    """This function checks that a zero TTL refetches even when the file's time is ahead of the clock."""
     store = cache.DiskCache(tmp_path, 0)
     store.put("e", [("a", "1")], {"x": 1})
     file = store.path("e", [("a", "1")])
@@ -298,7 +298,7 @@ def test_disk_cache_zero_ttl_never_hits(tmp_path: Path) -> None:
 def test_disk_cache_future_entry_is_expired(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An entry dated ahead of the clock is expired, not fresh until then."""
+    """This function checks that an entry dated ahead of the clock is expired, not fresh until then."""
     lg = logging.getLogger("wrapkit_cache_future_test")
     store = cache.DiskCache(tmp_path, 3600, logger=lg)
     store.put("e", [("a", "1")], {"x": 1})
@@ -316,7 +316,7 @@ def test_disk_cache_future_entry_is_expired(
 
 
 def test_disk_cache_just_written_entry_is_a_hit(tmp_path: Path) -> None:
-    """An entry read right after it is written is never taken as future-dated."""
+    """This function checks that an entry read right after it is written is never taken as future-dated."""
     store = cache.DiskCache(tmp_path, 60)
     # In float seconds, about 1 write in 130 looked a hair ahead of the clock;
     # whole nanoseconds never do, so every one of these must hit.
@@ -326,7 +326,7 @@ def test_disk_cache_just_written_entry_is_a_hit(tmp_path: Path) -> None:
 
 
 def test_cache_key_names_the_default_file(tmp_path: Path) -> None:
-    """cache_key is the stem of cache_path's file, and pinned since 0.6."""
+    """This function checks that cache_key is the stem of cache_path's file, and pinned since 0.6."""
     key = cache.cache_key("e", [("a", "1"), ("k", "s")], hidden=["k"])
     assert key == "b05411dc85d4f235447dcdea082b070333f1c0a4fdb095e5a8af11ecd4d8eea3"
     assert cache.cache_path(tmp_path, "e", [("a", 1)]) == tmp_path / f"{key}.json"
@@ -335,7 +335,7 @@ def test_cache_key_names_the_default_file(tmp_path: Path) -> None:
 
 
 def test_disk_cache_with_a_given_key(tmp_path: Path) -> None:
-    """A caller's key names the entry instead of the endpoint and parameters."""
+    """This function checks that a caller's key names the entry instead of the endpoint and parameters."""
     store = cache.DiskCache(tmp_path, 60.0)
     store.put("e", [], {"a": 1}, key="post-abc_1.0")
     assert (tmp_path / "post-abc_1.0.json").is_file()
@@ -346,7 +346,7 @@ def test_disk_cache_with_a_given_key(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("key", ["", "../up", ".hidden", "a/b", "a\\b", "é", "x" * 201])
 def test_disk_cache_refuses_unsafe_keys(tmp_path: Path, key: str) -> None:
-    """A key that is not a plain file name is refused before any file is touched."""
+    """This function checks that a key that is not a plain file name is refused before any file is touched."""
     store = cache.DiskCache(tmp_path, 60.0)
     with pytest.raises(ValueError, match="cache key must be"):
         store.put("e", [], {"a": 1}, key=key)

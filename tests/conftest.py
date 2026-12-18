@@ -1,10 +1,10 @@
-"""Shared fixtures: no test may touch the real home directory."""
+"""This module holds shared fixtures: no test may touch the real home directory."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from pathlib import Path
+from pathlib import Path  # For patching Path.home and typing the fake home
 
-import pytest
+import pytest  # For the autouse fixture and its argument types
 
 
 @pytest.fixture(autouse=True)
@@ -12,7 +12,7 @@ def home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
     """
-    Redirect ``Path.home()`` to an empty per-test directory.
+    This function redirects ``Path.home()`` to an empty per-test directory.
 
     Args:
         tmp_path_factory (pytest.TempPathFactory): Source of the directory.

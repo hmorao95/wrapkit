@@ -1,28 +1,28 @@
-"""Tests for :mod:`wrapkit.statsuite`, on synthetic .Stat Suite answers."""
+"""This module tests :mod:`wrapkit.statsuite` on synthetic .Stat Suite answers."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import json
-from typing import Any
+import datetime as dt  # For the dates and times given as bounds and updatedAfter
+import json  # For writing the SDMX-JSON text read back by parse_json
+from typing import Any  # For type hints
 
-import pandas as pd
-import pytest
+import pandas as pd  # For the fixed "now" of the constraint tests
+import pytest  # For parametrize and raises
 
-from wrapkit import sdmx, statsuite
+from wrapkit import sdmx, statsuite  # For the module under test and its SDMX helpers
 
 _BASE = "https://stats.example.org/rest"
 
 
 class _ServiceError(RuntimeError):
-    """A wrapper's own error class."""
+    """This class stands in for a wrapper's own error class."""
 
 
 # --------------------------------------------------------------------------- #
 # Media types
 # --------------------------------------------------------------------------- #
 def test_media_types() -> None:
-    """The Accept headers name the SDMX media types and their versions."""
+    """This function checks that the Accept headers name the SDMX media types and their versions."""
     assert statsuite.CSV_V1 == "application/vnd.sdmx.data+csv;version=1.0.0"
     assert statsuite.CSV_V2 == "application/vnd.sdmx.data+csv;version=2.0.0"
     assert statsuite.JSON_DATA == "application/vnd.sdmx.data+json"
@@ -36,7 +36,7 @@ def test_media_types() -> None:
 # URLs
 # --------------------------------------------------------------------------- #
 def test_data_url() -> None:
-    """A data URL carries AGENCY,ID,VERSION (empty for the latest) and the key."""
+    """This function checks that a data URL carries AGENCY,ID,VERSION (empty for the latest) and the key."""
     url = statsuite.data_url(_BASE + "/", "AG.SUB,DSD_X@DF_X", "USA+DEU.M..")
     assert url == f"{_BASE}/data/AG.SUB,DSD_X@DF_X,/USA+DEU.M.."
     pinned = sdmx.FlowRef("AG", "DF_X", "1.2")
@@ -47,7 +47,7 @@ def test_data_url() -> None:
 
 
 def test_data_url_bare_id() -> None:
-    """A bare dataflow id is sent alone, leaving the agency to the service."""
+    """This function checks that a bare dataflow id is sent alone, leaving the agency to the service."""
     assert statsuite.data_url(_BASE, "DF_X", " a . b ") == f"{_BASE}/data/DF_X/a.b"
 
 
@@ -61,13 +61,13 @@ def test_data_url_bare_id() -> None:
     ],
 )
 def test_data_url_refuses_unsafe_parts(flow: str, key: str) -> None:
-    """A flow or key that would add a path segment or parameter is refused."""
+    """This function checks that a flow or key that would add a path segment or parameter is refused."""
     with pytest.raises(ValueError, match=r"dataflow reference|series key"):
         statsuite.data_url(_BASE, flow, key)
 
 
 def test_flowref_is_checked() -> None:
-    """A FlowRef built by hand is checked like a reference given as text."""
+    """This function checks that a FlowRef built by hand is checked like a reference given as text."""
     with pytest.raises(ValueError, match="dataflow reference"):
         statsuite.data_url(_BASE, sdmx.FlowRef("AG", "DF/X", None))
 
@@ -78,13 +78,13 @@ def test_flowref_is_checked() -> None:
      "https://x.org/r#f", "https:///rest", "https://x.org/a b", "https://x.org/a\tb"],
 )  # fmt: skip
 def test_base_url_checked(base: str) -> None:
-    """The base must be an http(s) URL without a query or fragment."""
+    """This function checks that the base is refused unless it is an http(s) URL without a query or fragment."""
     with pytest.raises(ValueError, match="base REST URL"):
         statsuite.data_url(base, "AG,DF_X")
 
 
 def test_structure_url() -> None:
-    """A structure URL uses AGENCY/ID/VERSION, with all and latest by default."""
+    """This function checks that a structure URL uses AGENCY/ID/VERSION, with all and latest by default."""
     assert statsuite.structure_url(_BASE, "AG,DF_X") == (
         f"{_BASE}/dataflow/AG/DF_X/latest"
     )
@@ -97,13 +97,13 @@ def test_structure_url() -> None:
 
 
 def test_structure_url_refuses_unknown_resource() -> None:
-    """Only SDMX structural resources make a structure URL."""
+    """This function checks that only SDMX structural resources make a structure URL."""
     with pytest.raises(ValueError, match="structural resource"):
         statsuite.structure_url(_BASE, "AG,DF_X", resource="data")
 
 
 def test_dataflows_url() -> None:
-    """The dataflow list is every agency's, or one agency's."""
+    """This function checks that the dataflow list is every agency's, or one agency's."""
     assert statsuite.dataflows_url(_BASE) == f"{_BASE}/dataflow/all/all/latest"
     assert statsuite.dataflows_url(_BASE, "AG.SUB") == (
         f"{_BASE}/dataflow/AG.SUB/all/latest"
@@ -114,7 +114,7 @@ def test_dataflows_url() -> None:
 
 
 def test_availability_url() -> None:
-    """An availableconstraint URL names every provider and the component(s)."""
+    """This function checks that an availableconstraint URL names every provider and the component(s)."""
     assert statsuite.availability_url(_BASE, "AG,DF_X") == (
         f"{_BASE}/availableconstraint/AG,DF_X,/all/all/all"
     )
@@ -125,7 +125,7 @@ def test_availability_url() -> None:
 
 @pytest.mark.parametrize("component", ["", "REF_AREA/x", "1A", "A+", "A&b=1"])
 def test_availability_url_refuses_bad_component(component: str) -> None:
-    """A component must be ids joined by + (or all)."""
+    """This function checks that a component is refused unless it is ids joined by + (or all)."""
     with pytest.raises(ValueError, match="component id"):
         statsuite.availability_url(_BASE, "AG,DF_X", "all", component)
 
@@ -134,12 +134,12 @@ def test_availability_url_refuses_bad_component(component: str) -> None:
 # Query parameters
 # --------------------------------------------------------------------------- #
 def test_data_params_empty() -> None:
-    """No arguments, no parameters."""
+    """This function checks that no arguments give no parameters."""
     assert statsuite.data_params() == []
 
 
 def test_data_params_all() -> None:
-    """Every argument becomes its parameter, in a fixed order."""
+    """This function checks that every argument becomes its parameter, in a fixed order."""
     params = statsuite.data_params(
         labels=True,
         start="2024-q1",
@@ -165,13 +165,13 @@ def test_data_params_all() -> None:
 
 
 def test_data_params_codes_only_and_history() -> None:
-    """labels=False asks for codes only; include_history=True is sent."""
+    """This function checks that labels=False asks for codes only and that include_history=True is sent."""
     params = statsuite.data_params(labels=False, include_history=True)
     assert params == [("format", "csvfile"), ("includeHistory", "true")]
 
 
 def test_data_params_end_covers_its_period() -> None:
-    """A start inside the end's period is allowed; one after it is not."""
+    """This function checks that a start inside the end's period is allowed and one after it is not."""
     assert statsuite.data_params(start="2024-07", end="2024") == [
         ("startPeriod", "2024-07"),
         ("endPeriod", "2024"),
@@ -181,20 +181,20 @@ def test_data_params_end_covers_its_period() -> None:
 
 
 def test_data_params_bad_period() -> None:
-    """A bound that is not a period is refused."""
+    """This function checks that a bound that is not a period is refused."""
     with pytest.raises(ValueError, match="start='soon' is not a period"):
         statsuite.data_params(start="soon")
 
 
 @pytest.mark.parametrize("count", [0, -1, 1.5, True, "3"])
 def test_data_params_bad_count(count: Any) -> None:
-    """Counts must be positive whole numbers."""
+    """This function checks that a count that is not a positive whole number is refused."""
     with pytest.raises(ValueError, match="last_n must be a positive whole number"):
         statsuite.data_params(last_n=count)
 
 
 def test_updated_after_datetime() -> None:
-    """An aware datetime is sent in UTC; seconds are kept, fractions dropped."""
+    """This function checks that an aware datetime is sent in UTC, with seconds kept and fractions dropped."""
     stamp = dt.datetime(2024, 1, 2, 3, 4, 5, 999, tzinfo=dt.UTC)
     assert statsuite.data_params(updated_after=stamp) == [
         ("updatedAfter", "2024-01-02T03:04:05Z")
@@ -211,13 +211,13 @@ _NAIVE = dt.datetime(2024, 1, 1)  # ruff: ignore[call-datetime-without-tzinfo] -
     "value", ["2024-06-01", "2024-06-01T00:00:00", "yesterday", _NAIVE]
 )
 def test_updated_after_needs_a_zone(value: Any) -> None:
-    """A time without a zone (read in the service's local time) is refused."""
+    """This function checks that a time without a zone (read in the service's local time) is refused."""
     with pytest.raises(ValueError, match="with a zone"):
         statsuite.data_params(updated_after=value)
 
 
 def test_data_params_bad_dimension_and_detail() -> None:
-    """The dimension at observation must be an id; detail an SDMX value."""
+    """This function checks that the dimension at observation must be an id and detail an SDMX value."""
     assert statsuite.data_params(dimension_at_observation=" REF_AREA ") == [
         ("dimensionAtObservation", "REF_AREA")
     ]
@@ -228,7 +228,7 @@ def test_data_params_bad_dimension_and_detail() -> None:
 
 
 def test_structure_params() -> None:
-    """references=all by default; detail and a resource name are accepted."""
+    """This function checks that references is all by default and that detail and a resource name are accepted."""
     assert statsuite.structure_params() == [("references", "all")]
     assert statsuite.structure_params(references="codelist", detail="allstubs") == [
         ("references", "codelist"),
@@ -242,7 +242,7 @@ def test_structure_params() -> None:
 
 
 def test_availability_params() -> None:
-    """mode, references and the period range are checked and sent."""
+    """This function checks that mode, references and the period range are checked and sent."""
     assert statsuite.availability_params() == []
     assert statsuite.availability_params(
         mode="available", references="all", start="2020", end="2024-06"
@@ -262,7 +262,7 @@ def test_availability_params() -> None:
 # Answers
 # --------------------------------------------------------------------------- #
 def test_no_data() -> None:
-    """Only the 404 NoRecordsFound means "nothing matched"."""
+    """This function checks that only the 404 NoRecordsFound means "nothing matched"."""
     assert statsuite.no_data(404, "NoRecordsFound")
     assert statsuite.no_data(404, b"\xef\xbb\xbfNoRecordsFound\r\n")
     assert not statsuite.no_data(
@@ -272,13 +272,13 @@ def test_no_data() -> None:
 
 
 def test_too_large() -> None:
-    """A 413 is a query too large."""
+    """This function checks that a 413 is a query too large."""
     assert statsuite.too_large(413)
     assert not statsuite.too_large(404)
 
 
 def test_error_text_plain() -> None:
-    """Plain text is kept on one line, cut to 300 characters."""
+    """This function checks that plain text is kept on one line, cut to 300 characters."""
     assert statsuite.error_text("Not enough key values\n in query ") == (
         "Not enough key values in query"
     )
@@ -288,7 +288,7 @@ def test_error_text_plain() -> None:
 
 
 def test_error_text_json() -> None:
-    """A gateway's JSON message is read; other JSON is kept as text."""
+    """This function checks that a gateway's JSON message is read and other JSON is kept as text."""
     assert statsuite.error_text('{"message": "Endpoint request timed out"}') == (
         "Endpoint request timed out"
     )
@@ -297,7 +297,7 @@ def test_error_text_json() -> None:
 
 
 def test_error_text_html() -> None:
-    """An HTML page gives its title, or says it was one."""
+    """This function checks that an HTML page gives its title, or says it was one."""
     page = "<html><head><title>404 - File &amp; dir</title></head><body>x</body>"
     assert statsuite.error_text(page) == "404 - File & dir"
     assert statsuite.error_text("<html><body>x</body></html>", "Forbidden") == (
@@ -307,20 +307,20 @@ def test_error_text_html() -> None:
 
 
 def test_answer_text_ok() -> None:
-    """A success returns the body without a byte-order mark."""
+    """This function checks that a success returns the body without a byte-order mark."""
     assert statsuite.answer_text(200, b"\xef\xbb\xbfa,b\n", what="data/x") == "a,b\n"
     assert statsuite.answer_text(200, "﻿a,b", what="data/x") == "a,b"
 
 
 def test_answer_text_no_data() -> None:
-    """No data is "" with missing_ok, an error without it."""
+    """This function checks that no data is "" with missing_ok and an error without it."""
     assert not statsuite.answer_text(404, "NoRecordsFound", what="d", missing_ok=True)
     with pytest.raises(sdmx.SDMXError, match=r"^The service answered d with HTTP 404"):
         statsuite.answer_text(404, "NoRecordsFound", what="d")
 
 
 def test_answer_text_error_class_and_source() -> None:
-    """The caller's class and service name are used."""
+    """This function checks that the caller's class and service name are used."""
     with pytest.raises(
         _ServiceError,
         match=r"^The ABC answered data/AG,DF_X,/all with HTTP 404: Could not find\.$",
@@ -336,7 +336,7 @@ def test_answer_text_error_class_and_source() -> None:
 
 
 def test_answer_text_too_large() -> None:
-    """A 413 adds advice on narrowing the query, without a doubled stop."""
+    """This function checks that a 413 adds advice on narrowing the query, without a doubled stop."""
     body = "The page was not displayed because the request entity is too large."
     with pytest.raises(sdmx.SDMXError) as info:
         statsuite.answer_text(413, body, what="data/x")
@@ -354,7 +354,7 @@ def test_answer_text_too_large() -> None:
 # --------------------------------------------------------------------------- #
 def _constraint(cid: str, start: str | None, end: str | None = None) -> dict[str, Any]:
     """
-    Build an actual content constraint as SDMX-JSON writes it.
+    This function builds an actual content constraint as SDMX-JSON writes it.
 
     Args:
         cid (str): Its id.
@@ -376,7 +376,7 @@ _NOW = pd.Timestamp("2026-06-01T00:00:00Z")
 
 
 def test_current_constraint_in_force() -> None:
-    """The constraint that has started and not ended wins over a replaced one."""
+    """This function checks that the constraint that has started and not ended wins over a replaced one."""
     data = {
         "contentConstraints": [
             {"id": "CR_ALLOWED", "type": "Allowed"},
@@ -390,7 +390,7 @@ def test_current_constraint_in_force() -> None:
 
 
 def test_current_constraint_none_in_force() -> None:
-    """With none in force, the one that started last; none for no actual one."""
+    """This function checks that the one that started last is picked when none is in force, and none when there is no actual one."""
     data = {
         "dataConstraints": [
             _constraint("CR_A_DF", "2027-01-01T00:00:00Z"),
@@ -410,7 +410,7 @@ def test_current_constraint_none_in_force() -> None:
 
 
 def test_current_constraint_undated_and_now() -> None:
-    """An undated or unreadable validFrom counts as earliest; now defaults to now."""
+    """This function checks that an undated or unreadable validFrom counts as earliest and that now defaults to now."""
     data = {
         "contentConstraints": [
             _constraint("CR_A_DF", None),
@@ -428,7 +428,7 @@ def test_current_constraint_undated_and_now() -> None:
 
 
 def test_current_constraint_reads_with_sdmx() -> None:
-    """The picked constraint is what wrapkit.sdmx.availability_json reads."""
+    """This function checks that the picked constraint is what wrapkit.sdmx.availability_json reads."""
     text = json.dumps(
         {
             "data": {
