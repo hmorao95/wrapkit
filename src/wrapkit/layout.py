@@ -1,5 +1,5 @@
 """
-Check that a wrapper repository follows the shared layout.
+This module checks that a wrapper repository follows the shared layout.
 
 The wrappers share one layout (see "Wrapper layout" in the README), and it
 drifts: ranges stated in the docs fall behind ``pyproject.toml``,
@@ -51,30 +51,30 @@ it does not outlive its reason.
 :class:`Finding` objects; :func:`main` is the command line.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import argparse
-import ast
-import builtins
-import dataclasses
-import fnmatch
-import json
-import math
-import os
-import re
-import shutil
-import string
-import subprocess  # ruff: ignore[suspicious-subprocess-import] - runs git ls-files only
-import sys
-import tomllib
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+import argparse  # For the command-line parser
+import ast  # For parsing the checked package's source without importing it
+import builtins  # For the names of the built-in exception classes
+import dataclasses  # For the rule, finding, badge and configuration records
+import fnmatch  # For matching an exception's paths against a finding
+import json  # For the JSON output format
+import math  # For comparing the stated coverage floor with fail_under
+import os  # For walking the tree and path-like arguments
+import re  # For the patterns that read the docs, workflows and CHANGELOG
+import shutil  # For finding the git executable
+import string  # For the digits stripped from a rule ID
+import subprocess  # For running git ls-files  # ruff: ignore[suspicious-subprocess-import] - runs git ls-files only
+import sys  # For writing to stdout and stderr
+import tomllib  # For reading pyproject.toml and uv.lock
+from pathlib import Path  # For the repository's paths
+from typing import TYPE_CHECKING, Any, Literal  # For type hints and the Severity type
 
-import wrapkit
-from wrapkit.client import SETTINGS_ATTRIBUTES
+import wrapkit  # For the running wrapkit's version
+from wrapkit.client import SETTINGS_ATTRIBUTES  # For the settings the API page excludes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence  # For type hints
 
 __all__ = [
     "CONFIG_KEYS",
@@ -96,13 +96,13 @@ type Severity = Literal["error", "warning"]
 
 
 class LayoutError(Exception):
-    """A usage or configuration problem: the check cannot run (exit code 2)."""
+    """This class is a usage or configuration problem: the check cannot run (exit code 2)."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Rule:
     """
-    One layout rule.
+    This class holds one layout rule.
 
     Attributes:
         id (str): The rule's ID, a group letter and a number (``"F4"``).
@@ -122,7 +122,7 @@ class Rule:
 @dataclasses.dataclass(frozen=True, order=True)
 class Finding:
     """
-    One place where a repository departs from the layout.
+    This class records one place where a repository departs from the layout.
 
     Attributes:
         path (str): The file, relative to the repository, with ``/``.
@@ -144,7 +144,7 @@ class Finding:
 @dataclasses.dataclass(frozen=True)
 class Badge:
     """
-    One README badge of the standard set.
+    This class describes one README badge of the standard set.
 
     Attributes:
         label (str): The image's alt text.
@@ -177,7 +177,7 @@ STANDARD_BADGES: tuple[Badge, ...] = (
 
 def _rules(*rows: tuple[str, str, str]) -> dict[str, Rule]:
     """
-    Build the rule table from compact rows.
+    This function builds the rule table from compact rows.
 
     Args:
         *rows (tuple[str, str, str]): ``(id, severity, summary)``, with the
@@ -532,7 +532,7 @@ RULES: Mapping[str, Rule] = _rules(
 @dataclasses.dataclass(frozen=True)
 class ConfigKey:
     """
-    One key of the ``[tool.wrapkit.layout]`` table.
+    This class describes one key of the ``[tool.wrapkit.layout]`` table.
 
     Attributes:
         name (str): The key.
@@ -730,7 +730,7 @@ _MAX_PERCENT = 100
 @dataclasses.dataclass(frozen=True)
 class _Waiver:
     """
-    One ``[[tool.wrapkit.layout.exceptions]]`` entry.
+    This class holds one ``[[tool.wrapkit.layout.exceptions]]`` entry.
 
     Attributes:
         rule (str): The rule it waives.
@@ -745,7 +745,7 @@ class _Waiver:
 
     def covers(self, finding: Finding) -> bool:
         """
-        Tell whether this entry waives a finding.
+        This method tells whether this entry waives a finding.
 
         Args:
             finding (Finding): A finding.
@@ -764,7 +764,7 @@ class _Waiver:
 @dataclasses.dataclass(frozen=True)
 class _Config:
     """
-    The checked repository's ``[tool.wrapkit.layout]`` table, validated.
+    This class holds the checked repository's ``[tool.wrapkit.layout]`` table, validated.
 
     Attributes:
         ignore (tuple[str, ...]): Rules ignored repository-wide.
@@ -785,7 +785,7 @@ class _Config:
 
 def _rule_ids(values: Iterable[str], where: str) -> tuple[str, ...]:
     """
-    Check rule IDs or group letters.
+    This function checks rule IDs or group letters.
 
     Args:
         values (Iterable[str]): IDs such as ``"F4"``, or letters such as ``"F"``.
@@ -810,7 +810,7 @@ def _rule_ids(values: Iterable[str], where: str) -> tuple[str, ...]:
 
 def _string_list(value: object, where: str) -> list[str]:
     """
-    Check that a configuration value is a list of strings.
+    This function checks that a configuration value is a list of strings.
 
     Args:
         value (object): The value read from TOML.
@@ -830,7 +830,7 @@ def _string_list(value: object, where: str) -> list[str]:
 
 def _waiver(entry: object, index: int) -> _Waiver:
     """
-    Read one exception entry.
+    This function reads one exception entry.
 
     Args:
         entry (object): The TOML table.
@@ -867,7 +867,7 @@ def _waiver(entry: object, index: int) -> _Waiver:
 
 def _flag(table: Mapping[str, object], key: str, *, default: bool) -> bool:
     """
-    Read a boolean key.
+    This function reads a boolean key.
 
     Args:
         table (Mapping[str, object]): The configuration table.
@@ -889,7 +889,7 @@ def _flag(table: Mapping[str, object], key: str, *, default: bool) -> bool:
 
 def _read_config(pyproject: Mapping[str, Any]) -> _Config:
     """
-    Read and validate ``[tool.wrapkit.layout]``.
+    This function reads and validates ``[tool.wrapkit.layout]``.
 
     Args:
         pyproject (Mapping[str, Any]): The parsed ``pyproject.toml``.
@@ -948,7 +948,7 @@ def _read_config(pyproject: Mapping[str, Any]) -> _Config:
 
 def _get(data: Mapping[str, Any], *keys: str) -> Any:  # ruff: ignore[any-type] - any TOML value
     """
-    Look a nested key up in parsed TOML.
+    This function looks a nested key up in parsed TOML.
 
     Args:
         data (Mapping[str, Any]): A table.
@@ -968,7 +968,7 @@ def _get(data: Mapping[str, Any], *keys: str) -> Any:  # ruff: ignore[any-type] 
 
 def _git_files(root: Path) -> list[str]:
     """
-    List the files git tracks under ``root``.
+    This function lists the files git tracks under ``root``.
 
     Args:
         root (Path): The repository (or a directory in it).
@@ -998,7 +998,7 @@ def _git_files(root: Path) -> list[str]:
 
 def _walked_files(root: Path) -> list[str]:
     """
-    List the files under ``root``, leaving out caches, environments and builds.
+    This function lists the files under ``root``, leaving out caches, environments and builds.
 
     Args:
         root (Path): The repository.
@@ -1020,7 +1020,7 @@ def _walked_files(root: Path) -> list[str]:
 
 class _Repo:
     """
-    The checked repository: its files, ``pyproject.toml`` and configuration.
+    This class is the checked repository: its files, ``pyproject.toml`` and configuration.
 
     Attributes:
         root (Path): The repository's directory.
@@ -1035,7 +1035,7 @@ class _Repo:
 
     def __init__(self, root: Path, files: Iterable[str]) -> None:
         """
-        Read the repository's ``pyproject.toml``.
+        This method reads the repository's ``pyproject.toml``.
 
         Args:
             root (Path): The repository's directory.
@@ -1085,7 +1085,7 @@ class _Repo:
     @property
     def name(self) -> str:
         """
-        The distribution name.
+        This method returns the distribution name.
 
         Returns:
             str: ``[project] name``.
@@ -1094,7 +1094,7 @@ class _Repo:
 
     def has(self, path: str) -> bool:
         """
-        Tell whether a file is in the checked set.
+        This method tells whether a file is in the checked set.
 
         Args:
             path (str): Relative path, with ``/``.
@@ -1106,7 +1106,7 @@ class _Repo:
 
     def text(self, path: str) -> str | None:
         """
-        Read a checked file, with its line endings normalised.
+        This method reads a checked file, with its line endings normalised.
 
         Args:
             path (str): Relative path, with ``/``.
@@ -1125,7 +1125,7 @@ class _Repo:
 
     def module(self, path: str) -> ast.Module | None:
         """
-        Parse a checked Python file.
+        This method parses a checked Python file.
 
         Args:
             path (str): Relative path, with ``/``.
@@ -1144,7 +1144,7 @@ class _Repo:
 
     def under(self, prefix: str, suffix: str = "") -> list[str]:
         """
-        List the checked files in a directory, at any depth.
+        This method lists the checked files in a directory, at any depth.
 
         Args:
             prefix (str): The directory, ending with ``/``.
@@ -1161,7 +1161,7 @@ class _Repo:
 
     def toplevel(self, directory: str, suffix: str) -> list[str]:
         """
-        List the file names directly in a directory.
+        This method lists the file names directly in a directory.
 
         Args:
             directory (str): The directory, ending with ``/``.
@@ -1178,7 +1178,7 @@ class _Repo:
 
     def toml_line(self, table: str, key: str | None = None) -> int:
         """
-        Find where a table, or a key in it, is in ``pyproject.toml``.
+        This method finds where a table, or a key in it, is in ``pyproject.toml``.
 
         Args:
             table (str): The dotted table name (``"tool.ruff"``).
@@ -1206,7 +1206,7 @@ class _Repo:
 
 def _line_of(text: str | None, pattern: str, flags: int = re.MULTILINE) -> int:
     """
-    Find the first line where a pattern matches.
+    This function finds the first line where a pattern matches.
 
     Args:
         text (str | None): The text.
@@ -1222,7 +1222,7 @@ def _line_of(text: str | None, pattern: str, flags: int = re.MULTILINE) -> int:
 
 def _version(text: str) -> tuple[int, ...]:
     """
-    Read the numeric release part of a version.
+    This function reads the numeric release part of a version.
 
     Args:
         text (str): A version such as ``"0.8.1"`` or ``"v1.2"``.
@@ -1236,7 +1236,7 @@ def _version(text: str) -> tuple[int, ...]:
 
 def _norm(name: str) -> str:
     """
-    Normalise a distribution name (PEP 503).
+    This function normalises a distribution name (PEP 503).
 
     Args:
         name (str): A name.
@@ -1249,7 +1249,7 @@ def _norm(name: str) -> str:
 
 def _requirement_name(requirement: str) -> str:
     """
-    Read the distribution name of a requirement string.
+    This function reads the distribution name of a requirement string.
 
     Args:
         requirement (str): Such as ``"wrapkit>=0.8,<0.9"``.
@@ -1263,7 +1263,7 @@ def _requirement_name(requirement: str) -> str:
 
 def _code_lines(text: str) -> list[tuple[int, str]]:
     """
-    Number a YAML or shell file's lines, without comments.
+    This function numbers a YAML or shell file's lines, without comments.
 
     Args:
         text (str): The file.
@@ -1288,7 +1288,7 @@ def _code_lines(text: str) -> list[tuple[int, str]]:
 @dataclasses.dataclass
 class _Context:
     """
-    One run: the repository, the mode and the findings so far.
+    This class holds one run: the repository, the mode and the findings so far.
 
     Attributes:
         repo (_Repo): The repository.
@@ -1311,7 +1311,7 @@ class _Context:
         severity: Severity | None = None,
     ) -> None:
         """
-        Record a finding.
+        This method records a finding.
 
         Args:
             rule (str): The rule's ID.
@@ -1327,7 +1327,7 @@ class _Context:
 
 def _check_files(ctx: _Context) -> None:
     """
-    Rules A1 to A7: the files every repository has.
+    This function checks rules A1 to A7: the files every repository has.
 
     Args:
         ctx (_Context): The run.
@@ -1370,7 +1370,7 @@ def _check_files(ctx: _Context) -> None:
 
 def _base_name(node: ast.expr) -> str:
     """
-    Name the class a base-class expression refers to.
+    This function names the class a base-class expression refers to.
 
     Args:
         node (ast.expr): A base in a ``class`` statement.
@@ -1388,7 +1388,7 @@ def _base_name(node: ast.expr) -> str:
 
 def _classes(repo: _Repo) -> list[tuple[str, ast.ClassDef]]:
     """
-    List the classes defined in the package.
+    This function lists the classes defined in the package.
 
     Args:
         repo (_Repo): The repository.
@@ -1415,7 +1415,7 @@ def _subclasses(
     suffixes: tuple[str, ...] = (),
 ) -> list[tuple[str, ast.ClassDef]]:
     """
-    Find the classes that derive, in the package, from some root classes.
+    This function finds the classes that derive, in the package, from some root classes.
 
     Args:
         classes (Sequence[tuple[str, ast.ClassDef]]): The package's classes.
@@ -1448,7 +1448,7 @@ def _subclasses(
 
 def _check_package(ctx: _Context) -> None:
     """
-    Rules B1 to B3: the package's modules, exceptions and console script.
+    This function checks rules B1 to B3: the package's modules, exceptions and console script.
 
     Args:
         ctx (_Context): The run.
@@ -1476,7 +1476,7 @@ def _check_package(ctx: _Context) -> None:
 
 def _check_script(ctx: _Context) -> None:
     """
-    Rule B3: the console script targets ``<pkg>.cli:cli``, which returns None.
+    This function checks rule B3: the console script targets ``<pkg>.cli:cli``, which returns None.
 
     Args:
         ctx (_Context): The run.
@@ -1519,7 +1519,7 @@ def _check_script(ctx: _Context) -> None:
 
 def _http_call(node: ast.Call) -> str | None:
     """
-    Tell whether a call makes an HTTP request or opens a session.
+    This function tells whether a call makes an HTTP request or opens a session.
 
     Args:
         node (ast.Call): A call.
@@ -1543,7 +1543,7 @@ def _http_call(node: ast.Call) -> str | None:
 
 def _imports_cli(node: ast.stmt, pkg: str) -> bool:
     """
-    Tell whether an import statement imports the package's ``cli`` module.
+    This function tells whether an import statement imports the package's ``cli`` module.
 
     Args:
         node (ast.stmt): A statement.
@@ -1573,7 +1573,7 @@ def _imports_cli(node: ast.stmt, pkg: str) -> bool:
 
 def _check_modules(ctx: _Context) -> None:
     """
-    Rules B4 to B6: HTTP only in ``client.py``, no ``cli`` import there, a test file per module.
+    This function checks rules B4 to B6: HTTP only in ``client.py``, no ``cli`` import there, a test file per module.
 
     Args:
         ctx (_Context): The run.
@@ -1610,7 +1610,7 @@ def _check_modules(ctx: _Context) -> None:
 
 def _check_wrapkit_use(ctx: _Context) -> None:
     """
-    Rules B7 and B8: no private wrapkit names; conftest.py loads ``wrapkit.testing``.
+    This function checks rules B7 and B8: no private wrapkit names; conftest.py loads ``wrapkit.testing``.
 
     B7 looks for wrapkit's private names in ``src/`` as well as ``tests/``;
     B8 checks that ``tests/conftest.py`` sets ``pytest_plugins`` to load
@@ -1656,7 +1656,7 @@ def _check_wrapkit_use(ctx: _Context) -> None:
 
 def _sets_plugin(node: ast.stmt) -> bool:
     """
-    Tell whether a statement loads ``wrapkit.testing`` as a pytest plugin.
+    This function tells whether a statement loads ``wrapkit.testing`` as a pytest plugin.
 
     Args:
         node (ast.stmt): A module-level statement.
@@ -1686,7 +1686,7 @@ def _sets_plugin(node: ast.stmt) -> bool:
 
 def _tree_entries(section: str) -> dict[str, set[str]]:
     """
-    Read the file tree of a layout section.
+    This function reads the file tree of a layout section.
 
     A directory is a line at the left margin ending with ``/``; its entries
     are the lines at the indent of its first entry (deeper lines are
@@ -1721,7 +1721,7 @@ def _tree_entries(section: str) -> dict[str, set[str]]:
 
 def _check_layout_section(ctx: _Context) -> None:
     """
-    Rules C1 and C2: the README's layout section and its file tree.
+    This function checks rules C1 and C2: the README's layout section and its file tree.
 
     Args:
         ctx (_Context): The run.
@@ -1777,7 +1777,7 @@ def _check_layout_section(ctx: _Context) -> None:
 
 def _minor_range(spec: str) -> tuple[int, int] | None:
     """
-    Read a minor range ``>=X.Y,<X.(Y+1)``.
+    This function reads a minor range ``>=X.Y,<X.(Y+1)``.
 
     Args:
         spec (str): The version specifier, spaces allowed.
@@ -1794,7 +1794,7 @@ def _minor_range(spec: str) -> tuple[int, int] | None:
 
 def _check_wrapkit_pin(ctx: _Context) -> None:
     """
-    Rules D1 to D4: the wrapkit requirement, its lock and the ranges the docs state.
+    This function checks rules D1 to D4: the wrapkit requirement, its lock and the ranges the docs state.
 
     Args:
         ctx (_Context): The run.
@@ -1842,7 +1842,7 @@ def _check_wrapkit_pin(ctx: _Context) -> None:
 
 def _check_stated_ranges(ctx: _Context, stated: str) -> None:
     """
-    Rule D3: the wrapkit ranges the docs state equal the pyproject range.
+    This function checks rule D3: the wrapkit ranges the docs state equal the pyproject range.
 
     Args:
         ctx (_Context): The run.
@@ -1870,7 +1870,7 @@ def _check_wrapkit_lock(
     ctx: _Context, lower: tuple[int, int], upper: tuple[int, int], spec: str
 ) -> None:
     """
-    Rule D2: uv.lock resolves wrapkit inside the range.
+    This function checks rule D2: uv.lock resolves wrapkit inside the range.
 
     Args:
         ctx (_Context): The run.
@@ -1892,7 +1892,7 @@ def _check_wrapkit_lock(
 
 def _locked_versions(repo: _Repo) -> dict[str, str]:
     """
-    Read the package versions in ``uv.lock``.
+    This function reads the package versions in ``uv.lock``.
 
     Args:
         repo (_Repo): The repository.
@@ -1921,7 +1921,7 @@ def _locked_versions(repo: _Repo) -> dict[str, str]:
 @dataclasses.dataclass(frozen=True)
 class _Release:
     """
-    A release heading of the CHANGELOG.
+    This class holds a release heading of the CHANGELOG.
 
     Attributes:
         version (str): ``X.Y.Z``.
@@ -1939,7 +1939,7 @@ class _Release:
 @dataclasses.dataclass
 class _Changelog:
     """
-    What the rules need from a CHANGELOG.
+    This class holds what the rules need from a CHANGELOG.
 
     Attributes:
         title (bool): The first line is ``# Changelog``.
@@ -1966,7 +1966,7 @@ class _Changelog:
 
 def _parse_changelog(text: str) -> _Changelog:
     """
-    Read a Keep a Changelog file.
+    This function reads a Keep a Changelog file.
 
     Args:
         text (str): The CHANGELOG.
@@ -1995,7 +1995,7 @@ def _parse_changelog(text: str) -> _Changelog:
 
 def _changelog_heading(log: _Changelog, line: str, number: int) -> str:
     """
-    Record a ``##`` heading of the CHANGELOG.
+    This function records a ``##`` heading of the CHANGELOG.
 
     Args:
         log (_Changelog): The CHANGELOG read so far.
@@ -2023,7 +2023,7 @@ def _changelog_heading(log: _Changelog, line: str, number: int) -> str:
 
 def _citation(repo: _Repo, key: str) -> str | None:
     """
-    Read a top-level key of ``CITATION.cff``.
+    This function reads a top-level key of ``CITATION.cff``.
 
     Args:
         repo (_Repo): The repository.
@@ -2042,7 +2042,7 @@ def _citation(repo: _Repo, key: str) -> str | None:
 
 def _init_version(repo: _Repo) -> tuple[str | None, int]:
     """
-    Read ``__version__`` from the package's ``__init__.py``.
+    This function reads ``__version__`` from the package's ``__init__.py``.
 
     Args:
         repo (_Repo): The repository.
@@ -2068,7 +2068,7 @@ def _init_version(repo: _Repo) -> tuple[str | None, int]:
 
 def _check_versions(ctx: _Context) -> None:
     """
-    Rule E1: one version in pyproject, ``__version__``, CITATION (and the release tag).
+    This function checks rule E1: one version in pyproject, ``__version__``, CITATION (and the release tag).
 
     Args:
         ctx (_Context): The run.
@@ -2112,7 +2112,7 @@ def _check_versions(ctx: _Context) -> None:
 
 def _check_changelog_versions(ctx: _Context, log: _Changelog) -> None:
     """
-    Rules E2 and E3: the CHANGELOG's newest release against pyproject and CITATION.
+    This function checks rules E2 and E3: the CHANGELOG's newest release against pyproject and CITATION.
 
     Args:
         ctx (_Context): The run.
@@ -2176,7 +2176,7 @@ def _check_changelog_versions(ctx: _Context, log: _Changelog) -> None:
 
 def _check_publish(ctx: _Context) -> None:
     """
-    Rule E4: publish.yml checks the tag against every stated version.
+    This function checks rule E4: publish.yml checks the tag against every stated version.
 
     Args:
         ctx (_Context): The run.
@@ -2202,7 +2202,7 @@ def _check_publish(ctx: _Context) -> None:
 
 def _check_changelog(ctx: _Context) -> None:
     """
-    Rules E2, E3 and F1 to F6: the CHANGELOG.
+    This function checks rules E2, E3 and F1 to F6: the CHANGELOG.
 
     Args:
         ctx (_Context): The run.
@@ -2237,7 +2237,7 @@ def _check_changelog(ctx: _Context) -> None:
 
 def _check_release_headings(ctx: _Context, log: _Changelog) -> None:
     """
-    Rule F2: release headings in the exact form, newest first, once each.
+    This function checks rule F2: release headings in the exact form, newest first, once each.
 
     Args:
         ctx (_Context): The run.
@@ -2272,7 +2272,7 @@ def _check_release_headings(ctx: _Context, log: _Changelog) -> None:
 
 def _check_changelog_links(ctx: _Context, log: _Changelog) -> None:
     """
-    Rules F4 to F6: the CHANGELOG's link definitions.
+    This function checks rules F4 to F6: the CHANGELOG's link definitions.
 
     Args:
         ctx (_Context): The run.
@@ -2335,7 +2335,7 @@ def _check_changelog_links(ctx: _Context, log: _Changelog) -> None:
 
 def _readme_badges(text: str) -> list[tuple[str, str, str, int]]:
     """
-    List the badges above the README's first ``##`` heading.
+    This function lists the badges above the README's first ``##`` heading.
 
     Args:
         text (str): The README.
@@ -2364,7 +2364,7 @@ def _readme_badges(text: str) -> list[tuple[str, str, str, int]]:
 
 def _foreign(url: str, repo: _Repo) -> str | None:
     """
-    Tell whether a badge URL belongs to another repository, project or site.
+    This function tells whether a badge URL belongs to another repository, project or site.
 
     Args:
         url (str): A badge image or link.
@@ -2397,7 +2397,7 @@ def _check_foreign_badges(
     ctx: _Context, badges: Sequence[tuple[str, str, str, int]]
 ) -> None:
     """
-    Rule G1: no badge shows another repository, PyPI project or Pages site.
+    This function checks rule G1: no badge shows another repository, PyPI project or Pages site.
 
     Args:
         ctx (_Context): The run.
@@ -2418,7 +2418,7 @@ def _check_foreign_badges(
 
 def _check_badges(ctx: _Context) -> None:
     """
-    Rules G1 to G3: the README badges.
+    This function checks rules G1 to G3: the README badges.
 
     Args:
         ctx (_Context): The run.
@@ -2457,7 +2457,7 @@ def _match_badges(
     expected: Sequence[Badge],
 ) -> list[int]:
     """
-    Pair each standard badge with a README badge, by link or else by label.
+    This function pairs each standard badge with a README badge, by link or else by label.
 
     Args:
         ctx (_Context): The run (G2 and G3 findings are added to it).
@@ -2511,7 +2511,7 @@ def _match_badges(
 
 def _directives(text: str) -> list[tuple[str, int, dict[str, str]]]:
     """
-    Read the ``autoclass`` directives of an RST file and their options.
+    This function reads the ``autoclass`` directives of an RST file and their options.
 
     Args:
         text (str): The RST file.
@@ -2543,7 +2543,7 @@ def _directives(text: str) -> list[tuple[str, int, dict[str, str]]]:
 
 def _check_api_docs(ctx: _Context) -> None:
     """
-    Rules H1 and H2: the client's API page and its ``:exclude-members:`` line.
+    This function checks rules H1 and H2: the client's API page and its ``:exclude-members:`` line.
 
     H1: the page renders no settings attribute. H2: its ``:exclude-members:``
     line is exactly ``SETTINGS_ATTRIBUTES``.
@@ -2593,7 +2593,7 @@ def _check_api_docs(ctx: _Context) -> None:
 
 def _assigned(node: ast.ClassDef) -> set[str]:
     """
-    List the names a class body assigns.
+    This function lists the names a class body assigns.
 
     Args:
         node (ast.ClassDef): The class.
@@ -2615,7 +2615,7 @@ def _assigned(node: ast.ClassDef) -> set[str]:
 
 def _check_pyproject(ctx: _Context) -> None:
     """
-    Rule I1 (the settings every pyproject.toml shares), then the metadata rules.
+    This function checks rule I1 (the settings every pyproject.toml shares), then the metadata rules.
 
     The project-metadata rules, I2 to I7 and I9 to I11, run through
     ``_check_project_metadata``.
@@ -2678,7 +2678,7 @@ def _check_pyproject(ctx: _Context) -> None:
 
 def _check_coverage(ctx: _Context) -> None:
     """
-    Rules I2 and I3: the coverage floor, in pyproject and in AGENTS.md.
+    This function checks rules I2 and I3: the coverage floor, in pyproject and in AGENTS.md.
 
     Args:
         ctx (_Context): The run.
@@ -2720,7 +2720,7 @@ def _check_coverage(ctx: _Context) -> None:
 
 def _check_project_metadata(ctx: _Context) -> None:
     """
-    Rules I2 to I7 and I9 to I11: coverage, ty, deptry, license, URLs, pytest, mypy, name.
+    This function checks rules I2 to I7 and I9 to I11: coverage, ty, deptry, license, URLs, pytest, mypy, name.
 
     Args:
         ctx (_Context): The run.
@@ -2800,7 +2800,7 @@ def _check_project_metadata(ctx: _Context) -> None:
 
 def _run_commands(text: str) -> list[str]:
     """
-    Collect the shell commands of a workflow's ``run:`` steps.
+    This function collects the shell commands of a workflow's ``run:`` steps.
 
     Args:
         text (str): The workflow.
@@ -2830,7 +2830,7 @@ def _run_commands(text: str) -> list[str]:
 
 def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
     """
-    Read which gate tools and Python versions ``ci.yml`` runs.
+    This function reads which gate tools and Python versions ``ci.yml`` runs.
 
     A call to wrapkit's ``wrapper-ci.yml`` counts as every tool it runs
     with the inputs given (a ``<tool>: false`` input, such as
@@ -2874,7 +2874,7 @@ def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
 
 def _quality_gate(repo: _Repo) -> tuple[set[str], int] | None:
     """
-    Read the tools in AGENTS.md's quality-gate code block.
+    This function reads the tools in AGENTS.md's quality-gate code block.
 
     Args:
         repo (_Repo): The repository.
@@ -2901,7 +2901,7 @@ def _quality_gate(repo: _Repo) -> tuple[set[str], int] | None:
 
 def _classifier_versions(repo: _Repo) -> set[str]:
     """
-    List the Python versions the classifiers claim.
+    This function lists the Python versions the classifiers claim.
 
     Args:
         repo (_Repo): The repository.
@@ -2922,7 +2922,7 @@ def _classifier_versions(repo: _Repo) -> set[str]:
 
 def _check_ci(ctx: _Context) -> None:
     """
-    Rules I4, I8, J1 to J3: what CI runs, against AGENTS.md and the classifiers.
+    This function checks rules I4, I8, J1 to J3: what CI runs, against AGENTS.md and the classifiers.
 
     Args:
         ctx (_Context): The run.
@@ -2976,7 +2976,7 @@ def _check_ci(ctx: _Context) -> None:
 
 def _check_workflows(ctx: _Context) -> None:
     """
-    Rule J4: pinned actions, permissions and checkouts without credentials.
+    This function checks rule J4: pinned actions, permissions and checkouts without credentials.
 
     Args:
         ctx (_Context): The run.
@@ -3014,7 +3014,7 @@ def _check_workflows(ctx: _Context) -> None:
 
 def _sets_no_credentials(lines: Sequence[tuple[int, str]], indent: int) -> bool:
     """
-    Tell whether a checkout step sets ``persist-credentials: false``.
+    This function tells whether a checkout step sets ``persist-credentials: false``.
 
     Args:
         lines (Sequence[tuple[int, str]]): The lines after its ``uses:``.
@@ -3036,7 +3036,7 @@ def _sets_no_credentials(lines: Sequence[tuple[int, str]], indent: int) -> bool:
 
 def _check_pre_commit(ctx: _Context) -> None:
     """
-    Rules J5 and J6: the pre-commit hooks, their pins and the locked versions.
+    This function checks rules J5 and J6: the pre-commit hooks, their pins and the locked versions.
 
     Args:
         ctx (_Context): The run.
@@ -3082,7 +3082,7 @@ def _check_pre_commit(ctx: _Context) -> None:
 
 def _check_other(ctx: _Context) -> None:
     """
-    Rules K2 to K6: README and AGENTS.md sections, outputs/, the RateLimit, docs/conf.py.
+    This function checks rules K2 to K6: README and AGENTS.md sections, outputs/, the RateLimit, docs/conf.py.
 
     Args:
         ctx (_Context): The run.
@@ -3124,7 +3124,7 @@ def _check_other(ctx: _Context) -> None:
 
 def _check_sphinx_conf(ctx: _Context) -> None:
     """
-    Rule K6: ``docs/conf.py`` names the project, its version and its repository.
+    This function checks rule K6: ``docs/conf.py`` names the project, its version and its repository.
 
     Args:
         ctx (_Context): The run.
@@ -3210,7 +3210,7 @@ _CHECKS: tuple[Callable[[_Context], None], ...] = (
 
 def _selected(rule: str, select: Sequence[str], ignore: Sequence[str]) -> bool:
     """
-    Tell whether a rule is on.
+    This function tells whether a rule is on.
 
     Args:
         rule (str): A rule ID.
@@ -3237,7 +3237,7 @@ def check(
     tag: str | None = None,
 ) -> list[Finding]:
     """
-    Check a repository against the layout rules.
+    This function checks a repository against the layout rules.
 
     Args:
         path (str | os.PathLike[str]): The repository.
@@ -3319,7 +3319,7 @@ def check(
 
 def _escape(text: str, *, prop: bool = False) -> str:
     """
-    Escape text for a GitHub Actions workflow command.
+    This function escapes text for a GitHub Actions workflow command.
 
     Args:
         text (str): The text.
@@ -3335,7 +3335,7 @@ def _escape(text: str, *, prop: bool = False) -> str:
 
 def _report(findings: Sequence[Finding], output: str) -> str:
     """
-    Format the findings.
+    This function formats the findings.
 
     Args:
         findings (Sequence[Finding]): The findings.
@@ -3374,7 +3374,7 @@ def _report(findings: Sequence[Finding], output: str) -> str:
 
 def _list_rules() -> str:
     """
-    Format the rule table for ``--list-rules``.
+    This function formats the rule table for ``--list-rules``.
 
     Returns:
         str: One line per rule: ID, severity and summary.
@@ -3388,7 +3388,7 @@ def _list_rules() -> str:
 
 def _severity_label(rule: Rule) -> str:
     """
-    Name a rule's severity.
+    This function names a rule's severity.
 
     Args:
         rule (Rule): The rule.
@@ -3402,7 +3402,7 @@ def _severity_label(rule: Rule) -> str:
 
 def reference_markdown() -> str:
     """
-    Describe every rule and configuration key as Markdown tables.
+    This function describes every rule and configuration key as Markdown tables.
 
     The docs' layout page includes this, so the page cannot drift from
     :data:`RULES` and :data:`CONFIG_KEYS`.
@@ -3424,7 +3424,7 @@ def reference_markdown() -> str:
 
 def _parser() -> argparse.ArgumentParser:
     """
-    Build the command-line parser.
+    This function builds the command-line parser.
 
     Returns:
         argparse.ArgumentParser: The parser.
@@ -3486,7 +3486,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _split(values: Sequence[str]) -> list[str]:
     """
-    Split comma-separated option values.
+    This function splits comma-separated option values.
 
     Args:
         values (Sequence[str]): The values of a repeatable option.
@@ -3499,7 +3499,7 @@ def _split(values: Sequence[str]) -> list[str]:
 
 def _info(args: argparse.Namespace) -> int | None:
     """
-    Answer ``--list-rules`` and ``--explain``.
+    This function answers ``--list-rules`` and ``--explain``.
 
     Args:
         args (argparse.Namespace): The parsed arguments.
@@ -3528,7 +3528,7 @@ def _info(args: argparse.Namespace) -> int | None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """
-    Run the command line.
+    This function runs the command line.
 
     Args:
         argv (Sequence[str] | None): The arguments (``sys.argv[1:]`` when

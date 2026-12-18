@@ -1,5 +1,5 @@
 """
-Shared infrastructure for the data-API wrappers.
+This module holds the shared infrastructure for the data-API wrappers.
 
 The modules, each importable on its own:
 
@@ -37,7 +37,7 @@ The SDMX and platform modules send no request; a wrapper fetches the answers
 with :mod:`wrapkit.http`.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
 __version__ = "0.9.0"
 

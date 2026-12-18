@@ -1,5 +1,5 @@
 """
-Helpers for open-data portals that run on Opendatasoft (Explore API v2.1).
+This module provides helpers for open-data portals that run on Opendatasoft (Explore API v2.1).
 
 Many public portals (energy operators, ministries, cities) publish their
 datasets on Opendatasoft, and they all answer the same Explore API v2.1 under
@@ -27,21 +27,21 @@ messages name the service (``source="the portal"``), so a wrapper keeps the
 errors its users already catch.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import math
-import numbers
-import re
-from collections.abc import Mapping
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import urlsplit
+import datetime as dt  # For date literals and date-range bounds
+import math  # For rejecting non-finite numbers
+import numbers  # For recognising integer and real literals
+import re  # For the field-name and dataset-id patterns
+from collections.abc import Mapping  # For facet filters given as a mapping
+from decimal import Decimal  # For writing floats without an exponent
+from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints, Query and Page
+from urllib.parse import urlsplit  # For checking a portal's base URL
 
-import pandas as pd
+import pandas as pd  # For the record frames and missing values
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence  # For type hints of filter lists
 
 __all__ = [
     "API_PATH",
@@ -133,7 +133,7 @@ _CATALOG_TYPES = {
 
 
 class OpendatasoftError(RuntimeError):
-    """An Opendatasoft portal sent an error or an answer of the wrong shape."""
+    """This class signals that an Opendatasoft portal sent an error or an answer of the wrong shape."""
 
 
 # --------------------------------------------------------------------------- #
@@ -141,7 +141,7 @@ class OpendatasoftError(RuntimeError):
 # --------------------------------------------------------------------------- #
 def api_root(base: str) -> str:
     """
-    Return the Explore API v2.1 root of a portal.
+    This function returns the Explore API v2.1 root of a portal.
 
     Args:
         base (str): The portal's address (``https://data.example.org``),
@@ -168,7 +168,7 @@ def api_root(base: str) -> str:
 
 def catalog_url(base: str) -> str:
     """
-    Return the URL that lists a portal's datasets.
+    This function returns the URL that lists a portal's datasets.
 
     Args:
         base (str): The portal's address (see :func:`api_root`).
@@ -181,7 +181,7 @@ def catalog_url(base: str) -> str:
 
 def dataset_url(base: str, dataset_id: str) -> str:
     """
-    Return the URL of one dataset's description (metadata and fields).
+    This function returns the URL of one dataset's description (metadata and fields).
 
     Args:
         base (str): The portal's address (see :func:`api_root`).
@@ -195,7 +195,7 @@ def dataset_url(base: str, dataset_id: str) -> str:
 
 def records_url(base: str, dataset_id: str) -> str:
     """
-    Return the URL of a dataset's records endpoint (pages of JSON records).
+    This function returns the URL of a dataset's records endpoint (pages of JSON records).
 
     Args:
         base (str): The portal's address (see :func:`api_root`).
@@ -209,7 +209,7 @@ def records_url(base: str, dataset_id: str) -> str:
 
 def export_url(base: str, dataset_id: str, fmt: str = "json") -> str:
     """
-    Return the URL that exports a dataset whole in one format.
+    This function returns the URL that exports a dataset whole in one format.
 
     Args:
         base (str): The portal's address (see :func:`api_root`).
@@ -231,7 +231,7 @@ def export_url(base: str, dataset_id: str, fmt: str = "json") -> str:
 
 def _dataset_id(dataset_id: str) -> str:
     """
-    Check a dataset id before it goes into a URL path.
+    This function checks a dataset id before it goes into a URL path.
 
     Args:
         dataset_id (str): The id.
@@ -256,7 +256,7 @@ def _dataset_id(dataset_id: str) -> str:
 # --------------------------------------------------------------------------- #
 def field(name: str) -> str:
     r"""
-    Return a field name as an ODSQL identifier, in back quotes.
+    This function returns a field name as an ODSQL identifier, in back quotes.
 
     The quotes let a field named like a keyword (``date``, ``year``) or made
     of digits be used anywhere.
@@ -279,7 +279,7 @@ def field(name: str) -> str:
 
 def literal(value: object) -> str:
     """
-    Return a Python value as an ODSQL literal.
+    This function returns a Python value as an ODSQL literal.
 
     Strings are put in double quotes, with a backslash before each backslash
     and double quote they hold (ODSQL's escape character), dates and datetimes
@@ -329,7 +329,7 @@ def date_range(
     end: dt.date | str | None = None,
 ) -> str:
     """
-    Return a ``where`` condition keeping a date field within [start, end).
+    This function returns a ``where`` condition keeping a date field within [start, end).
 
     Args:
         name (str): The date or datetime field.
@@ -361,7 +361,7 @@ def date_range(
 
 def _bound(value: dt.date | str, name: str) -> dt.date:
     """
-    Read one bound of :func:`date_range`.
+    This function reads one bound of :func:`date_range`.
 
     Args:
         value (dt.date | str): A date, a datetime or ISO 8601 text.
@@ -391,7 +391,7 @@ def _bound(value: dt.date | str, name: str) -> dt.date:
 # --------------------------------------------------------------------------- #
 class Query(NamedTuple):
     """
-    The filtering context of a records or exports request.
+    This class holds the filtering context of a records or exports request.
 
     The clauses are ODSQL written by the wrapper: put user values in them
     with :func:`literal` and :func:`field`. The same query serves the records
@@ -427,7 +427,7 @@ def records_params(
     query: Query | None = None, *, limit: int | None = None, offset: int | None = None
 ) -> list[tuple[str, str]]:
     """
-    Return the parameters of one records request, checked against the limits.
+    This function returns the parameters of one records request, checked against the limits.
 
     Without a ``group_by`` a page holds at most :data:`MAX_LIMIT` records and
     ``offset + limit`` may not pass :data:`WINDOW`; with one, both go up to
@@ -474,7 +474,7 @@ def export_params(
     query: Query | None = None, *, limit: int | None = None
 ) -> list[tuple[str, str]]:
     """
-    Return the parameters of an exports request.
+    This function returns the parameters of an exports request.
 
     The exports endpoint has no page window: it returns every matching
     record unless given a limit. It takes no offset.
@@ -502,7 +502,7 @@ def export_params(
 
 def _clauses(query: Query) -> list[tuple[str, str]]:
     """
-    Return the ODSQL clauses of a query as parameters.
+    This function returns the ODSQL clauses of a query as parameters.
 
     Args:
         query (Query): The query.
@@ -524,7 +524,7 @@ def _clauses(query: Query) -> list[tuple[str, str]]:
 
 def _options(query: Query) -> list[tuple[str, str]]:
     """
-    Return the facet filters, language and time zone of a query as parameters.
+    This function returns the facet filters, language and time zone of a query as parameters.
 
     Args:
         query (Query): The query.
@@ -551,7 +551,7 @@ def _facets(
     name: str, values: Mapping[str, str | int] | Sequence[tuple[str, str | int]] | None
 ) -> list[tuple[str, str]]:
     """
-    Return ``refine`` or ``exclude`` parameters, one per facet value.
+    This function returns ``refine`` or ``exclude`` parameters, one per facet value.
 
     Args:
         name (str): ``refine`` or ``exclude``.
@@ -586,7 +586,7 @@ def _facets(
 # --------------------------------------------------------------------------- #
 class Page(NamedTuple):
     """
-    One page of the records endpoint.
+    This class holds one page of the records endpoint.
 
     Attributes:
         offset (int): The index of its first record.
@@ -599,7 +599,7 @@ class Page(NamedTuple):
 
 def needs_export(total: int, *, grouped: bool = False) -> bool:
     """
-    Tell whether a result is too long for the records endpoint's window.
+    This function tells whether a result is too long for the records endpoint's window.
 
     Args:
         total (int): The ``total_count`` of the query.
@@ -614,7 +614,7 @@ def needs_export(total: int, *, grouped: bool = False) -> bool:
 
 def pages(total: int, *, limit: int = MAX_LIMIT, grouped: bool = False) -> list[Page]:
     """
-    Return the pages that read a result of ``total`` records.
+    This function returns the pages that read a result of ``total`` records.
 
     The last page asks only for the records left, so no page passes the
     window.
@@ -660,7 +660,7 @@ def raise_for_error(
     error: type[Exception] = OpendatasoftError,
 ) -> None:
     """
-    Raise the error a portal reported, if it reported one.
+    This function raises the error a portal reported, if it reported one.
 
     The portal answers a bad request with ``{"error_code": ..., "message":
     ...}`` and an exhausted quota with ``{"errorcode": ..., "error": ...,
@@ -689,7 +689,7 @@ def raise_for_error(
 
 def _error_text(data: object) -> str | None:
     """
-    Return the text of a portal's error message, or ``None`` if it is not one.
+    This function returns the text of a portal's error message, or ``None`` if it is not one.
 
     Args:
         data (object): The decoded JSON answer.
@@ -716,7 +716,7 @@ def _error_text(data: object) -> str | None:
 
 def _capital(text: str) -> str:
     """
-    Capitalise the first letter of a source name for the start of a sentence.
+    This function capitalises the first letter of a source name for the start of a sentence.
 
     Args:
         text (str): Such as ``"the service"``.
@@ -738,7 +738,7 @@ def parse_records(
     error: type[Exception] = OpendatasoftError,
 ) -> tuple[int, pd.DataFrame]:
     """
-    Read one page of the records endpoint.
+    This function reads one page of the records endpoint.
 
     Columns keep the field names the portal sent. Nested values (a
     ``geo_point_2d`` as ``{"lat": ..., "lon": ...}``, multivalued fields)
@@ -774,7 +774,7 @@ def parse_export(
     error: type[Exception] = OpendatasoftError,
 ) -> pd.DataFrame:
     """
-    Read a JSON export (``exports/json``), a list of records.
+    This function reads a JSON export (``exports/json``), a list of records.
 
     Args:
         data (object): The decoded JSON answer.
@@ -804,7 +804,7 @@ def parse_catalog(
     error: type[Exception] = OpendatasoftError,
 ) -> tuple[int, pd.DataFrame]:
     """
-    Read one page of a portal's catalog (``catalog/datasets``).
+    This function reads one page of a portal's catalog (``catalog/datasets``).
 
     Each row is a dataset: ``dataset_id``, ``has_records``, then the
     dataset's default metadata under the names the portal uses (``title``,
@@ -848,7 +848,7 @@ def field_types(
     error: type[Exception] = OpendatasoftError,
 ) -> dict[str, str]:
     """
-    Return the declared type of each field of a dataset.
+    This function returns the declared type of each field of a dataset.
 
     Args:
         dataset (object): A dataset as the dataset endpoint (or one item of
@@ -875,7 +875,7 @@ def field_types(
 
 def _page(data: object, source: str, error: type[Exception]) -> tuple[int, list[Any]]:
     """
-    Check a paged answer (records or catalog) and return its parts.
+    This function checks a paged answer (records or catalog) and returns its parts.
 
     Args:
         data (object): The decoded JSON answer.
@@ -906,7 +906,7 @@ def _frame(
     error: type[Exception],
 ) -> pd.DataFrame:
     """
-    Build a frame from records and convert the columns of declared types.
+    This function builds a frame from records and converts the columns of declared types.
 
     Args:
         rows (list[Any]): The records, each a JSON object.
@@ -936,7 +936,7 @@ def _frame(
 
 def _convert(column: pd.Series, kind: str) -> pd.Series:
     """
-    Convert a column to the pandas type of a declared field type.
+    This function converts a column to the pandas type of a declared field type.
 
     Args:
         column (pd.Series): The values as decoded from JSON.

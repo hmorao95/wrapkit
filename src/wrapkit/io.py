@@ -1,5 +1,5 @@
 """
-Write a DataFrame to CSV, Excel, Parquet or JSON, chosen by file extension.
+This module writes a DataFrame to CSV, Excel, Parquet or JSON, chosen by file extension.
 
 The wrappers' ``to_csv`` / ``to_excel`` / ``to_parquet`` / ``to_json`` methods
 and their CLIs' ``--out`` flag all route through :func:`write_frame`, so every
@@ -13,12 +13,12 @@ or ``=WEBSERVICE(...)`` in a cell could send the sheet's contents elsewhere
 when the file is opened.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from pathlib import Path
-from typing import Literal
+from pathlib import Path  # For the destination path and its suffix
+from typing import Literal  # For the FrameFormat type
 
-import pandas as pd
+import pandas as pd  # For the DataFrame and its Excel writer
 
 __all__ = ["FrameFormat", "frame_format", "write_frame"]
 
@@ -28,7 +28,7 @@ FrameFormat = Literal["csv", "excel", "parquet", "json"]
 
 def frame_format(path: str | Path) -> FrameFormat:
     """
-    Pick the output format from a file name.
+    This function picks the output format from a file name.
 
     Args:
         path (str | Path): The destination.
@@ -52,7 +52,7 @@ def write_frame(
     frame: pd.DataFrame, path: str | Path, fmt: FrameFormat | None = None
 ) -> Path:
     """
-    Write ``frame`` to ``path``.
+    This function writes ``frame`` to ``path``.
 
     Args:
         frame (pd.DataFrame): The data.
@@ -93,7 +93,7 @@ def write_frame(
 
 def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     """
-    Write ``frame`` to an ``.xlsx`` sheet named ``data``, formulas kept as text.
+    This function writes ``frame`` to an ``.xlsx`` sheet named ``data``, formulas kept as text.
 
     openpyxl stores any string that starts with ``=`` as a formula, and so
     does xlsxwriter, which pandas would pick instead when it is installed. The

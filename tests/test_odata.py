@@ -1,22 +1,22 @@
-"""Tests for :mod:`wrapkit.odata`, on small synthetic OData answers."""
+"""This module tests :mod:`wrapkit.odata` on small synthetic OData answers."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import decimal
-import json
-import uuid
-from typing import Any, cast
+import datetime as dt  # For the date and time values written as literals
+import decimal  # For the decimal values written as literals
+import json  # For a page given as JSON text and bytes
+import uuid  # For the GUID written as a literal
+from typing import Any, cast  # For type hints and for passing a value of the wrong type
 
-import numpy as np
-import pandas as pd
-import pytest
+import numpy as np  # For the NumPy scalars written as literals
+import pandas as pd  # For timestamps, NaT and the frames' missing values
+import pytest  # For parametrized tests and expected exceptions
 
-from wrapkit import odata
+from wrapkit import odata  # For the module under test
 
 
 class _ServiceError(RuntimeError):
-    """A wrapper's own error class."""
+    """This class stands in for a wrapper's own error class."""
 
 
 _GUID = uuid.UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
@@ -50,7 +50,7 @@ _CEST = dt.timezone(dt.timedelta(hours=2))
     ],
 )
 def test_literal_by_version(value: object, v4: str, v2: str) -> None:
-    """Each kind of value has its literal in OData 4 and in OData 2 and 3."""
+    """This function checks that each kind of value has its literal in OData 4 and in OData 2 and 3."""
     assert odata.literal(value) == v4
     assert odata.literal(value, version=4) == v4
     assert odata.literal(value, version=2) == v2
@@ -58,7 +58,7 @@ def test_literal_by_version(value: object, v4: str, v2: str) -> None:
 
 
 def test_literal_aware_datetimes() -> None:
-    """Aware date-times keep their offset; UTC is written Z."""
+    """This function checks that aware date-times keep their offset and UTC is written Z."""
     utc = dt.datetime(2024, 6, 1, 12, 30, tzinfo=dt.UTC)
     assert odata.literal(utc) == "2024-06-01T12:30:00Z"
     assert odata.literal(utc, version=3) == "datetimeoffset'2024-06-01T12:30:00Z'"
@@ -73,7 +73,7 @@ def test_literal_aware_datetimes() -> None:
 
 
 def test_literal_naive_datetime() -> None:
-    """A naive date-time is a datetime literal in OData 2 and 3, refused in OData 4."""
+    """This function checks that a naive date-time is a datetime literal in OData 2 and 3, refused in OData 4."""
     naive = dt.datetime(2024, 6, 1, 12, 0)  # ruff: ignore[call-datetime-without-tzinfo] - a naive value is the case tested
     assert odata.literal(naive, version=2) == "datetime'2024-06-01T12:00:00'"
     with pytest.raises(ValueError, match="no time zone"):
@@ -81,7 +81,7 @@ def test_literal_naive_datetime() -> None:
 
 
 def test_literal_string_escaping() -> None:
-    """Single quotes are doubled; everything else stays inside the literal."""
+    """This function checks that single quotes are doubled and everything else stays inside the literal."""
     assert odata.literal("it's") == "'it''s'"
     assert odata.literal("''") == "''''''"
     assert odata.literal("'") == "''''"
@@ -91,7 +91,7 @@ def test_literal_string_escaping() -> None:
 
 
 def test_literal_injection_stays_one_literal() -> None:
-    """Undoing the quoting of a hostile string gives the string back, whole."""
+    """This function checks that undoing the quoting of a hostile string gives the string back, whole."""
     for text in ["a'b", "' or true or '", "')/(", "'';", "a''b'''"]:
         rendered = odata.literal(text)
         inner = rendered[1:-1]
@@ -104,27 +104,27 @@ def test_literal_injection_stays_one_literal() -> None:
     "value", [float("nan"), float("inf"), decimal.Decimal("NaN"), -np.inf]
 )
 def test_literal_refuses_non_finite(value: object) -> None:
-    """NaN and infinities are refused."""
+    """This function checks that NaN and infinities are refused."""
     with pytest.raises(ValueError, match="not a finite number"):
         odata.literal(value)
 
 
 def test_literal_refuses_nat() -> None:
-    """NaT is refused, pointing to null."""
+    """This function checks that NaT is refused, pointing to null."""
     with pytest.raises(ValueError, match="filter on None"):
         odata.literal(pd.NaT)
 
 
 @pytest.mark.parametrize("value", [[1, 2], dt.time(12, 0), np.True_, b"x", {"a": 1}])
 def test_literal_refuses_other_types(value: object) -> None:
-    """Values without a literal raise TypeError."""
+    """This function checks that values without a literal raise TypeError."""
     with pytest.raises(TypeError, match="as an OData literal"):
         odata.literal(value)
 
 
 @pytest.mark.parametrize("version", [1, 5, "4", True, 4.0001])
 def test_unknown_version(version: Any) -> None:
-    """Only versions 2, 3 and 4 are known."""
+    """This function checks that only versions 2, 3 and 4 are known."""
     with pytest.raises(ValueError, match="must be 2, 3 or 4"):
         odata.literal(1, version=version)
 
@@ -134,7 +134,7 @@ def test_unknown_version(version: Any) -> None:
     ["Name", "_x", "Address/City", " Year ", "Prijsindex_1", "Économie", "a/b/c"],
 )
 def test_path_accepts_identifiers(text: str) -> None:
-    """Identifiers and /-separated navigation paths pass, stripped."""
+    """This function checks that identifiers and /-separated navigation paths pass, stripped."""
     assert odata.path(text) == text.strip()
 
 
@@ -157,7 +157,7 @@ def test_path_accepts_identifiers(text: str) -> None:
     ],
 )
 def test_path_refuses_anything_else(text: str) -> None:
-    """Spaces, quotes, operators and empty segments are refused."""
+    """This function checks that spaces, quotes, operators and empty segments are refused."""
     with pytest.raises(ValueError, match="not an OData property path"):
         odata.path(text)
 
@@ -166,7 +166,7 @@ def test_path_refuses_anything_else(text: str) -> None:
 # Filters
 # --------------------------------------------------------------------------- #
 def test_compare() -> None:
-    """A comparison is a checked path, the operator and a literal."""
+    """This function checks that a comparison is a checked path, the operator and a literal."""
     assert odata.compare("Year", "ge", 2020) == "Year ge 2020"
     assert odata.compare("Name", " EQ ", "it's") == "Name eq 'it''s'"
     assert (
@@ -177,7 +177,7 @@ def test_compare() -> None:
 
 
 def test_compare_refuses_operator_and_path() -> None:
-    """Unknown operators and bad paths are refused."""
+    """This function checks that unknown operators and bad paths are refused."""
     with pytest.raises(ValueError, match="Unknown comparison"):
         odata.compare("Year", "eq 1 or Year", 2020)
     with pytest.raises(ValueError, match="property path"):
@@ -185,7 +185,7 @@ def test_compare_refuses_operator_and_path() -> None:
 
 
 def test_all_of_and_any_of() -> None:
-    """Conditions are parenthesised and joined; empty ones are skipped."""
+    """This function checks that conditions are parenthesised and joined, and empty ones are skipped."""
     a, b = "A eq 1", "B eq 2"
     assert odata.all_of(a, b) == "(A eq 1) and (B eq 2)"
     assert odata.any_of(a, None, "", "  ", b) == "(A eq 1) or (B eq 2)"
@@ -195,13 +195,13 @@ def test_all_of_and_any_of() -> None:
 
 
 def test_nesting_keeps_precedence() -> None:
-    """An or-group inside an and-group stays in its own parentheses."""
+    """This function checks that an or-group inside an and-group stays in its own parentheses."""
     clause = odata.all_of(odata.one_of("A", [1, 2]), odata.compare("B", "eq", "x"))
     assert clause == "((A eq 1) or (A eq 2)) and (B eq 'x')"
 
 
 def test_one_of() -> None:
-    """One value is an eq; several an or-chain, or an in list when asked."""
+    """This function checks that one value is an eq and several an or-chain, or an in list when asked."""
     assert odata.one_of("Code", "156") == "Code eq '156'"
     assert odata.one_of("Code", 156) == "Code eq 156"
     assert odata.one_of("Code", ["a"]) == "Code eq 'a'"
@@ -217,7 +217,7 @@ def test_one_of() -> None:
 
 
 def test_one_of_refusals() -> None:
-    """No values, 'in' before OData 4 and a bad path are refused."""
+    """This function checks that no values, 'in' before OData 4 and a bad path are refused."""
     with pytest.raises(ValueError, match="No values"):
         odata.one_of("Code", [])
     with pytest.raises(ValueError, match="no 'in' operator"):
@@ -227,7 +227,7 @@ def test_one_of_refusals() -> None:
 
 
 def test_contains() -> None:
-    """OData 4 writes contains(); OData 2 and 3 substringof(), arguments swapped."""
+    """This function checks that OData 4 writes contains() and OData 2 and 3 substringof(), arguments swapped."""
     assert odata.contains("Title", "it's") == "contains(Title, 'it''s')"
     assert odata.contains("Title", "Bin", version=3) == "substringof('Bin', Title)"
     assert (
@@ -241,7 +241,7 @@ def test_contains() -> None:
 
 
 def test_contains_refuses_non_text() -> None:
-    """contains() looks for text only."""
+    """This function checks that contains() looks for text only."""
     with pytest.raises(TypeError, match="looks for text"):
         odata.contains("Title", cast("Any", 5))
 
@@ -250,13 +250,13 @@ def test_contains_refuses_non_text() -> None:
 # Query options
 # --------------------------------------------------------------------------- #
 def test_query_empty() -> None:
-    """With nothing asked, there are no options."""
+    """This function checks that with nothing asked, there are no options."""
     assert odata.query() == []
     assert odata.query(filter="  ", select=[], orderby="", count=False) == []
 
 
 def test_query_v4() -> None:
-    """Every option, in order, as (name, value) pairs."""
+    """This function checks every option, in order, as (name, value) pairs."""
     params = odata.query(
         filter=odata.compare("Year", "ge", 2020),
         select="Year, Value ,Code",
@@ -282,7 +282,7 @@ def test_query_v4() -> None:
 
 
 def test_query_v2_count_and_star() -> None:
-    """OData 2 and 3 count with $inlinecount; select may be *."""
+    """This function checks that OData 2 and 3 count with $inlinecount and select may be *."""
     assert odata.query(version=2, select="*", count=True) == [
         ("$select", "*"),
         ("$inlinecount", "allpages"),
@@ -294,7 +294,7 @@ def test_query_v2_count_and_star() -> None:
 
 
 def test_query_refuses_apply_before_v4() -> None:
-    """$apply is an OData 4 option."""
+    """This function checks that $apply is an OData 4 option."""
     with pytest.raises(ValueError, match=r"no \$apply"):
         odata.query(version=3, apply="groupby((Year))")
 
@@ -304,7 +304,7 @@ def test_query_refuses_apply_before_v4() -> None:
     [("top", -1), ("skip", -5), ("top", 2.5), ("skip", True), ("top", "10")],
 )
 def test_query_refuses_bad_counts(name: str, value: Any) -> None:
-    """The top and skip arguments are whole numbers of at least zero."""
+    """This function checks that the top and skip arguments are whole numbers of at least zero."""
     with pytest.raises(ValueError, match=f"{name} must be a whole number"):
         odata.query(**{name: value})
 
@@ -321,13 +321,13 @@ def test_query_refuses_bad_counts(name: str, value: Any) -> None:
     ],
 )
 def test_query_refuses_bad_items(kwargs: dict[str, Any]) -> None:
-    """Items of select, expand and orderby must be paths."""
+    """This function checks that items of select, expand and orderby must be paths."""
     with pytest.raises(ValueError, match=r"property path|orderby item"):
         odata.query(**kwargs)
 
 
 def test_next_page() -> None:
-    """Pages run to the limit; without one, they go on."""
+    """This function checks that pages run to the limit and, without one, go on."""
     assert odata.next_page(100, 0) == (100, 0)
     assert odata.next_page(100, 300) == (100, 300)
     assert odata.next_page(100, 0, limit=250) == (100, 0)
@@ -337,7 +337,7 @@ def test_next_page() -> None:
 
 
 def test_next_page_loop() -> None:
-    """The documented loop reads every row and stops on a short page."""
+    """This function checks that the documented loop reads every row and stops on a short page."""
     table = list(range(23))
     seen: list[int] = []
     while page := odata.next_page(10, len(seen)):
@@ -359,7 +359,7 @@ def test_next_page_loop() -> None:
     ],
 )
 def test_next_page_refusals(args: tuple[Any, ...], match: str) -> None:
-    """Page sizes are positive, counts not negative."""
+    """This function checks that page sizes are positive and counts not negative."""
     with pytest.raises(ValueError, match=match):
         odata.next_page(*args)
 
@@ -402,7 +402,7 @@ _VERBOSE_PAGE: dict[str, Any] = {
 
 
 def test_parse_page_v4() -> None:
-    """OData 4: value, @odata.nextLink and @odata.count."""
+    """This function checks an OData 4 page: value, @odata.nextLink and @odata.count."""
     page = odata.parse_page(_V4_PAGE, url="https://example.test/svc/Things?$top=2")
     assert page.rows == _V4_PAGE["value"]
     assert page.next_url == "https://example.test/svc/Things?$skiptoken=2"
@@ -410,7 +410,7 @@ def test_parse_page_v4() -> None:
 
 
 def test_parse_page_v4_text_and_bytes() -> None:
-    """JSON text and bytes are decoded first."""
+    """This function checks that JSON text and bytes are decoded first."""
     text = json.dumps(_V4_PAGE)
     assert (
         odata.parse_page(text)
@@ -420,7 +420,7 @@ def test_parse_page_v4_text_and_bytes() -> None:
 
 
 def test_parse_page_v401_short_names() -> None:
-    """OData 4.01 may drop the odata. prefix."""
+    """This function checks that OData 4.01 names may drop the odata. prefix."""
     page = odata.parse_page(
         {
             "@context": "https://example.test/svc/$metadata#Things",
@@ -433,7 +433,7 @@ def test_parse_page_v401_short_names() -> None:
 
 
 def test_parse_page_v3_light() -> None:
-    """OData 3 JSON light: a relative link resolves against odata.metadata."""
+    """This function checks OData 3 JSON light, where a relative link resolves against odata.metadata."""
     page = odata.parse_page(
         _V3_LIGHT_PAGE, url="https://example.test/svc/Things/Deep?$top=2"
     )
@@ -443,7 +443,7 @@ def test_parse_page_v3_light() -> None:
 
 
 def test_parse_page_verbose() -> None:
-    """OData 2 and 3 verbose: d.results, d.__next and d.__count (a string)."""
+    """This function checks OData 2 and 3 verbose: d.results, d.__next and d.__count (a string)."""
     page = odata.parse_page(_VERBOSE_PAGE)
     assert page.rows == _VERBOSE_PAGE["d"]["results"]
     assert page.next_url == "https://example.test/svc/Things?$skiptoken=1"
@@ -451,12 +451,12 @@ def test_parse_page_verbose() -> None:
 
 
 def test_parse_page_verbose_bare_array() -> None:
-    """A bare array under d is a page without link or count."""
+    """This function checks that a bare array under d is a page without link or count."""
     assert odata.parse_page({"d": [{"Id": 1}]}) == odata.Page([{"Id": 1}], None, None)
 
 
 def test_parse_page_relative_link_against_request() -> None:
-    """Without a context URL, a relative link resolves against the request URL."""
+    """This function checks that without a context URL, a relative link resolves against the request URL."""
     page = odata.parse_page(
         {"d": {"results": [], "__next": "Things?$skiptoken=9"}},
         url="https://example.test/svc/Things?$top=5",
@@ -467,7 +467,7 @@ def test_parse_page_relative_link_against_request() -> None:
 
 
 def test_parse_page_relative_context() -> None:
-    """A relative context URL is itself resolved against the request URL."""
+    """This function checks that a relative context URL is itself resolved against the request URL."""
     page = odata.parse_page(
         {
             "@odata.context": "$metadata#Things",
@@ -481,7 +481,7 @@ def test_parse_page_relative_context() -> None:
 
 @pytest.mark.parametrize("count", [None, "", "many", -1.5, True, "-3"])
 def test_parse_page_odd_counts(count: object) -> None:
-    """A missing or malformed count is None; an empty next link is no link."""
+    """This function checks that a missing or malformed count is None and an empty next link is no link."""
     page = odata.parse_page({"value": [], "@odata.count": count, "@odata.nextLink": ""})
     assert page.total is None
     assert page.next_url is None
@@ -501,7 +501,7 @@ def test_parse_page_odd_counts(count: object) -> None:
     ],
 )
 def test_parse_page_refuses_non_collections(payload: object) -> None:
-    """Anything but a collection of objects raises the caller's error."""
+    """This function checks that anything but a collection of objects raises the caller's error."""
     with pytest.raises(
         _ServiceError,
         match=r"Unexpected answer from the API \(not an OData collection\)",
@@ -510,7 +510,7 @@ def test_parse_page_refuses_non_collections(payload: object) -> None:
 
 
 def test_parse_page_refuses_non_json() -> None:
-    """Text that is not JSON raises, quoting its start."""
+    """This function checks that text that is not JSON raises, quoting its start."""
     with pytest.raises(
         odata.ODataError,
         match=r"Unexpected answer from the service \(not JSON\): '<html>",
@@ -521,7 +521,7 @@ def test_parse_page_refuses_non_json() -> None:
 
 
 def test_parse_page_raises_error_payloads() -> None:
-    """An error answer raises with its message and the service's name."""
+    """This function checks that an error answer raises with its message and the service's name."""
     payload = {
         "error": {"code": "", "message": "Could not find a property named 'Nope'."}
     }
@@ -582,7 +582,7 @@ def test_parse_page_raises_error_payloads() -> None:
     ],
 )
 def test_error_message(payload: object, message: str) -> None:
-    """Errors of all three formats give their message."""
+    """This function checks that errors of all three formats give their message."""
     assert odata.error_message(payload) == message
 
 
@@ -601,7 +601,7 @@ def test_error_message(payload: object, message: str) -> None:
     ],
 )
 def test_error_message_none(payload: object) -> None:
-    """Payloads that are not OData errors give None."""
+    """This function checks that payloads that are not OData errors give None."""
     assert odata.error_message(payload) is None
 
 
@@ -609,7 +609,7 @@ def test_error_message_none(payload: object) -> None:
 # Rows
 # --------------------------------------------------------------------------- #
 def test_strip_metadata_v4() -> None:
-    """Annotations go, in expanded entities too; properties stay as sent."""
+    """This function checks that annotations go, in expanded entities too, and properties stay as sent."""
     row = {
         "@odata.etag": 'W/"1"',
         "@odata.type": "#NS.Thing",
@@ -633,7 +633,7 @@ def test_strip_metadata_v4() -> None:
 
 
 def test_strip_metadata_v3_light() -> None:
-    """JSON light odata.* members and property annotations go."""
+    """This function checks that JSON light odata.* members and property annotations go."""
     row = {
         "odata.type": "NS.Thing",
         "odata.id": "Things(1)",
@@ -644,7 +644,7 @@ def test_strip_metadata_v3_light() -> None:
 
 
 def test_strip_metadata_verbose() -> None:
-    """__metadata and deferred links go; expanded results become lists."""
+    """This function checks that __metadata and deferred links go and expanded results become lists."""
     row = {
         "__metadata": {"uri": "Things(1)", "type": "NS.Thing"},
         "Id": "9007199254740993",
@@ -671,7 +671,7 @@ def test_strip_metadata_verbose() -> None:
 
 
 def test_to_frame() -> None:
-    """Rows become columns in first-seen order, metadata dropped."""
+    """This function checks that rows become columns in first-seen order, metadata dropped."""
     page = odata.parse_page(_V4_PAGE)
     frame = odata.to_frame([*page.rows, {"Id": 3, "Extra": 1.5}])
     assert list(frame.columns) == ["Id", "Name", "Extra"]
@@ -681,14 +681,14 @@ def test_to_frame() -> None:
 
 
 def test_to_frame_empty() -> None:
-    """No rows give an empty frame."""
+    """This function checks that no rows give an empty frame."""
     frame = odata.to_frame([])
     assert frame.empty
     assert list(frame.columns) == []
 
 
 def test_to_frame_verbose_dates() -> None:
-    """Columns of /Date(ms)/ values become naive UTC datetimes; others stay."""
+    """This function checks that columns of /Date(ms)/ values become naive UTC datetimes and others stay."""
     rows: list[dict[str, Any]] = [
         {
             "__metadata": {},
@@ -719,6 +719,6 @@ def test_to_frame_verbose_dates() -> None:
 
 
 def test_to_frame_all_null_column() -> None:
-    """A column of nulls is left alone."""
+    """This function checks that a column of nulls is left alone."""
     frame = odata.to_frame([{"A": None, "B": 1}])
     assert frame["A"].isna().all()

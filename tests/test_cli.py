@@ -1,20 +1,20 @@
-"""Tests for :mod:`wrapkit.cli`."""
+"""This module tests :mod:`wrapkit.cli`."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import logging
-import sys
-from pathlib import Path
-from typing import TYPE_CHECKING, cast
+import logging  # For the test loggers, adapters and filters
+import sys  # For patching sys.argv
+from pathlib import Path  # For the expected output paths
+from typing import TYPE_CHECKING, cast  # For type-only imports and the adapter cast
 
-import pytest
-import requests
-from fire import decorators
+import pytest  # For fixtures, parametrize and raises
+import requests  # For the connection and HTTP errors the CLI masks
+from fire import decorators  # For reading the parse functions set on a command
 
-from wrapkit import cli, log
+from wrapkit import cli, log  # For the module under test and its redact filter
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator  # For the fixture's type hint
 
 #: A fake API key; the tests check it never reaches stderr in clear.
 _KEY = "DUMMYKEY12345"
@@ -28,11 +28,11 @@ _REFUSED = (
 
 
 class _Tool:
-    """A tiny Fire CLI for the tests."""
+    """This class is a tiny Fire CLI for the tests."""
 
     def __init__(self, no_cache: bool = False) -> None:
         """
-        Keep the global flag.
+        This method keeps the global flag.
 
         Args:
             no_cache (bool): A boolean global flag.
@@ -41,7 +41,7 @@ class _Tool:
 
     def show(self, codes: object = None) -> str:
         """
-        Echo the parsed codes and the flag.
+        This method echoes the parsed codes and the flag.
 
         Args:
             codes (object): Anything.
@@ -54,7 +54,7 @@ class _Tool:
     @staticmethod
     def fail() -> str:
         """
-        Raise an expected error.
+        This method raises an expected error.
 
         Raises:
             ValueError: Always.
@@ -65,7 +65,7 @@ class _Tool:
     @staticmethod
     def _hidden(codes: object) -> object:
         """
-        Stay out of the command list.
+        This method stays out of the command list.
 
         Args:
             codes (object): Anything.
@@ -77,12 +77,12 @@ class _Tool:
 
 
 class _Remote:
-    """A Fire CLI whose commands fail the way a keyed HTTP request does."""
+    """This class is a Fire CLI whose commands fail the way a keyed HTTP request does."""
 
     @staticmethod
     def refused() -> str:
         """
-        Fail like a refused connection, quoting the request path and query.
+        This method fails like a refused connection, quoting the request path and query.
 
         Raises:
             requests.ConnectionError: Always.
@@ -92,7 +92,7 @@ class _Remote:
     @staticmethod
     def missing() -> None:
         """
-        Fail like ``raise_for_status`` on a 404, quoting the full URL.
+        This method fails like ``raise_for_status`` on a 404, quoting the full URL.
 
         The response is built by hand and the URL only prepared, so nothing is
         sent.
@@ -113,7 +113,7 @@ class _Remote:
     @staticmethod
     def crash() -> None:
         """
-        Fail with an error the CLI does not expect, caused by a keyed one.
+        This method fails with an error the CLI does not expect, caused by a keyed one.
 
         Raises:
             RuntimeError: Always, from a ``requests.ConnectionError``.
@@ -128,7 +128,7 @@ class _Remote:
 @pytest.fixture
 def keyed_logger() -> Iterator[logging.Logger]:
     """
-    Yield a logger wired as the README shows, and unwire it afterwards.
+    This function yields a logger wired as the README shows, and unwires it afterwards.
 
     ``RedactFilter(["api_key"]).install(name)`` attaches the filter to the
     HTTP loggers and to the logger, and the key is registered. The filter is
@@ -150,7 +150,7 @@ def keyed_logger() -> Iterator[logging.Logger]:
 
 
 def test_resolve_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bare names go to outputs/; paths with a folder are kept."""
+    """This function checks that bare names go to outputs/ and paths with a folder are kept."""
     monkeypatch.chdir(tmp_path)
     assert cli.resolve_out("a.csv") == str(Path("outputs") / "a.csv")
     assert (tmp_path / "outputs").is_dir()
@@ -161,13 +161,13 @@ def test_resolve_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_as_text() -> None:
-    """Numbers become text; None stays None."""
+    """This function checks that numbers become text and None stays None."""
     assert cli.as_text(2024) == "2024"
     assert cli.as_text(None) is None
 
 
 def test_bind_bool_flags() -> None:
-    """Bare flags are pinned, both spellings, up to a standalone --."""
+    """This function checks that bare flags are pinned, both spellings, up to a standalone --."""
     argv = ["--no-cache", "show", "--no_cache", "--", "--no-cache", "--help"]
     assert cli.bind_bool_flags(argv, ["no_cache"]) == [
         "--no_cache=True",
@@ -190,14 +190,14 @@ def test_bind_bool_flags() -> None:
     ],
 )
 def test_literal_keeping_codes(raw: str, expected: object) -> None:
-    """Leading-zero words stay text; other literals parse as usual."""
+    """This function checks that leading-zero words stay text and other literals parse as usual."""
     assert cli.literal_keeping_codes(raw) == expected
 
 
 def test_set_parse_fns_and_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Registered parsers apply through Fire; run pins bool flags."""
+    """This function checks that registered parsers apply through Fire and that run pins bool flags."""
     cli.set_parse_fns(_Tool, {"codes": cli.literal_keeping_codes})
     cli.set_parse_fns(_Tool, {"codes": cli.literal_keeping_codes})  # harmless twice
     assert decorators.GetParseFns(_Tool.show)["named"] == {
@@ -223,7 +223,7 @@ def test_set_parse_fns_and_run(
 def test_run_expected_error(
     capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An expected error prints one line, logs the traceback and exits 1."""
+    """This function checks that an expected error prints one line, logs the traceback and exits 1."""
     lg = logging.getLogger("wrapkit_cli_test")
     with (
         caplog.at_level(logging.DEBUG, logger="wrapkit_cli_test"),
@@ -239,7 +239,7 @@ def test_run_expected_error(
 def test_run_expected_error_in_the_callers_words(
     capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The printed prefix and the log line can be given in another language."""
+    """This function checks that the printed prefix and the log line can be given in another language."""
     lg = logging.getLogger("wrapkit_cli_test")
     with (
         caplog.at_level(logging.DEBUG, logger="wrapkit_cli_test"),
@@ -264,7 +264,7 @@ def test_run_masks_a_key_in_a_requests_error(
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A key quoted in a requests error is masked on stderr, as in the log."""
+    """This function checks that a key quoted in a requests error is masked on stderr, as in the log."""
     with (
         caplog.at_level(logging.DEBUG, logger=keyed_logger.name),
         pytest.raises(SystemExit) as info,
@@ -290,7 +290,7 @@ def test_run_masks_the_traceback_of_an_unexpected_error(
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """An error outside ``expected`` prints its whole traceback, masked; exit 1."""
+    """This function checks that an error outside ``expected`` prints its whole traceback, masked, and exits 1."""
     with (
         caplog.at_level(logging.DEBUG, logger=keyed_logger.name),
         pytest.raises(SystemExit) as info,
@@ -313,15 +313,15 @@ def test_run_masks_the_traceback_of_an_unexpected_error(
 
 
 def test_run_lets_keyboard_interrupt_through(keyed_logger: logging.Logger) -> None:
-    """Ctrl+C is not an error to report: it propagates unchanged."""
+    """This function checks that Ctrl+C is not an error to report: it propagates unchanged."""
 
     class _Interrupted:
-        """A CLI whose command is interrupted."""
+        """This class is a CLI whose command is interrupted."""
 
         @staticmethod
         def go() -> None:
             """
-            Stop as Ctrl+C does.
+            This method stops as Ctrl+C does.
 
             Raises:
                 KeyboardInterrupt: Always.
@@ -337,7 +337,7 @@ def test_run_lets_keyboard_interrupt_through(keyed_logger: logging.Logger) -> No
 def test_run_masks_with_the_filters_of_an_adapters_logger(
     keyed_logger: logging.Logger, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A LoggerAdapter's records are made on its logger, so its filters mask."""
+    """This function checks that a LoggerAdapter's records are made on its logger, so its filters mask."""
     # run() is annotated for a Logger; an untyped wrapper may still pass this.
     adapter = cast("logging.Logger", logging.LoggerAdapter(keyed_logger, {}))
     with pytest.raises(SystemExit):
@@ -356,7 +356,7 @@ def test_run_masks_with_the_filters_of_an_adapters_logger(
 def test_run_masks_a_url_with_every_redact_filter_on_the_logger(
     keyed_logger: logging.Logger, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """An HTTPError's URL is masked by each RedactFilter; other filters are skipped."""
+    """This function checks that an HTTPError's URL is masked by each RedactFilter and other filters are skipped."""
     keyed_logger.addFilter(logging.Filter())
     keyed_logger.addFilter(log.RedactFilter(["sig"]))
     with pytest.raises(SystemExit):
@@ -379,7 +379,7 @@ def test_run_masks_a_url_with_every_redact_filter_on_the_logger(
 def test_run_without_a_filter_prints_the_message_unchanged(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """With no RedactFilter on the logger, the message is printed as it is."""
+    """This function checks that the message is printed as it is when the logger has no RedactFilter."""
     lg = logging.getLogger("wrapkit_cli_plain_test")
     assert not lg.filters
     with pytest.raises(SystemExit):
@@ -398,7 +398,7 @@ def test_run_does_not_use_a_parent_loggers_filter(
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A parent logger's filter masks neither the child's record nor the line."""
+    """This function checks that a parent logger's filter masks neither the child's record nor the line."""
     parent = logging.getLogger("wrapkit_cli_parent_test")
     child = logging.getLogger("wrapkit_cli_parent_test.child")
     monkeypatch.setattr(parent, "filters", [log.RedactFilter(["api_key"])])
@@ -430,14 +430,14 @@ def test_run_does_not_use_a_parent_loggers_filter(
     ],
 )
 def test_literal_keeping_codes_leaves_dates_alone(raw: str, expected: object) -> None:
-    """Zero-led parts of a date or time are not quoted into the text."""
+    """This function checks that zero-led parts of a date or time are not quoted into the text."""
     assert cli.literal_keeping_codes(raw) == expected
 
 
 def test_resolve_out_keeps_explicit_current_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``./data.csv`` names the current directory and is kept as typed."""
+    """This function checks that ``./data.csv`` names the current directory and is kept as typed."""
     monkeypatch.chdir(tmp_path)
     assert cli.resolve_out("./data.csv") == "./data.csv"
     assert cli.resolve_out(".\\data.csv") == ".\\data.csv"

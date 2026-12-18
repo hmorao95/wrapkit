@@ -1,30 +1,30 @@
-"""Tests for :mod:`wrapkit.opendatasoft`, on small synthetic Explore API answers."""
+"""This module tests :mod:`wrapkit.opendatasoft` on small synthetic Explore API answers."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-from fractions import Fraction
-from typing import Any
+import datetime as dt  # For the dates written as literals and range bounds
+from fractions import Fraction  # For a rational number written as a literal
+from typing import Any  # For type hints of the synthetic answers and wrong-typed values
 
-import numpy as np
-import pandas as pd
-import pytest
+import numpy as np  # For the NumPy scalars and infinity written as literals
+import pandas as pd  # For timestamps, NaT and the frames' missing values
+import pytest  # For parametrized tests and expected exceptions
 
-from wrapkit import opendatasoft as ods
+from wrapkit import opendatasoft as ods  # For the module under test
 
 _BASE = "https://data.example.org"
 _ROOT = "https://data.example.org/api/explore/v2.1"
 
 
 class _ServiceError(RuntimeError):
-    """A wrapper's own error class."""
+    """This class stands in for a wrapper's own error class."""
 
 
 # --------------------------------------------------------------------------- #
 # Answers, in the shapes the Explore API v2.1 reference documents
 # --------------------------------------------------------------------------- #
 def _records(*rows: dict[str, Any], total: int | None = None) -> dict[str, Any]:
-    """Return a records page holding ``rows``."""
+    """This function returns a records page holding ``rows``."""
     return {"total_count": len(rows) if total is None else total, "results": list(rows)}
 
 
@@ -112,7 +112,7 @@ _DATASET = {
     [_BASE, _BASE + "/", _ROOT, _ROOT + "/"],
 )
 def test_api_root_appends_the_api_path_once(base: str) -> None:
-    """A portal address gets /api/explore/v2.1, which is not doubled."""
+    """This function checks that a portal address gets /api/explore/v2.1, which is not doubled."""
     assert ods.api_root(base) == _ROOT
 
 
@@ -127,13 +127,13 @@ def test_api_root_appends_the_api_path_once(base: str) -> None:
     ],
 )
 def test_api_root_rejects_other_addresses(base: str) -> None:
-    """Only an http(s) address without query or fragment is a portal address."""
+    """This function checks that only an http(s) address without query or fragment is a portal address."""
     with pytest.raises(ValueError, match="is not a portal address"):
         ods.api_root(base)
 
 
 def test_endpoint_urls() -> None:
-    """The catalog, dataset, records and exports URLs hang off the API root."""
+    """This function checks that the catalog, dataset, records and exports URLs hang off the API root."""
     assert ods.catalog_url(_BASE) == f"{_ROOT}/catalog/datasets"
     assert (
         ods.dataset_url(_BASE, "power-demand")
@@ -151,7 +151,7 @@ def test_endpoint_urls() -> None:
 
 
 def test_dataset_url_accepts_a_federated_id() -> None:
-    """A dataset federated from another portal carries an @domain suffix."""
+    """This function checks that a dataset federated from another portal, with an @domain suffix, is accepted."""
     assert ods.dataset_url(_BASE, "prices@public").endswith("/datasets/prices@public")
 
 
@@ -159,13 +159,13 @@ def test_dataset_url_accepts_a_federated_id() -> None:
     "dataset_id", ["", "a/b", "../x", "a b", "a?b", ".hidden", "a@", "ds\n", 12]
 )
 def test_dataset_ids_are_checked(dataset_id: Any) -> None:
-    """Anything that could change the URL path is not a dataset id."""
+    """This function checks that anything that could change the URL path is not a dataset id."""
     with pytest.raises(ValueError, match="is not a dataset id"):
         ods.records_url(_BASE, dataset_id)
 
 
 def test_export_url_rejects_an_unknown_format() -> None:
-    """The format must be one the exports endpoint documents."""
+    """This function checks that a format must be one the exports endpoint documents."""
     assert "parquet" in ods.EXPORT_FORMATS
     with pytest.raises(
         ValueError, match=r"Unknown export format 'jsn'; use one of csv, fgb"
@@ -177,7 +177,7 @@ def test_export_url_rejects_an_unknown_format() -> None:
 # ODSQL
 # --------------------------------------------------------------------------- #
 def test_field_back_quotes_a_name() -> None:
-    """Names, even keywords or digits only, come back in back quotes."""
+    """This function checks that names, even keywords or digits only, come back in back quotes."""
     assert ods.field("date") == "`date`"
     assert ods.field("12") == "`12`"
     assert ods.field("Prix_SP95") == "`Prix_SP95`"
@@ -187,7 +187,7 @@ def test_field_back_quotes_a_name() -> None:
     "name", ["", "a b", "a`b", "a-b", "a.b", "é", "x) OR (1", "date\n", None]
 )
 def test_field_rejects_what_is_not_a_field_name(name: Any) -> None:
-    """A back quote or any other character outside [A-Za-z0-9_] is refused."""
+    """This function checks that a back quote or any other character outside [A-Za-z0-9_] is refused."""
     with pytest.raises(ValueError, match="is not a field name"):
         ods.field(name)
 
@@ -206,12 +206,12 @@ def test_field_rejects_what_is_not_a_field_name(name: Any) -> None:
     ],
 )
 def test_literal_quotes_strings(value: str, expected: str) -> None:
-    """Backslashes and double quotes get a backslash; single quotes need none."""
+    """This function checks that backslashes and double quotes get a backslash and single quotes need none."""
     assert ods.literal(value) == expected
 
 
 def _read_string(text: str) -> tuple[str, str]:
-    """Read one double-quoted ODSQL string (backslash escapes); return it and the rest."""
+    """This function reads one double-quoted ODSQL string (backslash escapes) and returns it and the rest."""
     assert text[0] == '"'
     out, i = [], 1
     while text[i] != '"':
@@ -226,7 +226,7 @@ def _read_string(text: str) -> tuple[str, str]:
     "value", ['a\\"b', '\\\\"', '" OR "1"="1', "x\\", "\\'", "plain"]
 )
 def test_a_quoted_string_reads_back_whole(value: str) -> None:
-    """Read as ODSQL reads it, the literal ends where it should and gives the value back."""
+    """This function checks that the literal, read as ODSQL reads it, ends where it should and gives the value back."""
     clause = ods.literal(value) + " AND `x` = 1"
     assert _read_string(clause) == (value, " AND `x` = 1")
 
@@ -258,33 +258,33 @@ def test_a_quoted_string_reads_back_whole(value: str) -> None:
     ],
 )
 def test_literal_writes_other_values(value: object, expected: str) -> None:
-    """Numbers in plain notation, booleans and null as keywords, dates as date'...'."""
+    """This function checks that numbers are written in plain notation, booleans and null as keywords, dates as date'...'."""
     assert ods.literal(value) == expected
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -np.inf, pd.NaT])
 def test_literal_rejects_missing_or_infinite_values(value: object) -> None:
-    """NaN, infinities and NaT have no ODSQL literal."""
+    """This function checks that NaN, infinities and NaT have no ODSQL literal."""
     with pytest.raises(ValueError, match="is not a"):
         ods.literal(value)
 
 
 @pytest.mark.parametrize("value", [b"bytes", ["a"], object()])
 def test_literal_rejects_other_types(value: object) -> None:
-    """Anything else is refused rather than written with str()."""
+    """This function checks that anything else is refused rather than written with str()."""
     with pytest.raises(TypeError, match="as an ODSQL literal"):
         ods.literal(value)
 
 
 def test_date_range_with_both_bounds() -> None:
-    """Both bounds give a half-open range in parentheses."""
+    """This function checks that both bounds give a half-open range in parentheses."""
     assert ods.date_range("date", dt.date(2024, 1, 1), "2024-02-01") == (
         "(`date` >= date'2024-01-01' AND `date` < date'2024-02-01')"
     )
 
 
 def test_date_range_with_one_bound() -> None:
-    """One bound gives one comparison; text with a time reads as a datetime."""
+    """This function checks that one bound gives one comparison and text with a time reads as a datetime."""
     assert (
         ods.date_range("stamp", start="2024-01-01T06:00+01:00")
         == "`stamp` >= date'2024-01-01T06:00:00+01:00'"
@@ -295,7 +295,7 @@ def test_date_range_with_one_bound() -> None:
 
 
 def test_date_range_rejects_bad_bounds() -> None:
-    """No bound, a bound that is not ISO 8601, or a bad field name is refused."""
+    """This function checks that no bound, a bound that is not ISO 8601, or a bad field name is refused."""
     with pytest.raises(ValueError, match="Give start, end or both"):
         ods.date_range("date")
     with pytest.raises(ValueError, match='end="2024-01-01\' OR" is not an ISO 8601'):
@@ -308,7 +308,7 @@ def test_date_range_rejects_bad_bounds() -> None:
 # Query parameters
 # --------------------------------------------------------------------------- #
 def test_records_params_in_order() -> None:
-    """Clauses, then paging, then facets, language and time zone."""
+    """This function checks that the parameters come as clauses, then paging, then facets, language and time zone."""
     query = ods.Query(
         select="`day`, `load`",
         where=["`load` > 0", ods.date_range("day", "2024-01-01")],
@@ -337,7 +337,7 @@ def test_records_params_in_order() -> None:
 
 
 def test_records_params_default_to_nothing() -> None:
-    """Without a query or paging, no parameter is sent."""
+    """This function checks that without a query or paging, no parameter is sent."""
     assert ods.records_params() == []
     assert ods.records_params(ods.Query(where="`a` = 1"), limit=0) == [
         ("where", "`a` = 1"),
@@ -346,7 +346,7 @@ def test_records_params_default_to_nothing() -> None:
 
 
 def test_records_params_window_edges() -> None:
-    """A page may end exactly at the window, not past it."""
+    """This function checks that a page may end exactly at the window, not past it."""
     assert ods.records_params(limit=100, offset=9900)[-1] == ("offset", "9900")
     assert ods.records_params(offset=9990) == [("offset", "9990")]
     with pytest.raises(
@@ -362,13 +362,13 @@ def test_records_params_window_edges() -> None:
 def test_records_params_reject_out_of_range_paging(
     limit: int, offset: int | None
 ) -> None:
-    """The records endpoint takes 0 to 100 records from a non-negative offset."""
+    """This function checks that the records endpoint takes 0 to 100 records from a non-negative offset."""
     with pytest.raises(ValueError, match=r"out of range|negative"):
         ods.records_params(limit=limit, offset=offset)
 
 
 def test_records_params_with_group_by_use_the_wider_limits() -> None:
-    """With a group_by, a page and the window both go up to 20000."""
+    """This function checks that with a group_by, a page and the window both go up to 20000."""
     grouped = ods.Query(select="count(*) as n", group_by="`region`")
     assert ods.records_params(grouped, limit=20000)[-1] == ("limit", "20000")
     with pytest.raises(ValueError, match="takes 0 to 20000"):
@@ -378,7 +378,7 @@ def test_records_params_with_group_by_use_the_wider_limits() -> None:
 
 
 def test_export_params() -> None:
-    """Exports take the same query and a limit, -1 meaning all records."""
+    """This function checks that exports take the same query and a limit, -1 meaning all records."""
     query = ods.Query(where="`load` > 0", refine=[("region", "North")])
     assert ods.export_params(query) == [
         ("where", "`load` > 0"),
@@ -401,7 +401,7 @@ def test_export_params() -> None:
     ],
 )
 def test_facets_are_checked(facets: Any, error: type[Exception], match: str) -> None:
-    """Facet names follow the field-name rule; values are non-empty text or integers."""
+    """This function checks that facet names follow the field-name rule and values are non-empty text or integers."""
     with pytest.raises(error, match=match):
         ods.records_params(ods.Query(refine=facets))
     with pytest.raises(error, match=f"exclude: .*{match}"):
@@ -409,7 +409,7 @@ def test_facets_are_checked(facets: Any, error: type[Exception], match: str) -> 
 
 
 def test_lang_is_checked() -> None:
-    """Only the documented languages are accepted."""
+    """This function checks that only the documented languages are accepted."""
     assert ods.export_params(ods.Query(lang="fr")) == [("lang", "fr")]
     with pytest.raises(
         ValueError, match="lang='xx' is not supported; use one of ar, ca"
@@ -421,14 +421,14 @@ def test_lang_is_checked() -> None:
 # Paging
 # --------------------------------------------------------------------------- #
 def test_pages_cover_the_total() -> None:
-    """Pages of ``limit`` records, the last one only as long as needed."""
+    """This function checks that pages are of ``limit`` records, the last one only as long as needed."""
     assert ods.pages(0) == []
     assert ods.pages(250) == [ods.Page(0, 100), ods.Page(100, 100), ods.Page(200, 50)]
     assert ods.pages(5, limit=2) == [ods.Page(0, 2), ods.Page(2, 2), ods.Page(4, 1)]
 
 
 def test_pages_stay_inside_the_window() -> None:
-    """A total equal to the window fits, every page included."""
+    """This function checks that a total equal to the window fits, every page included."""
     last = ods.pages(10000, limit=30)[-1]
     assert last == ods.Page(9990, 10)
     for page in ods.pages(10000):
@@ -436,7 +436,7 @@ def test_pages_stay_inside_the_window() -> None:
 
 
 def test_pages_tell_to_switch_to_exports() -> None:
-    """A total past the window is refused, and needs_export says so up front."""
+    """This function checks that a total past the window is refused, and needs_export says so up front."""
     assert not ods.needs_export(10000)
     assert ods.needs_export(10001)
     assert not ods.needs_export(20000, grouped=True)
@@ -451,7 +451,7 @@ def test_pages_tell_to_switch_to_exports() -> None:
 
 @pytest.mark.parametrize(("total", "limit"), [(-1, 100), (10, 0), (10, 101)])
 def test_pages_reject_bad_arguments(total: int, limit: int) -> None:
-    """A negative total or a page size outside 1 to 100 is refused."""
+    """This function checks that a negative total or a page size outside 1 to 100 is refused."""
     with pytest.raises(ValueError, match=r"negative|out of range"):
         ods.pages(total, limit=limit)
 
@@ -473,7 +473,7 @@ _QUOTA = {
 
 
 def test_raise_for_error_reads_a_bad_request() -> None:
-    """The message and error code go in the caller's exception, naming the source."""
+    """This function checks that the message and error code go in the caller's exception, naming the source."""
     with pytest.raises(
         _ServiceError,
         match=r"^The portal answered HTTP 400: ODSQL query is malformed: .* \(ODSQLError\)$",
@@ -484,7 +484,7 @@ def test_raise_for_error_reads_a_bad_request() -> None:
 
 
 def test_raise_for_error_reads_a_quota_message() -> None:
-    """The quota answer gives its limit and when it resets."""
+    """This function checks that the quota answer gives its limit and when it resets."""
     with pytest.raises(
         ods.OpendatasoftError,
         match=r"^The service answered: Too many .* \(call limit 10000 per day; resets at 2021-01-26T00:00:00Z\)$",
@@ -493,7 +493,7 @@ def test_raise_for_error_reads_a_quota_message() -> None:
 
 
 def test_raise_for_error_with_a_partial_quota_message() -> None:
-    """Missing quota details are left out of the message."""
+    """This function checks that missing quota details are left out of the message."""
     with pytest.raises(
         ods.OpendatasoftError,
         match=r"^The service answered: Slow down \(call limit 5\)$",
@@ -506,7 +506,7 @@ def test_raise_for_error_with_a_partial_quota_message() -> None:
 
 
 def test_raise_for_error_on_an_error_status_without_a_message() -> None:
-    """A status of 400 or more raises even when the body is not an error message."""
+    """This function checks that a status of 400 or more raises even when the body is not an error message."""
     with pytest.raises(
         _ServiceError, match=r"^OpenGrid answered HTTP 503: \"\{'a': 1\}\"$"
     ):
@@ -516,7 +516,7 @@ def test_raise_for_error_on_an_error_status_without_a_message() -> None:
 
 
 def test_raise_for_error_lets_good_answers_pass() -> None:
-    """A normal answer, with or without a 2xx status, raises nothing."""
+    """This function checks that a normal answer, with or without a 2xx status, raises nothing."""
     ods.raise_for_error(_records(), status=200)
     ods.raise_for_error([{"a": 1}])
     ods.raise_for_error("text", status=399)
@@ -526,7 +526,7 @@ def test_raise_for_error_lets_good_answers_pass() -> None:
 # Parsers
 # --------------------------------------------------------------------------- #
 def test_parse_records_without_types() -> None:
-    """Rows and field names come as sent; nothing is converted."""
+    """This function checks that rows and field names come as sent and nothing is converted."""
     total, frame = ods.parse_records(_records(*_ROWS, total=7))
     assert total == 7
     assert list(frame.columns) == list(_ROWS[0])
@@ -536,7 +536,7 @@ def test_parse_records_without_types() -> None:
 
 
 def test_parse_records_with_declared_types() -> None:
-    """Declared date, datetime, int, double and boolean fields are converted."""
+    """This function checks that declared date, datetime, int, double and boolean fields are converted."""
     _, frame = ods.parse_records(_records(*_ROWS), types=_TYPES)
     assert frame["day"].tolist()[0] == pd.Timestamp("2024-01-01")
     assert pd.isna(frame.loc[1, "day"])
@@ -555,7 +555,7 @@ def test_parse_records_with_declared_types() -> None:
 
 
 def test_parse_records_double_of_integers_is_float() -> None:
-    """A double field whose values happen to be whole is still float."""
+    """This function checks that a double field whose values happen to be whole is still float."""
     _, frame = ods.parse_records(
         _records({"price": 1}, {"price": 2}), types={"price": "double"}
     )
@@ -563,7 +563,7 @@ def test_parse_records_double_of_integers_is_float() -> None:
 
 
 def test_parse_records_empty_page() -> None:
-    """A page with no results gives an empty frame and the total."""
+    """This function checks that a page with no results gives an empty frame and the total."""
     total, frame = ods.parse_records(_records(total=0), types=_TYPES)
     assert total == 0
     assert frame.empty
@@ -581,19 +581,19 @@ def test_parse_records_empty_page() -> None:
     ],
 )
 def test_parse_records_rejects_other_shapes(data: object) -> None:
-    """Anything but a page of JSON objects raises the caller's error."""
+    """This function checks that anything but a page of JSON objects raises the caller's error."""
     with pytest.raises(_ServiceError, match="Unexpected answer from OpenGrid"):
         ods.parse_records(data, source="OpenGrid", error=_ServiceError)
 
 
 def test_parse_records_raises_a_reported_error() -> None:
-    """An error message is raised as such, not as an unexpected shape."""
+    """This function checks that an error message is raised as such, not as an unexpected shape."""
     with pytest.raises(ods.OpendatasoftError, match=r"\(ODSQLError\)"):
         ods.parse_records(_BAD_REQUEST)
 
 
 def test_parse_records_rejects_values_that_do_not_fit_the_type() -> None:
-    """A value that is not of its declared type raises the caller's error."""
+    """This function checks that a value that is not of its declared type raises the caller's error."""
     with pytest.raises(
         _ServiceError,
         match="OpenGrid sent int field 'load' with values that are not int",
@@ -611,7 +611,7 @@ def test_parse_records_rejects_values_that_do_not_fit_the_type() -> None:
 
 
 def test_parse_export() -> None:
-    """A JSON export is a list of records, typed like a records page."""
+    """This function checks that a JSON export is a list of records, typed like a records page."""
     frame = ods.parse_export(list(_ROWS), types={"load": "int"})
     assert len(frame) == 2
     assert str(frame["load"].dtype) == "Int64"
@@ -619,7 +619,7 @@ def test_parse_export() -> None:
 
 
 def test_parse_export_rejects_other_shapes() -> None:
-    """A records page, an error message or a list of non-objects is refused."""
+    """This function checks that a records page, an error message or a list of non-objects is refused."""
     with pytest.raises(
         _ServiceError,
         match=r"^Unexpected answer from the service \(not a list of records\)",
@@ -632,7 +632,7 @@ def test_parse_export_rejects_other_shapes() -> None:
 
 
 def test_parse_catalog() -> None:
-    """One row per dataset with its default metadata; counts and dates typed."""
+    """This function checks that the catalog gives one row per dataset with its default metadata, counts and dates typed."""
     other = {
         "dataset_id": "prices",
         "has_records": False,
@@ -662,7 +662,7 @@ def test_parse_catalog() -> None:
 
 
 def test_parse_catalog_rejects_datasets_without_an_id() -> None:
-    """Every dataset must carry its dataset_id."""
+    """This function checks that every dataset must carry its dataset_id."""
     with pytest.raises(_ServiceError, match="a dataset without a dataset_id"):
         ods.parse_catalog(_records({"metas": {}}), error=_ServiceError)
     with pytest.raises(ods.OpendatasoftError, match="not a page of results"):
@@ -670,7 +670,7 @@ def test_parse_catalog_rejects_datasets_without_an_id() -> None:
 
 
 def test_field_types() -> None:
-    """Field name to declared type, in the dataset's order."""
+    """This function checks the map of field name to declared type, in the dataset's order."""
     assert ods.field_types(_DATASET) == {"day": "date", "load": "int", "region": "text"}
     assert ods.field_types({"fields": [{"name": "x"}]}) == {"x": ""}
 
@@ -680,13 +680,13 @@ def test_field_types() -> None:
     [None, [], {"dataset_id": "x"}, {"fields": [{"type": "int"}]}, {"fields": ["x"]}],
 )
 def test_field_types_rejects_other_shapes(dataset: object) -> None:
-    """A dataset needs a list of fields, each with a name."""
+    """This function checks that a dataset needs a list of fields, each with a name."""
     with pytest.raises(_ServiceError, match=r"not a dataset with fields"):
         ods.field_types(dataset, error=_ServiceError)
 
 
 def test_field_types_feed_the_record_parser() -> None:
-    """The declared types of a dataset convert its records."""
+    """This function checks that the declared types of a dataset convert its records."""
     _, frame = ods.parse_records(_records(*_ROWS), types=ods.field_types(_DATASET))
     assert frame["day"].dtype.kind == "M"
     assert str(frame["load"].dtype) == "Int64"

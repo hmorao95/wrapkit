@@ -1,5 +1,5 @@
 """
-Requests to SDMX REST services that run on the .Stat Suite NSI web service.
+This module builds requests to SDMX REST services that run on the .Stat Suite NSI web service.
 
 The OECD Data Explorer, the ABS Data API, Istat and other statistics offices
 publish their data through the .Stat Suite's NSI web service. Their wrappers
@@ -24,30 +24,30 @@ unless the caller passes its own exception class (``error=OECDError``), and
 their messages name the service (``source="the OECD"``).
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import html
-import json
-import numbers
-import operator
-import re
-from typing import TYPE_CHECKING, Any
+import datetime as dt  # For the updatedAfter timestamps
+import html  # For unescaping the title of an HTML error page
+import json  # For reading JSON error answers
+import numbers  # For checking that a count is an integer
+import operator  # For picking the constraint with the latest start
+import re  # For the id, URL and error-page patterns
+from typing import TYPE_CHECKING, Any  # For type hints
 
-import pandas as pd
+import pandas as pd  # For the validity times of constraints
 
 from wrapkit.sdmx import (
-    FlowRef,
-    SDMXError,
-    key_text,
-    parse_flow,
-    parse_period,
-    period_after,
-    period_bound,
+    FlowRef,  # For dataflow references
+    SDMXError,  # For the default error class
+    key_text,  # For checking series keys
+    parse_flow,  # For parsing dataflow arguments
+    parse_period,  # For the first day of the start period
+    period_after,  # For the day after the end period
+    period_bound,  # For checking the start and end periods
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping, Sequence  # For type hints
 
 __all__ = [
     "CSV_V1",
@@ -165,7 +165,7 @@ _TOO_LARGE_HINT = (
 # --------------------------------------------------------------------------- #
 def _base(base: str) -> str:
     """
-    Check a base REST URL and drop its trailing slash.
+    This function checks a base REST URL and drops its trailing slash.
 
     Args:
         base (str): Such as ``https://example.org/rest``.
@@ -185,7 +185,7 @@ def _base(base: str) -> str:
 
 def _flow(flow: FlowRef | str) -> FlowRef:
     """
-    Turn a dataflow argument into a checked reference.
+    This function turns a dataflow argument into a checked reference.
 
     Args:
         flow (FlowRef | str): A reference, or its text (``AGENCY,ID``).
@@ -198,7 +198,7 @@ def _flow(flow: FlowRef | str) -> FlowRef:
 
 def _flow_ref(flow: FlowRef) -> str:
     """
-    Write a dataflow reference for a data or availability path.
+    This function writes a dataflow reference for a data or availability path.
 
     Args:
         flow (FlowRef): The dataflow.
@@ -212,7 +212,7 @@ def _flow_ref(flow: FlowRef) -> str:
 
 def data_url(base: str, flow: FlowRef | str, key: str = "all") -> str:
     """
-    Build the URL of a data query.
+    This function builds the URL of a data query.
 
     Args:
         base (str): The service's base REST URL.
@@ -231,7 +231,7 @@ def data_url(base: str, flow: FlowRef | str, key: str = "all") -> str:
 
 def structure_url(base: str, flow: FlowRef | str, *, resource: str = "dataflow") -> str:
     """
-    Build the URL of a structure query for one artefact (a dataflow by default).
+    This function builds the URL of a structure query for one artefact (a dataflow by default).
 
     Pair it with :func:`structure_params` (``references=all`` brings the data
     structure, concepts, code lists and actual constraints in one answer).
@@ -258,7 +258,7 @@ def structure_url(base: str, flow: FlowRef | str, *, resource: str = "dataflow")
 
 def dataflows_url(base: str, agency: str | None = None) -> str:
     """
-    Build the URL of the dataflow list (pair it with ``detail=allstubs``).
+    This function builds the URL of the dataflow list (pair it with ``detail=allstubs``).
 
     Args:
         base (str): The service's base REST URL.
@@ -282,7 +282,7 @@ def availability_url(
     base: str, flow: FlowRef | str, key: str = "all", component: str = "all"
 ) -> str:
     """
-    Build the URL of an ``availableconstraint`` query.
+    This function builds the URL of an ``availableconstraint`` query.
 
     The answer is an "actual" content constraint computed for the key: each
     dimension's codes that have data, the period range and (at the NSI web
@@ -321,7 +321,7 @@ def availability_url(
 # --------------------------------------------------------------------------- #
 def _choice(value: str, allowed: frozenset[str], name: str) -> str:
     """
-    Check that a parameter is one of its allowed values.
+    This function checks that a parameter is one of its allowed values.
 
     Args:
         value (str): The value.
@@ -344,7 +344,7 @@ def _choice(value: str, allowed: frozenset[str], name: str) -> str:
 
 def _count(value: object, name: str) -> str | None:
     """
-    Check an observation count.
+    This function checks an observation count.
 
     Args:
         value (object): The count, or ``None``.
@@ -366,7 +366,7 @@ def _count(value: object, name: str) -> str | None:
 
 def _updated_after(value: str | dt.datetime | None) -> str | None:
     """
-    Check an ``updatedAfter`` time and write it in UTC.
+    This function checks an ``updatedAfter`` time and writes it in UTC.
 
     The service reads a time without a zone in its own local time, so one is
     required. Writing it in UTC (``...Z``) leaves no ``+`` to encode.
@@ -404,7 +404,7 @@ def _period_params(
     start: str | dt.date | None, end: str | dt.date | None
 ) -> list[tuple[str, str]]:
     """
-    Check a period range and return its ``startPeriod``/``endPeriod``.
+    This function checks a period range and returns its ``startPeriod``/``endPeriod``.
 
     Args:
         start (str | dt.date | None): Inclusive first period.
@@ -438,7 +438,7 @@ def data_params(  # ruff: ignore[too-many-arguments] - one keyword per data quer
     include_history: bool | None = None,
 ) -> list[tuple[str, str]]:
     """
-    Build and check the query parameters of a data query.
+    This function builds and checks the query parameters of a data query.
 
     Only the arguments given become parameters, in the order of this
     signature.
@@ -503,7 +503,7 @@ def structure_params(
     *, references: str | None = "all", detail: str | None = None
 ) -> list[tuple[str, str]]:
     """
-    Build and check the query parameters of a structure query.
+    This function builds and checks the query parameters of a structure query.
 
     Args:
         references (str | None): The artefacts to bring along: ``none``,
@@ -534,7 +534,7 @@ def availability_params(
     end: str | dt.date | None = None,
 ) -> list[tuple[str, str]]:
     """
-    Build and check the query parameters of an ``availableconstraint`` query.
+    This function builds and checks the query parameters of an ``availableconstraint`` query.
 
     Args:
         mode (str | None): ``exact`` (the codes the key itself returns, the
@@ -563,7 +563,7 @@ def availability_params(
 # --------------------------------------------------------------------------- #
 def _decode(body: str | bytes) -> str:
     """
-    Decode an answer's body and drop a byte-order mark.
+    This function decodes an answer's body and drops a byte-order mark.
 
     Args:
         body (str | bytes): The body.
@@ -578,7 +578,7 @@ def _decode(body: str | bytes) -> str:
 
 def no_data(status: int, body: str | bytes) -> bool:
     """
-    Tell whether an answer means "the query matched nothing".
+    This function tells whether an answer means "the query matched nothing".
 
     The NSI web service answers a data query without observations with a
     404 whose plain-text body is ``NoRecordsFound``. A 404 for an unknown
@@ -596,7 +596,7 @@ def no_data(status: int, body: str | bytes) -> bool:
 
 def too_large(status: int) -> bool:
     """
-    Tell whether an answer means "the query is too large".
+    This function tells whether an answer means "the query is too large".
 
     The NSI web service (or its server) answers 413 when a query would
     return too much, and some services also for ``firstNObservations`` or
@@ -613,7 +613,7 @@ def too_large(status: int) -> bool:
 
 def error_text(body: str | bytes, reason: str = "") -> str:
     """
-    Extract a short, one-line message from an error answer.
+    This function extracts a short, one-line message from an error answer.
 
     The NSI web service writes errors as plain text (``Could not find
     Dataflow and/or DSD related with this data request``); gateways in front
@@ -653,7 +653,7 @@ def answer_text(
     error: type[Exception] = SDMXError,
 ) -> str:
     """
-    Return an answer's text, or raise a clear error for an error status.
+    This function returns an answer's text, or raises a clear error for an error status.
 
     Args:
         status (int): The HTTP status.
@@ -685,7 +685,7 @@ def answer_text(
 
 def _capital(text: str) -> str:
     """
-    Capitalise the first letter of a source name for the start of a sentence.
+    This function capitalises a source name's first letter to start a sentence.
 
     Args:
         text (str): Such as ``"the OECD"``.
@@ -698,7 +698,7 @@ def _capital(text: str) -> str:
 
 def _utc(value: object) -> pd.Timestamp | None:
     """
-    Parse a constraint's ``validFrom``/``validTo``.
+    This function parses a constraint's ``validFrom``/``validTo``.
 
     Args:
         value (object): Such as ``2026-11-09T11:29:45Z``, or ``None``.
@@ -720,7 +720,7 @@ def current_constraint_json(
     data: Mapping[str, Any], *, now: pd.Timestamp | None = None
 ) -> Mapping[str, Any] | None:
     """
-    Pick the "actual" content constraint in force in an SDMX-JSON message.
+    This function picks the "actual" content constraint in force in an SDMX-JSON message.
 
     The NSI web service keeps two actual constraints per dataflow
     (``CR_A_<ID>`` and ``CR_B_<ID>``), one per release slot, each with a

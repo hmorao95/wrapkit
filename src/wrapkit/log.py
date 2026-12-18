@@ -1,5 +1,5 @@
 """
-Logging for the wrappers: a quiet library logger, CLI handlers, secret redaction.
+This module sets up logging for the wrappers: a quiet library logger, CLI handlers, secret redaction.
 
 A wrapper, as a library, only emits records on its package logger
 (:func:`package_logger`); nothing is printed until an application or the
@@ -21,15 +21,15 @@ themselves, so a record from a child logger (``<package>.client``) reaches the
 console and the log file masked too.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import logging
-import re
-import sys
-from typing import TYPE_CHECKING
+import logging  # For loggers, filters, handlers and formatters
+import re  # For the pattern that masks secret query parameters
+import sys  # For the console handler's stream (stderr)
+from typing import TYPE_CHECKING  # For the type-only imports below
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Sequence  # For parameter type hints
 
 __all__ = [
     "CLI_HANDLER_FLAG",
@@ -78,7 +78,7 @@ _TRACEBACKS = logging.Formatter()
 
 def package_logger(name: str) -> logging.Logger:
     """
-    Return a package's logger, silent until someone attaches a handler.
+    This function returns a package's logger, silent until someone attaches a handler.
 
     Adds a :class:`logging.NullHandler` once, so the library never prints on its
     own and never triggers the "no handlers" fallback.
@@ -97,7 +97,7 @@ def package_logger(name: str) -> logging.Logger:
 
 class RedactFilter(logging.Filter):
     """
-    Remove secrets from log records.
+    This class removes secrets from log records.
 
     Each record's message is rewritten with ``***`` in place of the value of
     any of the given query parameters (``api_key=<value>``) and of every
@@ -111,7 +111,7 @@ class RedactFilter(logging.Filter):
 
     def __init__(self, params: Iterable[str] = ()) -> None:
         """
-        Build a filter that masks the given query parameters.
+        This method builds a filter that masks the given query parameters.
 
         Args:
             params (Iterable[str]): Query-parameter names whose values are
@@ -130,7 +130,7 @@ class RedactFilter(logging.Filter):
 
     def register(self, secret: str | None) -> None:
         """
-        Mask ``secret`` wherever it appears in a record.
+        This method masks ``secret`` wherever it appears in a record.
 
         Args:
             secret (str | None): The secret; ``None`` or a value shorter than
@@ -141,7 +141,7 @@ class RedactFilter(logging.Filter):
 
     def redact(self, text: str) -> str:
         """
-        Return ``text`` with every secret masked.
+        This method returns ``text`` with every secret masked.
 
         Also useful outside logging, for example on an exception message that
         quotes the request URL.
@@ -162,7 +162,7 @@ class RedactFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         """
-        Redact secrets from a record's message, traceback and stack.
+        This method redacts secrets from a record's message, traceback and stack.
 
         Args:
             record (logging.LogRecord): The record about to be emitted.
@@ -190,7 +190,7 @@ class RedactFilter(logging.Filter):
 
     def install(self, *loggers: str) -> RedactFilter:
         """
-        Attach this filter to the HTTP loggers and to the named loggers.
+        This method attaches this filter to the HTTP loggers and to the named loggers.
 
         Args:
             *loggers (str): Further logger names, normally the package logger,
@@ -209,7 +209,7 @@ class RedactFilter(logging.Filter):
 
 class _HandlerRedaction(logging.Filter):
     """
-    Apply a logger's :class:`RedactFilter` instances on a handler.
+    This class applies a logger's :class:`RedactFilter` instances on a handler.
 
     A logger's filters do not run on records its child loggers pass up, but a
     handler's filters run on every record it emits. Attached to the handlers
@@ -221,7 +221,7 @@ class _HandlerRedaction(logging.Filter):
 
     def __init__(self, logger: logging.Logger) -> None:
         """
-        Remember whose filters to apply.
+        This method remembers whose filters to apply.
 
         Args:
             logger (logging.Logger): The logger the handler is attached to.
@@ -231,7 +231,7 @@ class _HandlerRedaction(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         """
-        Redact the record with each of the logger's redaction filters.
+        This method redacts the record with each of the logger's redaction filters.
 
         Args:
             record (logging.LogRecord): The record about to be emitted.
@@ -247,7 +247,7 @@ class _HandlerRedaction(logging.Filter):
 
 def loggable(params: Sequence[tuple[str, str]], hidden: Iterable[str]) -> str:
     """
-    Render request parameters for a log line, leaving secret ones out.
+    This function renders request parameters for a log line, leaving secret ones out.
 
     Args:
         params (Sequence[tuple[str, str]]): Request parameters as (name, value)
@@ -263,7 +263,7 @@ def loggable(params: Sequence[tuple[str, str]], hidden: Iterable[str]) -> str:
 
 class PlainFormatter(logging.Formatter):
     """
-    A file formatter that always renders tracebacks without color.
+    This class is a file formatter that always renders tracebacks without color.
 
     ``logging`` caches a record's formatted traceback in ``exc_text`` for the
     next handler. The colored console formatter (on Python 3.13+) renders it
@@ -275,7 +275,7 @@ class PlainFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         """
-        Format a record, re-rendering any traceback as plain text.
+        This method formats a record, re-rendering any traceback as plain text.
 
         Args:
             record (logging.LogRecord): The record to format.
@@ -300,7 +300,7 @@ def configure_logging(
     flag: str = CLI_HANDLER_FLAG,
 ) -> None:
     """
-    Attach a CLI's console (and optional file) handlers to a package logger.
+    This function attaches a CLI's console (and optional file) handlers to a package logger.
 
     Only a command line calls this; libraries never configure logging. The
     console handler writes colored records to stderr, so stdout keeps only the
@@ -325,7 +325,7 @@ def configure_logging(
         ValueError: If ``level`` is not one of the accepted names.
     """
     # Imported lazily: only a CLI needs colored output.
-    import colorlog
+    import colorlog  # For the colored console handler and formatter
 
     name = str(level).upper()
     if name not in LOG_LEVELS:

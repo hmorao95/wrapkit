@@ -1,19 +1,19 @@
-"""Tests for :mod:`wrapkit.ckan`, on small synthetic CKAN answers."""
+"""This module tests :mod:`wrapkit.ckan` on small synthetic CKAN answers."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import json
-from typing import Any
+import datetime as dt  # For the date and time values given to sql_literal
+import json  # For decoding the filters sent to the datastore
+from typing import Any  # For type hints of the synthetic answers and wrong-typed values
 
-import pandas as pd
-import pytest
+import pandas as pd  # For the timestamps and missing values in the frames
+import pytest  # For parametrized tests and expected exceptions
 
-from wrapkit import ckan
+from wrapkit import ckan  # For the module under test
 
 
 class _PortalError(RuntimeError):
-    """A wrapper's own error class."""
+    """This class stands in for a wrapper's own error class."""
 
 
 # Arguments of the wrong type, as a command line or a broken portal passes them
@@ -28,7 +28,7 @@ _NOT_PACKAGES: Any = ["alpha"]
 # Actions and the response envelope
 # --------------------------------------------------------------------------- #
 def test_action_url_joins_base_version_and_action() -> None:
-    """The URL is ``{base}/api/3/action/{action}``, with any trailing slash dropped."""
+    """This function checks that the URL is ``{base}/api/3/action/{action}``, with any trailing slash dropped."""
     assert (
         ckan.action_url("https://ckan.example.org/", "package_show")
         == "https://ckan.example.org/api/3/action/package_show"
@@ -40,7 +40,7 @@ def test_action_url_joins_base_version_and_action() -> None:
 
 
 def test_action_url_without_version() -> None:
-    """``version=None`` gives the unversioned path some portals answer on."""
+    """This function checks that ``version=None`` gives the unversioned path some portals answer on."""
     assert (
         ckan.action_url("https://example.org", "datastore_search", version=None)
         == "https://example.org/api/action/datastore_search"
@@ -51,19 +51,19 @@ def test_action_url_without_version() -> None:
     "action", ["", "Package_show", "package_show?id=x", "../x", "a b", "package_show\n"]
 )
 def test_action_url_rejects_non_actions(action: str) -> None:
-    """Anything but a lower-case action name is refused."""
+    """This function checks that anything but a lower-case action name is refused."""
     with pytest.raises(ValueError, match="not a CKAN action name"):
         ckan.action_url("https://example.org", action)
 
 
 def test_unwrap_returns_the_result() -> None:
-    """A successful answer gives its ``result``, whatever its type."""
+    """This function checks that a successful answer gives its ``result``, whatever its type."""
     assert ckan.unwrap({"help": "...", "success": True, "result": {"a": 1}}) == {"a": 1}
     assert ckan.unwrap({"success": True, "result": ["x", "y"]}) == ["x", "y"]
 
 
 def test_unwrap_raises_a_not_found_error() -> None:
-    """The error's type and message reach the exception, naming the portal."""
+    """This function checks that the error's type and message reach the exception, naming the portal."""
     payload = {
         "success": False,
         "error": {"__type": "Not Found Error", "message": "Not found: Resource"},
@@ -76,7 +76,7 @@ def test_unwrap_raises_a_not_found_error() -> None:
 
 
 def test_unwrap_lists_field_errors() -> None:
-    """A validation error lists each field's messages."""
+    """This function checks that a validation error lists each field's messages."""
     payload = {
         "success": False,
         "error": {
@@ -94,7 +94,7 @@ def test_unwrap_lists_field_errors() -> None:
 
 
 def test_unwrap_renders_nested_sql_errors() -> None:
-    """``datastore_search_sql`` errors nest the database's message in ``info``."""
+    """This function checks the rendering of ``datastore_search_sql`` errors, which nest the database's message in ``info``."""
     payload = {
         "success": False,
         "error": {
@@ -121,14 +121,14 @@ def test_unwrap_renders_nested_sql_errors() -> None:
     ],
 )
 def test_unwrap_other_error_shapes(error: object, text: str) -> None:
-    """An error that is missing, text, a list or bare still makes a message."""
+    """This function checks that an error that is missing, text, a list or bare still makes a message."""
     with pytest.raises(ckan.CKANError) as info:
         ckan.unwrap({"success": False, "error": error})
     assert str(info.value) == f"Error from the service: {text}"
 
 
 def test_unwrap_cuts_long_messages() -> None:
-    """A huge error message is cut to 500 characters."""
+    """This function checks that a huge error message is cut to 500 characters."""
     payload = {"success": False, "error": {"__type": "X", "message": "m" * 2000}}
     with pytest.raises(ckan.CKANError) as info:
         ckan.unwrap(payload)
@@ -140,13 +140,13 @@ def test_unwrap_cuts_long_messages() -> None:
     [None, [], "Resource not found", {"result": {}}, {"success": "yes", "result": 1}],
 )
 def test_unwrap_rejects_other_answers(payload: object) -> None:
-    """Anything without ``success: true`` is an error."""
+    """This function checks that anything without ``success: true`` is an error."""
     with pytest.raises(_PortalError):
         ckan.unwrap(payload, error=_PortalError)
 
 
 def test_unwrap_needs_a_result() -> None:
-    """A success without a result is not an Action API answer."""
+    """This function checks that a success without a result is not an Action API answer."""
     with pytest.raises(ckan.CKANError, match="success without a result"):
         ckan.unwrap({"success": True})
 
@@ -156,7 +156,7 @@ def test_unwrap_needs_a_result() -> None:
 # --------------------------------------------------------------------------- #
 def _package(name: str, *resources: dict[str, Any]) -> dict[str, Any]:
     """
-    Return a synthetic package, as ``package_show`` sends it.
+    This function returns a synthetic package, as ``package_show`` sends it.
 
     Args:
         name (str): The package name.
@@ -209,7 +209,7 @@ _RES_B = {
 
 
 def test_package_search_params_in_order() -> None:
-    """Only the parameters given are returned, as text."""
+    """This function checks that only the parameters given are returned, as text."""
     assert ckan.package_search_params(
         "wind", fq="organization:grid", rows=50, start=100, sort="name asc"
     ) == [
@@ -223,7 +223,7 @@ def test_package_search_params_in_order() -> None:
 
 
 def test_package_search_params_check_rows() -> None:
-    """``rows`` is held to the portal's maximum and counts must be ints."""
+    """This function checks that ``rows`` is held to the portal's maximum and counts must be ints."""
     assert ckan.package_search_params(rows=ckan.MAX_ROWS) == [("rows", "1000")]
     with pytest.raises(ValueError, match=r"rows=1001 is out of range; use 0 to 1000"):
         ckan.package_search_params(rows=1001)
@@ -235,7 +235,7 @@ def test_package_search_params_check_rows() -> None:
 
 
 def test_packages_frame_keeps_standard_fields() -> None:
-    """One row per package, organization as its name, timestamps in UTC."""
+    """This function checks that the frame has one row per package, organization as its name, timestamps in UTC."""
     frame = ckan.packages_frame([_package("alpha", _RES_A), _package("beta")])
     assert list(frame.columns) == [
         "id",
@@ -258,7 +258,7 @@ def test_packages_frame_keeps_standard_fields() -> None:
 
 
 def test_packages_frame_missing_fields_and_no_packages() -> None:
-    """A field a package lacks is missing; no packages give the bare columns."""
+    """This function checks that a field a package lacks is missing and no packages give the bare columns."""
     frame = ckan.packages_frame([{"id": "x", "name": "x"}])
     assert frame["organization"].isna().all()
     assert frame["num_resources"].isna().all()
@@ -269,7 +269,7 @@ def test_packages_frame_missing_fields_and_no_packages() -> None:
 
 
 def test_packages_frame_rejects_non_objects() -> None:
-    """A package that is not a JSON object is the portal's error."""
+    """This function checks that a package that is not a JSON object is the portal's error."""
     with pytest.raises(
         _PortalError, match="Unexpected package from the Example portal"
     ):
@@ -281,7 +281,7 @@ def test_packages_frame_rejects_non_objects() -> None:
 
 
 def test_resources_frame_of_one_package() -> None:
-    """A ``package_show`` result gives one row per resource, typed."""
+    """This function checks that a ``package_show`` result gives one row per resource, typed."""
     frame = ckan.resources_frame(_package("alpha", _RES_A, _RES_B))
     assert list(frame.columns) == [
         "package_id",
@@ -311,7 +311,7 @@ def test_resources_frame_of_one_package() -> None:
 
 
 def test_resources_frame_of_search_results() -> None:
-    """Several packages give their resources in package order."""
+    """This function checks that several packages give their resources in package order."""
     other = {**_RES_A, "id": "res-c", "package_id": "id-beta"}
     frame = ckan.resources_frame(
         [_package("alpha", _RES_A, _RES_B), _package("beta", other), {"id": "x"}]
@@ -326,7 +326,7 @@ def test_resources_frame_of_search_results() -> None:
     [[{"id": "x", "resources": "none"}], ["alpha"], [{"resources": ["res-a"]}]],
 )
 def test_resources_frame_rejects_broken_packages(packages: Any) -> None:
-    """A resource list that is not a list of objects is the portal's error."""
+    """This function checks that a resource list that is not a list of objects is the portal's error."""
     with pytest.raises(
         _PortalError, match=r"Unexpected (package|resource) from the service"
     ):
@@ -337,7 +337,7 @@ def test_resources_frame_rejects_broken_packages(packages: Any) -> None:
 # datastore_search
 # --------------------------------------------------------------------------- #
 def test_datastore_params_full() -> None:
-    """Every parameter is encoded in order, as text."""
+    """This function checks that every parameter is encoded in order, as text."""
     params = ckan.datastore_params(
         " res-1 ",
         filters={"year": 2024, "region": ("North", "Região Sul"), "ok": True},
@@ -361,7 +361,7 @@ def test_datastore_params_full() -> None:
 
 
 def test_datastore_params_minimal_and_q_mapping() -> None:
-    """Only ``resource_id`` is required; a mapping ``q`` is sent as JSON."""
+    """This function checks that only ``resource_id`` is required and a mapping ``q`` is sent as JSON."""
     assert ckan.datastore_params("res-1") == [("resource_id", "res-1")]
     params = ckan.datastore_params(
         "res-1", q={"region": "nor", "name": "x"}, include_total=True, limit=0
@@ -375,14 +375,14 @@ def test_datastore_params_minimal_and_q_mapping() -> None:
 
 
 def test_datastore_params_filters_are_valid_json() -> None:
-    """Quotes, backslashes and braces in values survive the JSON encoding."""
+    """This function checks that quotes, backslashes and braces in values survive the JSON encoding."""
     value = "a\"b\\c}{' OR 1=1 --"
     params = dict(ckan.datastore_params("res-1", filters={'col"x': value}))
     assert json.loads(params["filters"]) == {'col"x': value}
 
 
 def test_datastore_params_limit_range() -> None:
-    """``limit`` runs from 0 to the documented maximum, or the portal's own."""
+    """This function checks that ``limit`` runs from 0 to the documented maximum, or the portal's own."""
     assert ("limit", "32000") in ckan.datastore_params("r", limit=ckan.MAX_LIMIT)
     with pytest.raises(
         ValueError, match=r"limit=32001 is out of range; use 0 to 32000"
@@ -400,7 +400,7 @@ def test_datastore_params_limit_range() -> None:
 
 @pytest.mark.parametrize("resource_id", ["", "   ", None, 5])
 def test_datastore_params_needs_a_resource_id(resource_id: Any) -> None:
-    """An empty or non-text resource id is refused."""
+    """This function checks that an empty or non-text resource id is refused."""
     with pytest.raises(ValueError, match="resource_id must be"):
         ckan.datastore_params(resource_id)
 
@@ -422,7 +422,7 @@ def test_datastore_params_needs_a_resource_id(resource_id: Any) -> None:
 def test_datastore_params_rejects_bad_filters(
     filters: Any, error: type[Exception], match: str
 ) -> None:
-    """Filters must map column names to scalars or lists of them."""
+    """This function checks that filters must map column names to scalars or lists of them."""
     with pytest.raises(error, match=match):
         ckan.datastore_params("r", filters=filters)
 
@@ -438,7 +438,7 @@ def test_datastore_params_rejects_bad_filters(
     ],
 )
 def test_datastore_params_rejects_bad_names(kwargs: dict[str, Any], match: str) -> None:
-    """Empty names, or a name holding a comma, are refused."""
+    """This function checks that empty names, or a name holding a comma, are refused."""
     with pytest.raises(ValueError, match=match):
         ckan.datastore_params("r", **kwargs)
 
@@ -457,12 +457,12 @@ def test_datastore_params_rejects_bad_names(kwargs: dict[str, Any], match: str) 
     ],
 )
 def test_page_offsets(total: int, limit: int, offset: int, expected: list[int]) -> None:
-    """The offsets cover every row from ``offset`` to ``total`` exactly once."""
+    """This function checks that the offsets cover every row from ``offset`` to ``total`` exactly once."""
     assert ckan.page_offsets(total, limit=limit, offset=offset) == expected
 
 
 def test_page_offsets_rejects_bad_counts() -> None:
-    """A zero limit would never end; negative counts make no sense."""
+    """This function checks that a zero limit, which would never end, and negative counts, which make no sense, are refused."""
     with pytest.raises(ValueError, match="limit=0 is out of range; use 1 or more"):
         ckan.page_offsets(10, limit=0)
     with pytest.raises(ValueError, match="total=-1"):
@@ -481,7 +481,7 @@ _ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 
 def _read_string(sql: str, *, conforming: bool = True) -> tuple[str, int]:
     """
-    Read one PostgreSQL string literal at the start of ``sql``, as the server does.
+    This function reads one PostgreSQL string literal at the start of ``sql``, as the server does.
 
     Handles ``'...'`` (where a backslash is an escape only when
     ``standard_conforming_strings`` is off) and ``E'...'`` (where it always
@@ -515,7 +515,7 @@ def _read_string(sql: str, *, conforming: bool = True) -> tuple[str, int]:
 
 def _read_identifier(sql: str) -> tuple[str, int]:
     """
-    Read one double-quoted PostgreSQL identifier at the start of ``sql``.
+    This function reads one double-quoted PostgreSQL identifier at the start of ``sql``.
 
     Args:
         sql (str): Text that starts with the identifier.
@@ -564,7 +564,7 @@ _HOSTILE = [
 @pytest.mark.parametrize("conforming", [True, False])
 def test_sql_literal_reads_back_as_one_literal(text: str, conforming: bool) -> None:
     """
-    Every string reads back unchanged and ends exactly where the literal ends.
+    This function checks that every string reads back unchanged and ends exactly where the literal ends.
 
     This holds whether or not the server treats backslashes as escapes in
     plain literals, so nothing in the value can close the literal early.
@@ -576,7 +576,7 @@ def test_sql_literal_reads_back_as_one_literal(text: str, conforming: bool) -> N
 
 
 def test_sql_literal_forms() -> None:
-    """Quotes are doubled; a backslash makes an escape string."""
+    """This function checks that quotes are doubled and a backslash makes an escape string."""
     assert ckan.sql_literal("O'Brien") == "'O''Brien'"
     assert ckan.sql_literal("x'; DROP TABLE t; --") == "'x''; DROP TABLE t; --'"
     assert ckan.sql_literal("C:\\data") == "E'C:\\\\data'"
@@ -600,26 +600,26 @@ def test_sql_literal_forms() -> None:
     ],
 )
 def test_sql_literal_scalars(value: object, literal: str) -> None:
-    """Numbers, bools, None and dates have their usual literals."""
+    """This function checks that numbers, bools, None and dates have their usual literals."""
     assert ckan.sql_literal(value) == literal
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_sql_literal_rejects_non_finite_numbers(value: float) -> None:
-    """NaN and infinities are refused rather than written as names."""
+    """This function checks that NaN and infinities are refused rather than written as names."""
     with pytest.raises(ValueError, match="has no SQL literal"):
         ckan.sql_literal(value)
 
 
 @pytest.mark.parametrize("value", [b"bytes", ["a"], {"a": 1}, dt.time(12, 0)])
 def test_sql_literal_rejects_other_types(value: object) -> None:
-    """Types without an unambiguous literal are refused."""
+    """This function checks that types without an unambiguous literal are refused."""
     with pytest.raises(TypeError, match="No SQL literal"):
         ckan.sql_literal(value)
 
 
 def test_sql_literal_rejects_nul() -> None:
-    """PostgreSQL text cannot hold NUL, and some drivers would cut the query there."""
+    """This function checks that NUL is refused, since PostgreSQL text cannot hold NUL and some drivers would cut the query there."""
     with pytest.raises(ValueError, match="NUL"):
         ckan.sql_literal("a\x00' OR 1=1")
 
@@ -640,7 +640,7 @@ def test_sql_literal_rejects_nul() -> None:
     ],
 )
 def test_sql_identifier_reads_back_as_one_name(name: str) -> None:
-    """Every name reads back unchanged and ends exactly where it should."""
+    """This function checks that every name reads back unchanged and ends exactly where it should."""
     quoted = ckan.sql_identifier(name)
     value, end = _read_identifier(quoted + " FROM t")
     assert value == name
@@ -648,7 +648,7 @@ def test_sql_identifier_reads_back_as_one_name(name: str) -> None:
 
 
 def test_sql_identifier_forms() -> None:
-    """Names are double-quoted with quotes doubled, keeping their case."""
+    """This function checks that names are double-quoted with quotes doubled, keeping their case."""
     assert ckan.sql_identifier("Date") == '"Date"'
     assert ckan.sql_identifier('a"b') == '"a""b"'
     rid = "00000000-1111-4222-8333-444444444444"
@@ -669,7 +669,7 @@ def test_sql_identifier_forms() -> None:
 def test_sql_identifier_rejects_bad_names(
     name: Any, error: type[Exception], match: str
 ) -> None:
-    """Empty names, NUL and names PostgreSQL would cut are refused."""
+    """This function checks that empty names, NUL and names PostgreSQL would cut are refused."""
     with pytest.raises(error, match=match):
         ckan.sql_identifier(name)
 
@@ -725,7 +725,7 @@ _RECORDS = [
 
 def _result(**extra: Any) -> dict[str, Any]:
     """
-    Return a synthetic ``datastore_search`` result.
+    This function returns a synthetic ``datastore_search`` result.
 
     Args:
         **extra (Any): Keys to add or replace.
@@ -748,7 +748,7 @@ def _result(**extra: Any) -> dict[str, Any]:
 
 
 def test_parse_datastore_types_columns() -> None:
-    """Declared types are converted; ``_id`` goes; names and order are kept."""
+    """This function checks that declared types are converted, ``_id`` goes, and names and order are kept."""
     page = ckan.parse_datastore(_result())
     frame = page.frame
     assert list(frame.columns) == [f["id"] for f in _FIELDS[1:]]
@@ -774,7 +774,7 @@ def test_parse_datastore_types_columns() -> None:
 
 
 def test_parse_datastore_total_and_links() -> None:
-    """The total, the next link (absolute with a base) and no truncation."""
+    """This function checks the total, the next link (absolute with a base) and no truncation."""
     page = ckan.parse_datastore(_result())
     assert page.total == 7
     assert (
@@ -791,7 +791,7 @@ def test_parse_datastore_total_and_links() -> None:
 
 
 def test_parse_datastore_without_total_or_links() -> None:
-    """``include_total=false`` and a result without links give ``None``."""
+    """This function checks that ``include_total=false`` and a result without links give ``None``."""
     result = _result(total=None, _links="none")
     del result["total"]
     page = ckan.parse_datastore(result)
@@ -801,7 +801,7 @@ def test_parse_datastore_without_total_or_links() -> None:
 
 
 def test_parse_datastore_sql_result() -> None:
-    """An SQL result drops ``_full_text`` and reports truncation."""
+    """This function checks that an SQL result drops ``_full_text`` and reports truncation."""
     result = {
         "sql": 'SELECT * FROM "res-1"',
         "fields": [
@@ -820,7 +820,7 @@ def test_parse_datastore_sql_result() -> None:
 
 
 def test_parse_datastore_list_records() -> None:
-    """Records in the ``lists`` format follow the field order."""
+    """This function checks that records in the ``lists`` format follow the field order."""
     result = {
         "fields": [{"id": "Name", "type": "text"}, {"id": "N", "type": "int"}],
         "records": [["a", 1], ["b", None]],
@@ -832,7 +832,7 @@ def test_parse_datastore_list_records() -> None:
 
 
 def test_parse_datastore_no_rows_keeps_columns() -> None:
-    """With no matching rows the frame keeps the typed columns."""
+    """This function checks that with no matching rows the frame keeps the typed columns."""
     page = ckan.parse_datastore(_result(records=[], total=0))
     assert page.frame.empty
     assert list(page.frame.columns) == [f["id"] for f in _FIELDS[1:]]
@@ -842,7 +842,7 @@ def test_parse_datastore_no_rows_keeps_columns() -> None:
 
 
 def test_parse_datastore_keeps_undeclared_text() -> None:
-    """A portal that declares every column ``text`` gets text back."""
+    """This function checks that a portal that declares every column ``text`` gets text back."""
     result = {
         "fields": [
             {"id": "month", "type": "text"},
@@ -869,7 +869,7 @@ def test_parse_datastore_keeps_undeclared_text() -> None:
 def test_parse_datastore_rejects_values_off_their_type(
     field_type: str, value: object
 ) -> None:
-    """A value that does not fit its declared type is the portal's error."""
+    """This function checks that a value that does not fit its declared type is the portal's error."""
     result = {"fields": [{"id": "x", "type": field_type}], "records": [{"x": value}]}
     with pytest.raises(
         _PortalError,
@@ -890,6 +890,6 @@ def test_parse_datastore_rejects_values_off_their_type(
     ],
 )
 def test_parse_datastore_rejects_other_answers(result: Any, match: str) -> None:
-    """Results without field and record lists are the portal's error."""
+    """This function checks that results without field and record lists are the portal's error."""
     with pytest.raises(ckan.CKANError, match=match):
         ckan.parse_datastore(result)

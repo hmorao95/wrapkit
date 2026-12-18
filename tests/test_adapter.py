@@ -1,5 +1,5 @@
 """
-Tests for retries inside a urllib3 adapter: ``retries="adapter"`` and its helpers.
+This module tests retries inside a urllib3 adapter: ``retries="adapter"`` and its helpers.
 
 Requests go to a local server (``wrapkit_http_server``) and every wait lands
 on the fake clock of ``wrapkit_sleeps``, urllib3's own included, so the
@@ -12,25 +12,43 @@ and anything else in it fails the request; ``RetryError`` from ``requests``
 when retries run out with ``raise_on_status``.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio
-import email.utils
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+import asyncio  # For running the async client check
+import email.utils  # For the HTTP date given as Retry-After
+from typing import (
+    TYPE_CHECKING,  # For imports needed only by the type checker
+    Any,  # For loosely typed settings and stubs
+    ClassVar,  # For the client class settings
+    cast,  # For passing stubs and bad values on purpose
+    override,  # For the client hooks the test classes override
+)
 
-import httpx
-import pytest
-import requests
-from requests.adapters import HTTPAdapter, Retry
+import httpx  # For the httpx client given to an async client
+import pytest  # For fixtures, log capture and raises()
+import requests  # For sessions, responses and requests' RetryError
+from requests.adapters import (
+    HTTPAdapter,  # For mounting a caller's own retry on a session
+    Retry,  # For the caller's own urllib3 retry and its defaults
+)
 
-from wrapkit import http
-from wrapkit.client import AsyncBaseClient, BaseClient
-from wrapkit.http import RateLimit, RedirectGate, RetryPolicy, Throttle, ThrottledRetry
+from wrapkit import http  # For adapter_session() and gate_session()
+from wrapkit.client import (
+    AsyncBaseClient,  # For checking that async clients refuse adapter mode
+    BaseClient,  # For the adapter-mode client classes under test
+)
+from wrapkit.http import (
+    RateLimit,  # For the client's published limit
+    RedirectGate,  # For finding the redirect gates on a session
+    RetryPolicy,  # For the retry rules
+    Throttle,  # For the throttles the retries wait on
+    ThrottledRetry,  # For the urllib3 retry under test
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping  # For the urllib3 argument and header hints
 
-    from wrapkit.testing import ScriptedServer
+    from wrapkit.testing import ScriptedServer  # For the local server's type
 
 pytest_plugins = ["wrapkit.testing"]
 
@@ -47,12 +65,12 @@ KEY = "secret-key-123456"
 
 @pytest.fixture(autouse=True)
 def _fresh(wrapkit_fresh_throttles: None) -> None:
-    """Give every test fresh throttle state."""
+    """This function gives every test fresh throttle state."""
 
 
 def _replies(server: ScriptedServer, *statuses: int) -> None:
     """
-    Queue empty answers with these statuses.
+    This function queues empty answers with these statuses.
 
     Args:
         server (ScriptedServer): The server.
@@ -64,7 +82,7 @@ def _replies(server: ScriptedServer, *statuses: int) -> None:
 
 def _retry_of(session: requests.Session, url: str = "https://api.example.org/") -> Any:
     """
-    Return the urllib3 retry of the adapter a session uses for a URL.
+    This function returns the urllib3 retry of the adapter a session uses for a URL.
 
     Args:
         session (requests.Session): The session.
@@ -79,7 +97,7 @@ def _retry_of(session: requests.Session, url: str = "https://api.example.org/") 
 
 def _gates(session: requests.Session) -> list[RedirectGate]:
     """
-    Return the redirect gates among a session's response hooks.
+    This function returns the redirect gates among a session's response hooks.
 
     Args:
         session (requests.Session): The session.
@@ -98,7 +116,7 @@ def _gates(session: requests.Session) -> list[RedirectGate]:
 def test_from_args_follows_urllib3_backoff(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Three 503s then a 200: urllib3 waits 0, 2 and 4 s (no jitter)."""
+    """This function checks that, on three 503s then a 200, urllib3 waits 0, 2 and 4 s (no jitter)."""
     _replies(wrapkit_http_server, 503, 503, 503, 200)
     with http.adapter_session(None, retry_args=ARGS) as session:
         resp = session.get(f"{wrapkit_http_server.url}/data")
@@ -110,7 +128,7 @@ def test_from_args_follows_urllib3_backoff(
 def test_from_args_raises_retry_error_when_retries_run_out(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """A fourth 503 ends the retries with requests' RetryError."""
+    """This function checks that a fourth 503 ends the retries with requests' RetryError."""
     _replies(wrapkit_http_server, 503)  # repeats
     with (
         http.adapter_session(None, retry_args=ARGS) as session,
@@ -124,7 +142,7 @@ def test_from_args_raises_retry_error_when_retries_run_out(
 def test_from_args_reads_retry_after_as_urllib3_does(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Seconds in full, on any retried status, a 413, HTTP dates; units fail."""
+    """This function checks that Retry-After is read as urllib3 reads it: seconds in full, on any retried status, a 413, HTTP dates; units fail."""
     server = wrapkit_http_server
     url = f"{server.url}/data"
     with http.adapter_session(None, retry_args=ARGS) as session:
@@ -152,7 +170,7 @@ def test_from_args_reads_retry_after_as_urllib3_does(
 def test_from_args_never_retries_refused_statuses(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """A refused 429 comes back at once, Retry-After or not."""
+    """This function checks that a refused 429 comes back at once, Retry-After or not."""
     wrapkit_http_server.reply(429, headers={"Retry-After": "5"})
     wrapkit_http_server.reply(200)
     with http.adapter_session(None, retry_args=ARGS, refused={429}) as session:
@@ -165,7 +183,7 @@ def test_from_args_never_retries_refused_statuses(
 def test_from_args_waits_on_the_throttle_after_urllib3(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Each retry waits urllib3's backoff, then the rest of the throttle's interval."""
+    """This function checks that each retry waits urllib3's backoff, then the rest of the throttle's interval."""
     throttle = Throttle(0.5, key="from-args")  # one request every 2 s
     _replies(wrapkit_http_server, 503, 503, 200)
     with http.adapter_session(throttle, retry_args=ARGS) as session:
@@ -177,7 +195,7 @@ def test_from_args_waits_on_the_throttle_after_urllib3(
 
 
 def test_throttled_retry_refused_and_from_args() -> None:
-    """Refused statuses are checked first, survives new() and works with a policy too."""
+    """This function checks that refused statuses are looked at first, survive new() and work with a policy too."""
     throttle = Throttle(None)
     retry = ThrottledRetry.from_args(throttle, refused=[429], total=2)
     assert retry.policy is None
@@ -198,7 +216,7 @@ def test_throttled_retry_refused_and_from_args() -> None:
 
 
 def test_from_policy_and_adapter_session_defaults_unchanged() -> None:
-    """Without the new arguments they build what 0.8 built."""
+    """This function checks that, without the new arguments, from_policy and adapter_session build what 0.8 built."""
     retry = ThrottledRetry.from_policy()
     assert retry.raise_on_status is False
     assert retry.refused == frozenset()
@@ -213,7 +231,7 @@ def test_from_policy_and_adapter_session_defaults_unchanged() -> None:
 
 
 def test_adapter_session_headers_and_redirect_gate() -> None:
-    """Headers are set, user_agent wins over theirs; a gate needs a throttle."""
+    """This function checks that headers are set, that user_agent wins over theirs and that a gate needs a throttle."""
     throttle = Throttle(None)
     with http.adapter_session(
         throttle,
@@ -236,7 +254,7 @@ def test_adapter_session_headers_and_redirect_gate() -> None:
 def test_redirect_gate_waits_before_a_redirect(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """A followed redirect waits on the throttle; without the gate it does not."""
+    """This function checks that a followed redirect waits on the throttle, and does not without the gate."""
     server = wrapkit_http_server
     for gated, expected in ((False, []), (True, [2.0])):
         throttle = Throttle(0.5, key=f"redirects-{gated}")  # every 2 s
@@ -253,7 +271,7 @@ def test_redirect_gate_waits_before_a_redirect(
 
 
 def test_gate_session_keeps_the_callers_retry_settings() -> None:
-    """The caller's settings and counts survive; the throttle and refused are set."""
+    """This function checks that the caller's settings and counts survive and that the throttle and refused are set."""
     throttle = Throttle(None)
     session = requests.Session()
     own = Retry(
@@ -286,16 +304,16 @@ def test_gate_session_keeps_the_callers_retry_settings() -> None:
 
 
 def test_gate_session_with_a_subclass_and_odd_sessions() -> None:
-    """A retry_class is used; a single hook, a stub and foreign adapters are handled."""
+    """This function checks that a retry_class is used and that a single hook, a stub and foreign adapters are handled."""
 
     class _Counting(ThrottledRetry):
-        """A subclass to install."""
+        """This class is a subclass to install."""
 
     throttle = Throttle(None)
     session = requests.Session()
 
     def _hook(response: requests.Response, *_: Any, **__: Any) -> None:
-        """A hook set on its own, not in a list."""
+        """This function is a hook set on its own, not in a list."""
 
     session.hooks["response"] = cast("Any", _hook)
     session.adapters["odd://"] = cast("Any", object())
@@ -319,7 +337,7 @@ def test_gate_session_with_a_subclass_and_odd_sessions() -> None:
 
 def _client(server: ScriptedServer, **settings: Any) -> type[BaseClient]:
     """
-    Build an adapter-mode client class for the local server.
+    This function builds an adapter-mode client class for the local server.
 
     Args:
         server (ScriptedServer): The server.
@@ -342,7 +360,7 @@ def test_adapter_mode_retries_inside_urllib3(
     wrapkit_sleeps: list[float],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """_send sends once; urllib3 retries with its own waits."""
+    """This function checks that _send sends once and that urllib3 retries with its own waits."""
     _replies(wrapkit_http_server, 503, 503, 503, 200)
     with _client(wrapkit_http_server)(retries="adapter") as client:
         assert client._policy.max_retries == 0
@@ -356,7 +374,7 @@ def test_adapter_mode_retries_inside_urllib3(
 def test_adapter_mode_retry_error_is_masked(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Retries used up: _send raises a RetryError without the key, from None."""
+    """This function checks that, with retries used up, _send raises a RetryError without the key, from None."""
     _replies(wrapkit_http_server, 503)
     client = _client(wrapkit_http_server)(retries="adapter", api_key=KEY)
     with client, pytest.raises(requests.exceptions.RetryError) as caught:
@@ -372,7 +390,7 @@ def test_adapter_mode_retry_error_is_masked(
 def test_adapter_mode_retry_after_and_refused(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Retry-After is waited in full; a refused 429 goes to _check at once."""
+    """This function checks that Retry-After is waited in full and that a refused 429 goes to _check at once."""
     server = wrapkit_http_server
     server.reply(503, headers={"Retry-After": "300"})
     server.reply(200)
@@ -391,7 +409,7 @@ def test_adapter_mode_retry_after_and_refused(
 def test_adapter_mode_throttles_redirects(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """With throttle_redirects a redirect waits on the client's throttle."""
+    """This function checks that, with throttle_redirects, a redirect waits on the client's throttle."""
     server = wrapkit_http_server
     limit = RateLimit(requests_per_second=0.5)
     for gated, expected in ((True, [2.0]), (False, [])):
@@ -407,7 +425,7 @@ def test_adapter_mode_throttles_redirects(
 def test_adapter_mode_from_the_policy(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """Without adapter_retry_args the adapter follows the retry policy."""
+    """This function checks that, without adapter_retry_args, the adapter follows the retry policy."""
     server = wrapkit_http_server
     policy = RetryPolicy(max_retries=2, jitter=False)
     cls = _client(server, adapter_retry_args=None, retry_policy=policy)
@@ -437,10 +455,10 @@ def test_adapter_mode_from_the_policy(
 
 
 def test_adapter_mode_max_retries_replaces_total() -> None:
-    """The max_retries option replaces total in adapter_retry_args."""
+    """This function checks that the max_retries option replaces total in adapter_retry_args."""
 
     class _Client(BaseClient):
-        """Adapter mode with urllib3 arguments."""
+        """This class is an adapter-mode client with urllib3 arguments."""
 
         default_base_url = "https://api.example.org"
         adapter_retry_args: ClassVar[Mapping[str, Any] | None] = ARGS
@@ -453,17 +471,17 @@ def test_adapter_mode_max_retries_replaces_total() -> None:
 
 
 def test_adapter_mode_policy_hook_keeps_its_count() -> None:
-    """A _retry_policy override still feeds the adapter its own count."""
+    """This function checks that a _retry_policy override still feeds the adapter its own count."""
 
     class _Client(BaseClient):
-        """Retry rules chosen per instance."""
+        """This class is a client whose retry rules are chosen per instance."""
 
         default_base_url = "https://api.example.org"
 
         @override
         def _retry_policy(self) -> RetryPolicy:
             """
-            Return a policy of five retries.
+            This method returns a policy of five retries.
 
             Returns:
                 RetryPolicy: The rules.
@@ -478,7 +496,7 @@ def test_adapter_mode_policy_hook_keeps_its_count() -> None:
 
 
 def test_adapter_mode_leaves_a_callers_session_by_default() -> None:
-    """A session passed in or assigned keeps its adapters and hooks."""
+    """This function checks that a session passed in or assigned keeps its adapters and hooks."""
     cls = _client_for_api(throttle_redirects=True, refused_statuses=frozenset({429}))
     given = requests.Session()
     before = _retry_of(given)
@@ -494,7 +512,7 @@ def test_adapter_mode_leaves_a_callers_session_by_default() -> None:
 
 
 def test_adapter_mode_gates_a_callers_session() -> None:
-    """With caller_session="gate" the caller's retries wait on the throttle."""
+    """This function checks that, with caller_session="gate", the caller's retries wait on the throttle."""
     cls = _client_for_api(
         caller_session="gate",
         throttle_redirects=True,
@@ -524,7 +542,7 @@ def test_adapter_mode_gates_a_callers_session() -> None:
 
 def _client_for_api(**settings: Any) -> type[BaseClient]:
     """
-    Build an adapter-mode client class for a made-up host.
+    This function builds an adapter-mode client class for a made-up host.
 
     Args:
         **settings (Any): Class attributes to set.
@@ -541,7 +559,7 @@ def _client_for_api(**settings: Any) -> type[BaseClient]:
 
 
 def test_session_headers_only_on_an_owned_session() -> None:
-    """session_headers go on a session the client creates, in any retry mode."""
+    """This function checks that session_headers go on a session the client creates, in any retry mode."""
     headers = {"Accept": "application/json"}
     for mode in ("wrapkit", "session", "adapter"):
         cls = _client_for_api(session_headers=headers)
@@ -553,12 +571,12 @@ def test_session_headers_only_on_an_owned_session() -> None:
         given.close()
 
     class _Async(AsyncBaseClient):
-        """An async client with session headers."""
+        """This class is an async client with session headers."""
 
         session_headers: ClassVar[Mapping[str, str]] = headers
 
     async def _run() -> tuple[str, str]:
-        """Read the header of an owned and of a given httpx client."""
+        """This function reads the header of an owned and of a given httpx client."""
         async with _Async() as owned, httpx.AsyncClient() as given:
             theirs = _Async(session=given)
             return owned.session.headers["Accept"], theirs.session.headers["Accept"]
@@ -567,7 +585,7 @@ def test_session_headers_only_on_an_owned_session() -> None:
 
 
 def test_adapter_mode_is_sync_only() -> None:
-    """AsyncBaseClient refuses "adapter"; BaseClient names all three modes."""
+    """This function checks that AsyncBaseClient refuses "adapter" and that BaseClient names all three modes."""
     with pytest.raises(
         ValueError, match=r"retries must be 'wrapkit' or 'session', got 'adapter'\."
     ):
@@ -580,12 +598,12 @@ def test_adapter_mode_is_sync_only() -> None:
 
 
 def test_adapter_throttle_hook_is_used_not_throttle_for() -> None:
-    """The adapter waits on _adapter_throttle(); _throttle_for is not called."""
+    """This function checks that the adapter waits on _adapter_throttle() and that _throttle_for is not called."""
     own = Throttle(None)
     calls: list[str] = []
 
     class _Client(BaseClient):
-        """Overrides both throttle hooks, as wrappers with a public throttle do."""
+        """This class overrides both throttle hooks, as wrappers with a public throttle do."""
 
         default_base_url = "https://api.example.org"
         adapter_retry_args: ClassVar[Mapping[str, Any] | None] = ARGS
@@ -595,7 +613,7 @@ def test_adapter_throttle_hook_is_used_not_throttle_for() -> None:
         @override
         def _throttle_for(self, path_or_url: str) -> Throttle:
             """
-            Return a throttle set only after ``super().__init__``.
+            This method returns a throttle set only after ``super().__init__``.
 
             Args:
                 path_or_url (str): The request.
@@ -609,7 +627,7 @@ def test_adapter_throttle_hook_is_used_not_throttle_for() -> None:
         @override
         def _adapter_throttle(self) -> Throttle:
             """
-            Return the throttle urllib3's retries wait on.
+            This method returns the throttle urllib3's retries wait on.
 
             Returns:
                 Throttle: The test's own.
@@ -630,7 +648,7 @@ def test_adapter_throttle_hook_is_used_not_throttle_for() -> None:
 
 
 def test_session_mode_unchanged() -> None:
-    """retries="session" leaves the client's own session as 0.8 did."""
+    """This function checks that retries="session" leaves the client's own session as 0.8 did."""
     with _client_for_api(throttle_redirects=True)(retries="session") as client:
         retry = _retry_of(client.session)
         assert not isinstance(retry, ThrottledRetry)

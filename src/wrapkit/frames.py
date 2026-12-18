@@ -1,5 +1,5 @@
 """
-DataFrame helpers shared by the wrappers: the tidy shape, polars, periods.
+This module holds the DataFrame helpers shared by the wrappers: the tidy shape, polars, periods.
 
 The opt-in tidy shape every wrapper offers is one row per observation with the
 columns ``date``, then the source's dimension columns, then ``value`` (float64)
@@ -8,18 +8,18 @@ where the unit comes from is the wrapper's business; :func:`tidy_frame` applies
 the shared column order, dtypes and sort.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import re
-import unicodedata
-from typing import TYPE_CHECKING
+import re  # For the snake_case and period-label regular expressions
+import unicodedata  # For dropping accents from column names
+from typing import TYPE_CHECKING  # For the type-only imports below
 
-import pandas as pd
+import pandas as pd  # For the tidy frames and the period timestamps
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence  # For the type hints of the dimension lists
 
-    import polars as pl
+    import polars as pl  # For the return type hint of as_polars
 
 __all__ = [
     "TIDY_VALUE_COLUMNS",
@@ -37,7 +37,7 @@ TIDY_VALUE_COLUMNS = ("value", "unit")
 
 def snake(name: str, *, acronyms: bool = False) -> str:
     """
-    Convert a column name to snake_case.
+    This function converts a column name to snake_case.
 
     Splits camelCase boundaries and turns any run of non-alphanumeric
     characters into one underscore: ``stateDescription`` becomes
@@ -73,7 +73,7 @@ _SPELLED_OUT["ß"] = "ss"
 
 def _plain_letters(name: str) -> str:
     """
-    Drop accents and spell out German letters, keeping every other character.
+    This function drops accents and spells out German letters, keeping every other character.
 
     Args:
         name (str): A column name.
@@ -90,7 +90,7 @@ def _plain_letters(name: str) -> str:
 
 def empty_tidy(dims: Sequence[str]) -> pd.DataFrame:
     """
-    Return an empty frame in the tidy shape, with its dtypes.
+    This function returns an empty frame in the tidy shape, with its dtypes.
 
     Args:
         dims (Sequence[str]): The dimension columns, in order.
@@ -110,7 +110,7 @@ def empty_tidy(dims: Sequence[str]) -> pd.DataFrame:
 
 def tidy_frame(frame: pd.DataFrame, dims: Sequence[str]) -> pd.DataFrame:
     """
-    Put a frame into the tidy shape's column order, dtypes and row order.
+    This function puts a frame into the tidy shape's column order, dtypes and row order.
 
     ``date`` becomes ``datetime64[ns]``, the dimensions ``string``, ``value``
     ``float64`` (unparseable values become NaN) and ``unit`` ``string`` with
@@ -148,7 +148,7 @@ def tidy_frame(frame: pd.DataFrame, dims: Sequence[str]) -> pd.DataFrame:
 
 def as_polars(frame: pd.DataFrame, dist: str) -> pl.DataFrame:
     """
-    Convert a pandas result to polars, importing polars lazily.
+    This function converts a pandas result to polars, importing polars lazily.
 
     polars is an optional extra of every wrapper, so it is only imported when a
     caller asks for ``as_polars=True``.
@@ -164,7 +164,7 @@ def as_polars(frame: pd.DataFrame, dist: str) -> pl.DataFrame:
         ImportError: If polars is not installed.
     """
     try:
-        import polars as pl
+        import polars as pl  # For converting the result (an optional extra)
     except ImportError as exc:
         msg = f'polars is not installed; install it with pip install "{dist}[polars]"'
         raise ImportError(msg) from exc
@@ -188,7 +188,7 @@ _CODED = re.compile(r"^\s*\d{4}-?[A-Za-z]\d*\s*$")
 
 def _span(label: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """
-    Return the start and exclusive end of a year, quarter or month label.
+    This function returns the start and exclusive end of a year, quarter or month label.
 
     Args:
         label (str): The period label.
@@ -213,7 +213,7 @@ def _span(label: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
 
 def _month(label: str) -> pd.Timestamp | None:
     """
-    Return the first day of a month label in another spelling.
+    This function returns the first day of a month label in another spelling.
 
     ``2024-6``, ``2024/06``, ``06/2024``, ``2024.06`` and ``Jun 2024`` name a
     month; :func:`pandas.Timestamp` would read each as the month's first day,
@@ -238,7 +238,7 @@ def _month(label: str) -> pd.Timestamp | None:
 
 def period_start(label: str) -> pd.Timestamp:
     """
-    Return the first instant of a period label.
+    This function returns the first instant of a period label.
 
     Args:
         label (str): ``2024``, ``2024-Q2``, a month (``2024-06``, ``2024-6``,
@@ -255,7 +255,7 @@ def period_start(label: str) -> pd.Timestamp:
 
 def period_end(label: str) -> pd.Timestamp:
     """
-    Return the exclusive end of a period label: an end bound covers its period.
+    This function returns the exclusive end of a period label: an end bound covers its period.
 
     The shared "end" rule: ``end="2024"`` means up to the end of 2024, so the
     exclusive bound is 2025-01-01; ``2024-Q2`` ends at 2024-07-01 and
@@ -276,7 +276,7 @@ def period_end(label: str) -> pd.Timestamp:
 
 def _parse(label: str) -> pd.Timestamp:
     """
-    Parse a date or timestamp label.
+    This function parses a date or timestamp label.
 
     Args:
         label (str): The label.

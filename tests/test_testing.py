@@ -1,43 +1,46 @@
-"""Tests for :mod:`wrapkit.testing` (its fixtures run here as a wrapper uses them)."""
+"""This module tests :mod:`wrapkit.testing` (its fixtures run here as a wrapper uses them)."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio
-import email.utils
-import io
-import json
-import logging
-import os
-import subprocess  # ruff: ignore[suspicious-subprocess-import] - runs this Python with a fixed argv
-import sys
-import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+import asyncio  # For running the async retry and throttle test
+import email.utils  # For an HTTP-date Retry-After header
+import io  # For the empty body of a urllib3 response
+import json  # For reading the daily ledger file
+import logging  # For the loggers and handlers of the CLI-logger tests
+import os  # For the child process's environment and the home variables
+import subprocess  # For running a fresh Python that imports wrapkit  # ruff: ignore[suspicious-subprocess-import] - runs this Python with a fixed argv
+import sys  # For the running Python's executable
+import time  # For timing the retry loop and the real clock functions
+from pathlib import Path  # For the source path and the temporary directories
+from typing import TYPE_CHECKING, Any, ClassVar  # For type hints
 
-import httpx
-import pytest
-import requests
-from requests.adapters import HTTPAdapter, Retry
-from urllib3.response import HTTPResponse
+import httpx  # For the async mock transport and its responses
+import pytest  # For fixtures, parametrization and pytester
+import requests  # For real sessions and requests and their errors
+from requests.adapters import (
+    HTTPAdapter,  # For the adapter mounted on a fake session
+    Retry,  # For urllib3's retries on the fake clock
+)
+from urllib3.response import HTTPResponse  # For the responses urllib3's Retry reads
 
-from wrapkit import http
-from wrapkit.client import BaseClient
+from wrapkit import http  # For the throttles, retries and their internals
+from wrapkit.client import BaseClient  # For the adapter-mode example client
 from wrapkit.testing import (
-    FakeResponse,
-    FakeSession,
-    ScriptedServer,
-    reset_cli_logger,
-    reset_throttles,
+    FakeResponse,  # For canned responses
+    FakeSession,  # For the scripted session under test
+    ScriptedServer,  # For the scripted HTTP server under test
+    reset_cli_logger,  # For the CLI-logger reset under test
+    reset_throttles,  # For the throttle reset under test
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping  # For type hints
 
 pytest_plugins = ["wrapkit.testing", "pytester"]
 
 
 def test_importing_wrapkit_does_not_import_pytest() -> None:
-    """Only wrapkit.testing needs pytest; the runtime modules never load it."""
+    """This function checks that only wrapkit.testing needs pytest and the runtime modules never load it."""
     code = (
         "import sys\n"
         "import wrapkit, wrapkit.cache, wrapkit.cli, wrapkit.http, wrapkit.log\n"
@@ -61,7 +64,7 @@ def test_importing_wrapkit_does_not_import_pytest() -> None:
 
 
 def test_reset_throttles_forgets_shared_history() -> None:
-    """A throttle built after the reset does not wait on an earlier request."""
+    """This function checks that a throttle built after the reset does not wait on an earlier request."""
     http.Throttle(1.0, key="reset.example").wait()
     assert "reset.example" in http._SHARED
     reset_throttles()
@@ -71,7 +74,7 @@ def test_reset_throttles_forgets_shared_history() -> None:
 def test_fresh_throttles_keeps_ledgers_under_tmp_path(
     wrapkit_fresh_throttles: None, tmp_path: Path
 ) -> None:
-    """Default ledgers go to tmp_path; an explicit ledger_dir is kept."""
+    """This function checks that default ledgers go to tmp_path and an explicit ledger_dir is kept."""
     assert http._SHARED == {}
     limit = http.RateLimit(per_day=5)
     http.Throttle(limit=limit, key="ledger.example").wait()
@@ -87,7 +90,7 @@ def test_fresh_throttles_keeps_ledgers_under_tmp_path(
 
 
 def test_sleeps_make_retry_loop_instant(wrapkit_sleeps: list[float]) -> None:
-    """A real retry loop records exact, jitter-free waits and never sleeps."""
+    """This function checks that a real retry loop records exact, jitter-free waits and never sleeps."""
     session = FakeSession(FakeResponse(503), FakeResponse(500), FakeResponse(200))
     started = time.perf_counter()
     resp = http.get_with_retries(session, "https://example.test/data")
@@ -98,7 +101,7 @@ def test_sleeps_make_retry_loop_instant(wrapkit_sleeps: list[float]) -> None:
 
 def _patched_time() -> Any:
     """
-    Return what :mod:`wrapkit.http` currently uses as its ``time`` module.
+    This function returns what :mod:`wrapkit.http` currently uses as its ``time`` module.
 
     Returns:
         Any: The module, or the stand-in ``wrapkit_sleeps`` put there.
@@ -107,7 +110,7 @@ def _patched_time() -> Any:
 
 
 def test_sleeps_move_the_throttle_clock(wrapkit_sleeps: list[float]) -> None:
-    """A throttle waits exactly its interval, and the clock moves by the wait."""
+    """This function checks that a throttle waits exactly its interval, and the clock moves by the wait."""
     clock = _patched_time()
     before = clock.monotonic(), clock.time()
     throttle = http.Throttle(0.5)
@@ -121,7 +124,7 @@ def test_sleeps_move_the_throttle_clock(wrapkit_sleeps: list[float]) -> None:
 
 
 def test_sleeps_ignore_negative_waits(wrapkit_sleeps: list[float]) -> None:
-    """A negative sleep is recorded but does not move the clock back."""
+    """This function checks that a negative sleep is recorded but does not move the clock back."""
     clock = _patched_time()
     before = clock.monotonic()
     clock.sleep(-1.0)
@@ -130,12 +133,12 @@ def test_sleeps_ignore_negative_waits(wrapkit_sleeps: list[float]) -> None:
 
 
 def test_sleeps_async(wrapkit_sleeps: list[float]) -> None:
-    """Async retries and throttles record their waits too."""
+    """This function checks that async retries and throttles record their waits too."""
     answers = [httpx.Response(429, headers={"Retry-After": "7"}), httpx.Response(200)]
     throttle = http.AsyncThrottle(0.5)
 
     async def _run() -> list[int]:
-        """Retry once, then take the throttle's next turn."""
+        """This function retries once, then takes the throttle's next turn."""
         transport = httpx.MockTransport(lambda _request: answers.pop(0))
         async with httpx.AsyncClient(transport=transport) as client:
             first = await http.aget_with_retries(
@@ -151,7 +154,7 @@ def test_sleeps_async(wrapkit_sleeps: list[float]) -> None:
 
 def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
     """
-    Run a small suite set up the way a wrapper's conftest uses the module.
+    This function runs a small suite set up the way a wrapper's conftest uses the module.
 
     The conftest imports names before ``pytest_plugins`` loads the module
     (no rewrite warning, even with warnings as errors) and builds the CLI
@@ -215,7 +218,7 @@ def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
 
 def _add_handlers(logger: logging.Logger, flag: str) -> logging.Handler:
     """
-    Attach a flagged handler and a plain one, as a CLI run would.
+    This function attaches a flagged handler and a plain one, as a CLI run would.
 
     Args:
         logger (logging.Logger): The logger.
@@ -235,7 +238,7 @@ def _add_handlers(logger: logging.Logger, flag: str) -> logging.Handler:
 
 @pytest.mark.parametrize("by_name", [True, False])
 def test_reset_cli_logger(by_name: bool) -> None:
-    """Flagged handlers go, others stay, and the level is reset."""
+    """This function checks that flagged handlers go, others stay, and the level is reset."""
     logger = logging.getLogger("wrapkit_testing_demo")
     plain = _add_handlers(logger, "_custom_flag")
     reset_cli_logger(logger.name if by_name else logger, "_custom_flag")
@@ -245,7 +248,7 @@ def test_reset_cli_logger(by_name: bool) -> None:
 
 
 def test_isolated_home(isolated_home: Path, tmp_path: Path) -> None:
-    """``~`` resolves to an empty directory under tmp_path."""
+    """This function checks that ``~`` resolves to an empty directory under tmp_path."""
     assert isolated_home == tmp_path / "home"
     assert list(isolated_home.iterdir()) == []
     assert os.environ["HOME"] == os.environ["USERPROFILE"] == str(isolated_home)
@@ -258,7 +261,7 @@ def test_isolated_home(isolated_home: Path, tmp_path: Path) -> None:
 
 
 def test_fake_response_json() -> None:
-    """A JSON body decodes, with a JSON content type and the status phrase."""
+    """This function checks that a JSON body decodes, with a JSON content type and the status phrase."""
     resp = FakeResponse(json={"a": [1, 2]})
     assert resp.json() == {"a": [1, 2]}
     assert resp.ok
@@ -269,7 +272,7 @@ def test_fake_response_json() -> None:
 
 
 def test_fake_response_text_and_errors() -> None:
-    """A non-JSON body raises ValueError; an error status raises HTTPError."""
+    """This function checks that a non-JSON body raises ValueError and an error status raises HTTPError."""
     resp = FakeResponse(503, text="<html>Down</html>", headers={"Retry-After": "5"})
     assert resp.text == "<html>Down</html>"
     assert resp.content == b"<html>Down</html>"
@@ -284,7 +287,7 @@ def test_fake_response_text_and_errors() -> None:
 
 
 def test_fake_response_content_reason_and_encoding() -> None:
-    """Raw bytes, an unknown status, a custom reason and URL are kept."""
+    """This function checks that raw bytes, an unknown status, a custom reason and URL are kept."""
     resp = FakeResponse(299, content=b"\x00\x01", url="https://example.test/f")
     assert resp.content == b"\x00\x01"
     assert not resp.reason
@@ -298,7 +301,7 @@ def test_fake_response_content_reason_and_encoding() -> None:
 
 
 def test_fake_response_rejects_two_bodies() -> None:
-    """Only one of json, text and content may be given."""
+    """This function checks that only one of json, text and content may be given."""
     with pytest.raises(ValueError, match="at most one"):
         FakeResponse(json={}, text="x")
 
@@ -309,7 +312,7 @@ def test_fake_response_rejects_two_bodies() -> None:
 
 
 def test_fake_session_answers_in_order_and_records() -> None:
-    """Positional answers are used once each; calls are recorded as given."""
+    """This function checks that positional answers are used once each and calls are recorded as given."""
     first, second = FakeResponse(json=1), FakeResponse(json=2)
     session = FakeSession(first, second, requests.ConnectionError("down"))
     assert session.get("https://e.test/a", params={"q": "1"}) is first
@@ -328,7 +331,7 @@ def test_fake_session_answers_in_order_and_records() -> None:
 
 
 def test_fake_session_routes() -> None:
-    """Routes answer by URL substring: fixed answers repeat, lists run out."""
+    """This function checks that routes answer by URL substring: fixed answers repeat, lists run out."""
     meta = FakeResponse(json={"name": "x"})
     page1, page2, fallback = FakeResponse(json=1), FakeResponse(json=2), FakeResponse()
     session = FakeSession(
@@ -344,7 +347,7 @@ def test_fake_session_routes() -> None:
 
 
 def test_fake_session_send_headers_mount_close() -> None:
-    """send() is answered too; headers, mount and close act as a real session."""
+    """This function checks that send() is answered too and headers, mount and close act as a real session."""
     session = FakeSession(FakeResponse(204), FakeResponse(200))
     prepared = requests.Request("DELETE", "https://e.test/x").prepare()
     assert session.send(prepared, timeout=3).status_code == 204
@@ -369,7 +372,7 @@ def test_fake_session_send_headers_mount_close() -> None:
 
 
 def test_sleeps_cover_urllib3_retries(wrapkit_sleeps: list[float]) -> None:
-    """urllib3's backoff and Retry-After waits land on the same fake clock."""
+    """This function checks that urllib3's backoff and Retry-After waits land on the same fake clock."""
 
     def _answer(status: int, retry_after: str | None = None) -> HTTPResponse:
         headers = {"Retry-After": retry_after} if retry_after else {}
@@ -393,13 +396,13 @@ def test_sleeps_cover_urllib3_retries(wrapkit_sleeps: list[float]) -> None:
 def test_adapter_retry_example(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
-    """The module docstring's example: exact waits of an adapter-mode client."""
+    """This function checks the module docstring's example: exact waits of an adapter-mode client."""
     server = wrapkit_http_server
     for status in (503, 503, 503, 200):
         server.reply(status)
 
     class Client(BaseClient):
-        """An adapter-mode client of the local server."""
+        """This class is an adapter-mode client of the local server."""
 
         default_base_url = server.url
         adapter_retry_args: ClassVar[Mapping[str, Any] | None] = {
@@ -417,7 +420,7 @@ def test_adapter_retry_example(
 def test_http_server_answers_from_its_script(
     wrapkit_http_server: ScriptedServer,
 ) -> None:
-    """Any method, answers in order, the last one repeats; requests recorded."""
+    """This function checks that any method gets the answers in order, the last one repeats, and requests are recorded."""
     server = wrapkit_http_server
     assert server.url.startswith("http://127.0.0.1:")
     with requests.Session() as session:
@@ -447,7 +450,7 @@ def test_http_server_answers_from_its_script(
 
 
 def test_http_server_closes() -> None:
-    """close() stops the server; its handler knows only do_* methods."""
+    """This function checks that close() stops the server and its handler knows only do_* methods."""
     server = ScriptedServer()
     server.reply(204)
     assert requests.get(f"{server.url}/", timeout=5).status_code == 204

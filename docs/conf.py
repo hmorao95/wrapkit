@@ -1,11 +1,11 @@
-"""Sphinx configuration for the wrapkit documentation site."""
+"""This module is the Sphinx configuration for the wrapkit documentation site."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from importlib import metadata
-from typing import Any
+from importlib import metadata  # For the installed wrapkit version
+from typing import Any  # For the type hint of the Sphinx application
 
-from wrapkit import layout
+from wrapkit import layout  # For the generated rule and configuration-key tables
 
 project = "wrapkit"
 author = "Hugo Morão"
@@ -61,7 +61,7 @@ html_theme_options = {
 
 def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # ruff: ignore[unused-function-argument] - Sphinx passes the app
     """
-    Replace the ``<!-- layout-reference -->`` marker on the ``layout`` page.
+    This function replaces the ``<!-- layout-reference -->`` marker on the ``layout`` page.
 
     The marker becomes ``wrapkit.layout.reference_markdown()``: the rule
     table and the ``[tool.wrapkit.layout]`` key table.
@@ -79,7 +79,7 @@ def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # 
 
 def setup(app: Any) -> None:  # ruff: ignore[any-type] - Sphinx is only in the docs group
     """
-    Connect ``_layout_reference`` to ``source-read``.
+    This function connects ``_layout_reference`` to ``source-read``.
 
     The layout page then gets its tables from ``wrapkit.layout.RULES`` and
     ``CONFIG_KEYS``.

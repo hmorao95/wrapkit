@@ -1,5 +1,5 @@
 """
-Helpers for data portals that run CKAN's Action API and its DataStore.
+This module provides helpers for data portals that run CKAN's Action API and its DataStore.
 
 A CKAN portal answers every call at ``{base}/api/3/action/{action}`` with the
 same envelope: ``{"success": true, "result": ...}`` or ``{"success": false,
@@ -32,20 +32,20 @@ are converted only where the portal declares their type (see
 :func:`parse_datastore`).
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import datetime as dt
-import json
-import math
-import re
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import urljoin
+import datetime as dt  # For writing dates as SQL literals
+import json  # For encoding the filters and the query object as JSON
+import math  # For rejecting non-finite floats
+import re  # For the pattern that checks action names
+from collections.abc import Mapping  # For recognising JSON objects in answers
+from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and DatastorePage
+from urllib.parse import urljoin  # For resolving a relative next-page link
 
-import pandas as pd
+import pandas as pd  # For the metadata and DataStore frames
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence  # For type hints
 
 __all__ = [
     "MAX_LIMIT",
@@ -120,7 +120,7 @@ _FLAGS = ("datastore_active",)
 
 
 class CKANError(RuntimeError):
-    """A CKAN portal reported an error or sent something CKAN does not send."""
+    """This class signals that a CKAN portal reported an error or sent something CKAN does not send."""
 
 
 # --------------------------------------------------------------------------- #
@@ -128,7 +128,7 @@ class CKANError(RuntimeError):
 # --------------------------------------------------------------------------- #
 def action_url(base: str, action: str, *, version: int | None = 3) -> str:
     """
-    Return the URL of an Action API call.
+    This function returns the URL of an Action API call.
 
     Args:
         base (str): The portal's root URL, such as ``https://ckan.example.org``
@@ -154,7 +154,7 @@ def action_url(base: str, action: str, *, version: int | None = 3) -> str:
 
 def _detail(value: object) -> str:
     """
-    Render a part of an error object as text.
+    This function renders a part of an error object as text.
 
     Args:
         value (object): A message, a list of messages (one field's validation
@@ -173,7 +173,7 @@ def _detail(value: object) -> str:
 
 def _error_text(err: object) -> str:
     """
-    Render the ``error`` object of a failed call.
+    This function renders the ``error`` object of a failed call.
 
     CKAN writes ``{"__type": "Not Found Error", "message": "..."}``; a
     validation error lists messages per field instead (``{"__type":
@@ -205,7 +205,7 @@ def unwrap(
     error: type[Exception] = CKANError,
 ) -> Any:  # ruff: ignore[any-type] - the result of an action is any JSON value
     """
-    Return the ``result`` of an Action API answer, or raise its error.
+    This function returns the ``result`` of an Action API answer, or raises its error.
 
     CKAN answers failed calls with HTTP 400, 403, 404, 409 or 500 and the
     error in the body, so call this on the decoded body before checking the
@@ -244,7 +244,7 @@ def _check_count(
     name: str, value: int | None, *, most: int | None = None, required: bool = False
 ) -> None:
     """
-    Check that a count argument is a whole number in range.
+    This function checks that a count argument is a whole number in range.
 
     Args:
         name (str): The argument name, for the error message.
@@ -278,7 +278,7 @@ def package_search_params(
     max_rows: int = MAX_ROWS,
 ) -> list[tuple[str, str]]:
     """
-    Build the query parameters of a ``package_search`` call.
+    This function builds the query parameters of a ``package_search`` call.
 
     ``q`` and ``fq`` are Solr queries, passed as given: CKAN parses them, so
     they cannot reach the database.
@@ -307,7 +307,7 @@ def package_search_params(
 
 def _cell(value: object) -> object:
     """
-    Return a metadata value for a frame cell; an organization becomes its name.
+    This function returns a metadata value for a frame cell; an organization becomes its name.
 
     Args:
         value (object): A package or resource field.
@@ -326,7 +326,7 @@ def _metadata_frame(
     error: type[Exception],
 ) -> pd.DataFrame:
     """
-    Build a frame of package or resource metadata with typed columns.
+    This function builds a frame of package or resource metadata with typed columns.
 
     Args:
         items (Sequence[Any]): The packages or resources.
@@ -367,7 +367,7 @@ def packages_frame(
     error: type[Exception] = CKANError,
 ) -> pd.DataFrame:
     """
-    Build a frame of packages (datasets) from ``package_search`` or ``package_show``.
+    This function builds a frame of packages (datasets) from ``package_search`` or ``package_show``.
 
     Args:
         packages (Sequence[Mapping[str, Any]]): The packages: a
@@ -395,7 +395,7 @@ def resources_frame(
     error: type[Exception] = CKANError,
 ) -> pd.DataFrame:
     """
-    Build a frame of the resources (files and tables) of one or more packages.
+    This function builds a frame of the resources (files and tables) of one or more packages.
 
     Args:
         packages (Mapping[str, Any] | Sequence[Mapping[str, Any]]): A
@@ -433,7 +433,7 @@ _SCALARS = (str, int, float, bool)
 
 def _filters_json(filters: Mapping[str, Any]) -> str:
     """
-    Encode ``datastore_search`` filters as JSON, checking their shape.
+    This function encodes ``datastore_search`` filters as JSON, checking their shape.
 
     Args:
         filters (Mapping[str, Any]): Column to a value, or to a list of values
@@ -475,7 +475,7 @@ def _filters_json(filters: Mapping[str, Any]) -> str:
 
 def _names(value: str | Iterable[str], what: str) -> str:
     """
-    Join column names (or sort clauses) with commas, checking each.
+    This function joins column names (or sort clauses) with commas, checking each.
 
     Args:
         value (str | Iterable[str]): One string, which may hold several
@@ -510,7 +510,7 @@ def datastore_params(  # ruff: ignore[too-many-arguments] - one keyword per data
     max_limit: int = MAX_LIMIT,
 ) -> list[tuple[str, str]]:
     """
-    Build the query parameters of a ``datastore_search`` call.
+    This function builds the query parameters of a ``datastore_search`` call.
 
     The DataStore quotes column names and binds values itself, so none of
     these can change the query it runs.
@@ -571,7 +571,7 @@ def datastore_params(  # ruff: ignore[too-many-arguments] - one keyword per data
 
 def page_offsets(total: int, *, limit: int, offset: int = 0) -> list[int]:
     """
-    Return the offsets of the calls that read ``total`` rows, ``limit`` at a time.
+    This function returns the offsets of the calls that read ``total`` rows, ``limit`` at a time.
 
     Args:
         total (int): The number of matching rows (a result's ``total``).
@@ -601,7 +601,7 @@ def page_offsets(total: int, *, limit: int, offset: int = 0) -> list[int]:
 # --------------------------------------------------------------------------- #
 def sql_identifier(name: str) -> str:
     """
-    Quote a column name or resource id for ``datastore_search_sql``.
+    This function quotes a column name or resource id for ``datastore_search_sql``.
 
     The name is wrapped in double quotes, with any double quote in it doubled
     (PostgreSQL's rule), so it is read as one identifier whatever it holds and
@@ -633,7 +633,7 @@ def sql_identifier(name: str) -> str:
 
 def sql_literal(value: object) -> str:
     r"""
-    Render a value as a PostgreSQL literal for ``datastore_search_sql``.
+    This function renders a value as a PostgreSQL literal for ``datastore_search_sql``.
 
     Text is wrapped in single quotes with any single quote doubled. Text with
     a backslash is written as an escape string (``E'...'``) with the
@@ -685,7 +685,7 @@ def sql_literal(value: object) -> str:
 # --------------------------------------------------------------------------- #
 class DatastorePage(NamedTuple):
     """
-    One ``datastore_search`` or ``datastore_search_sql`` result.
+    This class holds one ``datastore_search`` or ``datastore_search_sql`` result.
 
     Attributes:
         total (int | None): The rows that match the query, ``None`` when
@@ -706,7 +706,7 @@ class DatastorePage(NamedTuple):
 
 def _to_int(values: pd.Series) -> pd.Series:
     """
-    Convert a column to nullable integers.
+    This function converts a column to nullable integers.
 
     Args:
         values (pd.Series): JSON numbers (or numeric text) and ``None``.
@@ -719,7 +719,7 @@ def _to_int(values: pd.Series) -> pd.Series:
 
 def _to_float(values: pd.Series) -> pd.Series:
     """
-    Convert a column to floats.
+    This function converts a column to floats.
 
     Args:
         values (pd.Series): JSON numbers (or numeric text) and ``None``.
@@ -732,7 +732,7 @@ def _to_float(values: pd.Series) -> pd.Series:
 
 def _to_bool(values: pd.Series) -> pd.Series:
     """
-    Convert a column to nullable booleans.
+    This function converts a column to nullable booleans.
 
     Args:
         values (pd.Series): JSON booleans and ``None``.
@@ -745,7 +745,7 @@ def _to_bool(values: pd.Series) -> pd.Series:
 
 def _to_time(values: pd.Series) -> pd.Series:
     """
-    Convert a date or timestamp column without a time zone.
+    This function converts a date or timestamp column without a time zone.
 
     Args:
         values (pd.Series): ISO 8601 text and ``None``.
@@ -758,7 +758,7 @@ def _to_time(values: pd.Series) -> pd.Series:
 
 def _to_utc(values: pd.Series) -> pd.Series:
     """
-    Convert a timestamp column with a time zone to UTC.
+    This function converts a timestamp column with a time zone to UTC.
 
     Args:
         values (pd.Series): ISO 8601 text with offsets and ``None``.
@@ -794,7 +794,7 @@ def parse_datastore(
     error: type[Exception] = CKANError,
 ) -> DatastorePage:
     """
-    Turn a ``datastore_search`` or ``datastore_search_sql`` result into a frame.
+    This function turns a ``datastore_search`` or ``datastore_search_sql`` result into a frame.
 
     The columns follow the result's ``fields``, in order, without the
     DataStore's internal ``_id`` and ``_full_text``. A column is converted

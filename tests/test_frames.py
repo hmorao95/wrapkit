@@ -1,14 +1,14 @@
-"""Tests for :mod:`wrapkit.frames`."""
+"""This module tests :mod:`wrapkit.frames`."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import builtins
-from typing import Any
+import builtins  # For patching __import__ to hide polars
+from typing import Any  # For type hints
 
-import pandas as pd
-import pytest
+import pandas as pd  # For the input frames and the expected timestamps
+import pytest  # For parametrize, raises and monkeypatch
 
-from wrapkit import frames
+from wrapkit import frames  # For the module under test
 
 
 @pytest.mark.parametrize(
@@ -21,7 +21,7 @@ from wrapkit import frames
     ],
 )
 def test_snake(raw: str, expected: str) -> None:
-    """Names become snake_case."""
+    """This function checks that names become snake_case."""
     assert frames.snake(raw) == expected
 
 
@@ -36,13 +36,13 @@ def test_snake(raw: str, expected: str) -> None:
     ],
 )
 def test_snake_acronyms(raw: str, default: str, with_acronyms: str) -> None:
-    """By default acronyms stay glued; ``acronyms=True`` splits them off."""
+    """This function checks that acronyms stay glued by default and that ``acronyms=True`` splits them off."""
     assert frames.snake(raw) == default
     assert frames.snake(raw, acronyms=True) == with_acronyms
 
 
 def test_empty_tidy_dtypes() -> None:
-    """The empty shape has the tidy columns and dtypes."""
+    """This function checks that the empty shape has the tidy columns and dtypes."""
     empty = frames.empty_tidy(["area", "variable"])
     assert list(empty.columns) == ["date", "area", "variable", "value", "unit"]
     assert str(empty["date"].dtype) == "datetime64[ns]"
@@ -51,7 +51,7 @@ def test_empty_tidy_dtypes() -> None:
 
 
 def test_tidy_frame_orders_casts_and_sorts() -> None:
-    """Columns, dtypes and sort order follow the shared shape."""
+    """This function checks that columns, dtypes and sort order follow the shared shape."""
     raw = pd.DataFrame(
         {
             "extra": [1, 2, 3],
@@ -75,7 +75,7 @@ def test_tidy_frame_orders_casts_and_sorts() -> None:
 
 
 def test_tidy_frame_adds_missing_unit_and_handles_empty() -> None:
-    """A missing unit column is all <NA>; an empty input gives the empty shape."""
+    """This function checks that a missing unit column is all <NA> and that an empty input gives the empty shape."""
     tidy = frames.tidy_frame(
         pd.DataFrame({"date": ["2024"], "k": ["a"], "value": [1]}), ["k"]
     )
@@ -89,13 +89,13 @@ def test_tidy_frame_adds_missing_unit_and_handles_empty() -> None:
 
 
 def test_as_polars() -> None:
-    """A pandas frame converts to polars."""
+    """This function checks that a pandas frame converts to polars."""
     out = frames.as_polars(pd.DataFrame({"a": [1, 2]}), "x-api")
     assert out.shape == (2, 1)
 
 
 def test_as_polars_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without polars the error names the wrapper's extra."""
+    """This function checks that the error names the wrapper's extra when polars is missing."""
     real_import = builtins.__import__
 
     def _no_polars(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -128,14 +128,14 @@ def test_as_polars_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     ],
 )
 def test_period_bounds(label: str, start: str, end: str) -> None:
-    """Year, quarter and month labels cover their whole period."""
+    """This function checks that year, quarter and month labels cover their whole period."""
     assert frames.period_start(label) == pd.Timestamp(start)
     assert frames.period_end(label) == pd.Timestamp(end)
 
 
 @pytest.mark.parametrize("label", ["soon", "", "  ", "2024-13", "13/2024"])
 def test_period_bad_label(label: str) -> None:
-    """Unparseable labels raise ValueError."""
+    """This function checks that unparseable labels raise ValueError."""
     with pytest.raises(ValueError, match="Cannot parse period"):
         frames.period_end(label)
 
@@ -151,19 +151,19 @@ def test_period_bad_label(label: str) -> None:
     ],
 )
 def test_snake_non_ascii(raw: str, expected: str) -> None:
-    """Accents are dropped and umlauts spelled out, not turned into underscores."""
+    """This function checks that accents are dropped and umlauts spelled out, not turned into underscores."""
     assert frames.snake(raw) == expected
 
 
 @pytest.mark.parametrize("label", ["2024-M06", "2024M06", "2024-M6", "2024m6"])
 def test_sdmx_month_labels(label: str) -> None:
-    """The SDMX month spelling is a whole month, not 2024-01-01 00:00:06."""
+    """This function checks that the SDMX month spelling is a whole month, not 2024-01-01 00:00:06."""
     assert frames.period_start(label) == pd.Timestamp("2024-06-01")
     assert frames.period_end(label) == pd.Timestamp("2024-07-01")
 
 
 @pytest.mark.parametrize("label", ["2024-M13", "2024-M00"])
 def test_sdmx_month_out_of_range_is_an_error(label: str) -> None:
-    """A month number outside 1-12 is not silently read as a time of day."""
+    """This function checks that a month number outside 1-12 is not silently read as a time of day."""
     with pytest.raises(ValueError, match="Cannot parse period"):
         frames.period_start(label)

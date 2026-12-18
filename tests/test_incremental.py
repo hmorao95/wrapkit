@@ -1,22 +1,22 @@
-"""Tests for :mod:`wrapkit.incremental`."""
+"""This module tests :mod:`wrapkit.incremental`."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import warnings
-from typing import TYPE_CHECKING
+import warnings  # For turning pandas warnings into errors
+from typing import TYPE_CHECKING  # For importing Path for type hints only
 
-import numpy as np
-import pandas as pd
+import numpy as np  # For NaN and the random floats
+import pandas as pd  # For the fetched and stored frames
 
-from wrapkit import incremental
+from wrapkit import incremental  # For the module under test
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from pathlib import Path  # For the tmp_path type hints
 
 
 def _fresh() -> pd.DataFrame:
     """
-    Return a small fetched frame.
+    This function returns a small fetched frame.
 
     Returns:
         pd.DataFrame: Keys ``period``/``code``, value ``v``.
@@ -31,7 +31,7 @@ def _fresh() -> pd.DataFrame:
 
 
 def test_key_strings_normalises_dates_and_missing() -> None:
-    """Dates become one ISO format and missing values ""."""
+    """This function checks that dates become one ISO format and missing values ""."""
     frame = pd.DataFrame(
         {"date": ["2024-01-01", "2024-01-02T00:00:00"], "k": [1, None]}
     )
@@ -41,7 +41,7 @@ def test_key_strings_normalises_dates_and_missing() -> None:
 
 
 def test_key_strings_writes_whole_decimals_as_integers() -> None:
-    """``110.0`` and ``110`` give one key; codes and real decimals are kept."""
+    """This function checks that ``110.0`` and ``110`` give one key while codes and real decimals are kept."""
     floats = pd.DataFrame({"k": [110.0, -3.0, 2.5, np.nan]})
     text = pd.DataFrame({"k": ["110.0", "-3.00", "2.50", "01", "1e3", "A.0"]})
     assert incremental.key_strings(floats, ["k"])["k"].tolist() == [
@@ -61,7 +61,7 @@ def test_key_strings_writes_whole_decimals_as_integers() -> None:
 
 
 def test_int_and_float_keys_match_across_runs(tmp_path: Path) -> None:
-    """A revision is not added as a new row when the key's dtype flips."""
+    """This function checks that a revision is not added as a new row when the key's dtype flips."""
     path = tmp_path / "s.csv"
     # First run: the key column had a gap, so it was float and stored as 110.0.
     pd.DataFrame({"k": [110.0, np.nan], "v": [1.0, 2.0]}).to_csv(path, index=False)
@@ -76,7 +76,7 @@ def test_int_and_float_keys_match_across_runs(tmp_path: Path) -> None:
 
 
 def test_select_new_without_history_returns_all() -> None:
-    """With nothing stored every row is new."""
+    """This function checks that every row is new when nothing is stored."""
     fresh = _fresh()
     assert (
         incremental.select_new(fresh, fresh.iloc[0:0], ["period", "code"], ["v"])
@@ -85,7 +85,7 @@ def test_select_new_without_history_returns_all() -> None:
 
 
 def test_select_new_finds_new_and_revised(tmp_path: Path) -> None:
-    """New keys and changed values are selected; NaN equals NaN."""
+    """This function checks that new keys and changed values are selected and that NaN equals NaN."""
     stored = _fresh().iloc[:2].copy()
     stored.loc[0, "v"] = 0.5  # revised since
     path = tmp_path / "s.csv"
@@ -101,7 +101,7 @@ def test_select_new_finds_new_and_revised(tmp_path: Path) -> None:
 
 
 def test_read_existing_frame_and_missing_file(tmp_path: Path) -> None:
-    """A frame is copied; a missing file is an empty frame shaped like fresh."""
+    """This function checks that a frame is copied and a missing file is an empty frame shaped like fresh."""
     fresh = _fresh()
     copy = incremental.read_existing(fresh, fresh, text_cols=["period", "nope"])
     assert copy is not fresh
@@ -112,7 +112,7 @@ def test_read_existing_frame_and_missing_file(tmp_path: Path) -> None:
 
 
 def test_upsert_fresh_wins_and_history_kept(tmp_path: Path) -> None:
-    """Clashing keys take the fresh row; old rows stay; dates unify; sorted."""
+    """This function checks that clashing keys take the fresh row, old rows stay, dates unify and the result is sorted."""
     stored = pd.DataFrame(
         {"date": ["2023-12-01", "2024-01-01"], "k": ["a", "a"], "value": [9.0, 1.0]}
     )
@@ -135,7 +135,7 @@ def test_upsert_fresh_wins_and_history_kept(tmp_path: Path) -> None:
 
 
 def test_read_existing_empty_file(tmp_path: Path) -> None:
-    """A zero-byte CSV counts as no prior extract instead of crashing."""
+    """This function checks that a zero-byte CSV counts as no prior extract instead of crashing."""
     path = tmp_path / "empty.csv"
     path.touch()
     out = incremental.read_existing(path, _fresh(), ["v"])
@@ -144,7 +144,7 @@ def test_read_existing_empty_file(tmp_path: Path) -> None:
 
 
 def test_select_new_wide_frame_does_not_fragment(tmp_path: Path) -> None:
-    """Hundreds of value columns, read back from a CSV, compare without a warning."""
+    """This function checks that hundreds of value columns, read back from a CSV, compare without a warning."""
     values = [f"m{i}" for i in range(200)]
     stored = pd.DataFrame({"k": ["a", "b"], **{c: [1.0, 2.0] for c in values}})
     path = tmp_path / "wide.csv"
@@ -160,7 +160,7 @@ def test_select_new_wide_frame_does_not_fragment(tmp_path: Path) -> None:
 
 
 def test_upsert_numeric_sort() -> None:
-    """``numeric_cols`` sort as numbers, text from a CSV included."""
+    """This function checks that ``numeric_cols`` sort as numbers, text from a CSV included."""
     stored = pd.DataFrame({"code": ["10", "9"], "year": ["2024", "2024"]})
     fresh = pd.DataFrame({"code": [100, 2], "year": ["2024", "2024"]})
     by_text = incremental.upsert(stored, fresh, ["code", "year"], date_cols=())
@@ -172,7 +172,7 @@ def test_upsert_numeric_sort() -> None:
 
 
 def test_read_existing_reads_floats_back_exactly(tmp_path: Path) -> None:
-    """Full-precision floats survive the CSV round trip bit for bit."""
+    """This function checks that full-precision floats survive the CSV round trip bit for bit."""
     values = np.random.default_rng(0).random(2000) * 1000
     fresh = pd.DataFrame({"k": [str(i) for i in range(len(values))], "v": values})
     fresh.loc[0, "v"] = np.nan
@@ -186,7 +186,7 @@ def test_read_existing_reads_floats_back_exactly(tmp_path: Path) -> None:
 
 
 def test_read_existing_number_parse_keeps_ints_and_junk(tmp_path: Path) -> None:
-    """Whole numbers stay integers and text that is not a number is missing."""
+    """This function checks that whole numbers stay integers and text that is not a number is missing."""
     path = tmp_path / "s.csv"
     path.write_text("k,n,v\na,1,x\nb,2,1.5\n", encoding="utf-8")
     existing = incremental.read_existing(path, pd.DataFrame(), ["n", "v"])
@@ -197,7 +197,7 @@ def test_read_existing_number_parse_keeps_ints_and_junk(tmp_path: Path) -> None:
 
 
 def test_read_existing_keeps_na_like_codes(tmp_path: Path) -> None:
-    """Codes such as "NA" (Namibia) survive a CSV round trip; blanks stay NaN."""
+    """This function checks that codes such as "NA" (Namibia) survive a CSV round trip and blanks stay NaN."""
     fresh = pd.DataFrame(
         {
             "date": ["2024-01-01"] * 4,
@@ -217,7 +217,7 @@ def test_read_existing_keeps_na_like_codes(tmp_path: Path) -> None:
 
 
 def test_select_new_compares_nullable_missing_values() -> None:
-    """A value going between <NA> and text counts as a revision, not a crash."""
+    """This function checks that a value going between <NA> and text counts as a revision, not a crash."""
     existing = pd.DataFrame(
         {"date": ["2024-01-01", "2024-01-02"], "v": [1.0, 2.0], "unit": ["TWh", None]}
     )
@@ -230,7 +230,7 @@ def test_select_new_compares_nullable_missing_values() -> None:
 
 
 def test_key_strings_keeps_dst_hours_and_fractions_apart() -> None:
-    """Aware times key in UTC; a fraction of a second is part of the key."""
+    """This function checks that aware times key in UTC and a fraction of a second is part of the key."""
     stamps = pd.to_datetime(
         ["2024-10-27T02:00:00+02:00", "2024-10-27T02:00:00+01:00"], utc=True
     ).tz_convert("Europe/Berlin")
@@ -251,7 +251,7 @@ def test_key_strings_keeps_dst_hours_and_fractions_apart() -> None:
 
 
 def test_dst_hours_survive_a_csv_round_trip(tmp_path: Path) -> None:
-    """Both 02:00 hours of the DST change are kept and match on the next run."""
+    """This function checks that both 02:00 hours of the DST change are kept and match on the next run."""
     stamps = pd.to_datetime(
         [
             "2024-10-27T01:00:00+02:00",
@@ -275,7 +275,7 @@ def test_dst_hours_survive_a_csv_round_trip(tmp_path: Path) -> None:
 
 
 def test_read_existing_text_cols_keep_missing(tmp_path: Path) -> None:
-    """A blank stored label stays missing, so it matches the fresh row again."""
+    """This function checks that a blank stored label stays missing, so it matches the fresh row again."""
     path = tmp_path / "x.csv"
     pd.DataFrame({"period": ["2024-01", None], "v": [1.0, 2.0]}).to_csv(
         path, index=False

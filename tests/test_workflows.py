@@ -1,5 +1,5 @@
 """
-Tests for the shared wrapper workflows in ``.github/workflows``.
+This module tests the shared wrapper workflows in ``.github/workflows``.
 
 ``wrapper-ci.yml`` and ``wrapper-docs.yml`` are called by the wrappers' own
 workflows, so their inputs, types and defaults are an interface like any
@@ -7,15 +7,15 @@ function signature. These tests pin that interface and check that every
 action they use is pinned to a commit.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import json
-import re
-from pathlib import Path
-from typing import Any
+import json  # For decoding the default ``python-versions`` list
+import re  # For the SHA-pin and ``uses:`` line patterns
+from pathlib import Path  # For the workflow directory and its files
+from typing import Any  # For type hints of the parsed YAML
 
-import pytest
-import yaml
+import pytest  # For parametrizing the tests over the workflows
+import yaml  # For parsing the workflow files
 
 #: The repository's workflow directory.
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -44,7 +44,7 @@ _USES_LINE = re.compile(r"^\s*(?:- )?uses: \S+@[0-9a-f]{40} # v\d[\w.-]*$")
 
 def _load(name: str) -> dict[Any, Any]:
     """
-    Parse one workflow file.
+    This function parses one workflow file.
 
     Args:
         name: The file name in ``.github/workflows``.
@@ -59,7 +59,7 @@ def _load(name: str) -> dict[Any, Any]:
 
 def _triggers(workflow: dict[Any, Any]) -> dict[str, Any]:
     """
-    Return a workflow's ``on:`` mapping.
+    This function returns a workflow's ``on:`` mapping.
 
     Args:
         workflow: A parsed workflow.
@@ -74,7 +74,7 @@ def _triggers(workflow: dict[Any, Any]) -> dict[str, Any]:
 
 def _steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
     """
-    Collect the steps of every job, in file order.
+    This function collects the steps of every job, in file order.
 
     Args:
         workflow: A parsed workflow.
@@ -87,7 +87,7 @@ def _steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
 
 def _step(workflow: dict[Any, Any], name: str) -> dict[str, Any]:
     """
-    Find a step by its name.
+    This function finds a step by its name.
 
     Args:
         workflow: A parsed workflow.
@@ -102,13 +102,13 @@ def _step(workflow: dict[Any, Any], name: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize("name", sorted(_INPUTS))
 def test_called_only_as_reusable_workflow(name: str) -> None:
-    """The shared workflows run only when another workflow calls them."""
+    """This function checks that the shared workflows run only when another workflow calls them."""
     assert set(_triggers(_load(name))) == {"workflow_call"}
 
 
 @pytest.mark.parametrize("name", sorted(_INPUTS))
 def test_inputs_types_and_defaults(name: str) -> None:
-    """Each declared input has the documented type and default, and is optional."""
+    """This function checks that each declared input has the documented type and default, and is optional."""
     inputs = _triggers(_load(name))["workflow_call"]["inputs"]
     assert set(inputs) == set(_INPUTS[name])
     for key, (kind, default) in _INPUTS[name].items():
@@ -122,7 +122,7 @@ def test_inputs_types_and_defaults(name: str) -> None:
 
 @pytest.mark.parametrize("name", sorted(_INPUTS))
 def test_reads_contents_and_takes_no_secrets(name: str) -> None:
-    """Workflow-level permissions are read-only and no secret is declared or read."""
+    """This function checks that workflow-level permissions are read-only and no secret is declared or read."""
     workflow = _load(name)
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets" not in _triggers(workflow)["workflow_call"]
@@ -131,7 +131,7 @@ def test_reads_contents_and_takes_no_secrets(name: str) -> None:
 
 @pytest.mark.parametrize("name", sorted(_INPUTS))
 def test_actions_pinned_to_commit(name: str) -> None:
-    """Every ``uses:`` is a 40-hex commit SHA, with the release tag in a comment."""
+    """This function checks that every ``uses:`` is a 40-hex commit SHA, with the release tag in a comment."""
     workflow = _load(name)
     uses = [step["uses"] for step in _steps(workflow) if "uses" in step]
     assert uses
@@ -145,7 +145,7 @@ def test_actions_pinned_to_commit(name: str) -> None:
 
 
 def test_pins_agree_across_workflows() -> None:
-    """An action is pinned to the same commit in every workflow of the repository."""
+    """This function checks that an action is pinned to the same commit in every workflow of the repository."""
     pins: dict[str, set[str]] = {}
     for path in sorted(_WORKFLOWS.glob("*.yml")):
         for step in _steps(_load(path.name)):
@@ -158,7 +158,7 @@ def test_pins_agree_across_workflows() -> None:
 
 @pytest.mark.parametrize("name", sorted(_INPUTS))
 def test_checkout_does_not_persist_credentials(name: str) -> None:
-    """The checkout leaves no token in the working copy."""
+    """This function checks that the checkout leaves no token in the working copy."""
     checkouts = [
         step
         for step in _steps(_load(name))
@@ -170,7 +170,7 @@ def test_checkout_does_not_persist_credentials(name: str) -> None:
 
 
 def test_ci_runs_one_job_per_python_version() -> None:
-    """The matrix comes from ``python-versions`` and every uv command uses it."""
+    """This function checks that the matrix comes from ``python-versions`` and every uv command uses it."""
     workflow = _load("wrapper-ci.yml")
     (job,) = workflow["jobs"].values()
     assert job["strategy"]["matrix"]["python"] == (
@@ -183,7 +183,7 @@ def test_ci_runs_one_job_per_python_version() -> None:
 
 
 def test_ci_steps_match_the_wrapper_gate() -> None:
-    """The checks run in the wrappers' order, each as its own step."""
+    """This function checks that the checks run in the wrappers' order, each as its own step."""
     workflow = _load("wrapper-ci.yml")
     runs = {
         step["name"]: step.get("run") for step in _steps(workflow) if "name" in step
@@ -233,14 +233,14 @@ def test_ci_steps_match_the_wrapper_gate() -> None:
 def test_ci_optional_steps_follow_their_input(
     step: str, condition: str, command: str
 ) -> None:
-    """``ty``, ``interrogate`` and ``layout-check`` switch their own step."""
+    """This function checks that ``ty``, ``interrogate`` and ``layout-check`` switch their own step."""
     found = _step(_load("wrapper-ci.yml"), step)
     assert found["if"] == condition
     assert found["run"] == command
 
 
 def test_ci_inputs_reach_the_shell_through_env() -> None:
-    """String inputs are read from the environment, never pasted into a script."""
+    """This function checks that string inputs are read from the environment, never pasted into a script."""
     workflow = _load("wrapper-ci.yml")
     for step in _steps(workflow):
         assert "${{" not in step.get("run", ""), step.get("name")
@@ -254,7 +254,7 @@ def test_ci_inputs_reach_the_shell_through_env() -> None:
 
 
 def test_docs_build_and_deploy() -> None:
-    """The site builds with warnings as errors; only an asked-for push deploys."""
+    """This function checks that the site builds with warnings as errors; only an asked-for push deploys."""
     workflow = _load("wrapper-docs.yml")
     jobs = workflow["jobs"]
     assert set(jobs) == {"build", "deploy"}
