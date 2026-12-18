@@ -9,7 +9,7 @@ Instructions for AI coding agents working in this repository.
 tidy frames, incremental updates, file output, python-fire helpers, SDMX
 parsing, and request building and parsing for the .Stat Suite, OData, CKAN
 and Opendatasoft platforms). The wrappers depend on its PyPI release by minor
-range (`wrapkit>=0.8,<0.9`). The repository is public: it must only hold
+range (`wrapkit>=0.9,<0.10`). The repository is public: it must only hold
 generic code, never a key, token, endpoint secret or anything specific to one
 data source.
 
