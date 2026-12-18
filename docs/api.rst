@@ -31,6 +31,12 @@ API reference
 .. automodule:: wrapkit.testing
    :members:
 
+``wrapkit.layout``
+------------------
+
+.. automodule:: wrapkit.layout
+   :members:
+
 ``wrapkit.frames``
 ------------------
 
