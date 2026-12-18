@@ -7,6 +7,7 @@ import dataclasses
 import itertools
 import logging
 import math
+import re
 import time
 from typing import Any, cast
 
@@ -1152,19 +1153,29 @@ def test_growth_sets_the_backoff_base() -> None:
     assert [EXACT.wait(a) for a in (1, 2, 3, 4, 5, 6)] == [1, 2, 4, 8, 16, 30]
 
 
+def test_growth_below_one_shrinks_the_backoff(sleeps: list[float]) -> None:
+    """growth=0.5 halves each wait."""
+    policy = http.RetryPolicy(growth=0.5, backoff=4.0, jitter=False)
+    assert [policy.wait(a) for a in (1, 2, 3, 4)] == [4.0, 2.0, 1.0, 0.5]
+    session: Any = _Session([_Resp(500), _Resp(500), _Resp(200)])
+    assert http.get_with_retries(session, "u", policy=policy).status_code == 200
+    assert sleeps == [4.0, 2.0]
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"growth": 0.5},
+        {"growth": 0.0},
+        {"growth": -2.0},
         {"growth": math.nan},
         {"backoff": -1.0},
         {"backoff": math.nan},
     ],
 )
-def test_policy_rejects_a_shrinking_or_negative_backoff(
+def test_policy_rejects_a_non_positive_growth_or_negative_backoff(
     kwargs: dict[str, Any],
 ) -> None:
-    """Growth below 1 and a negative backoff are refused at once."""
+    """Growth of 0 or less and a negative backoff are refused at once."""
     with pytest.raises(ValueError, match="RetryPolicy"):
         http.RetryPolicy(**kwargs)
 
@@ -1254,6 +1265,74 @@ def test_chosen_transport_errors(sleeps: list[float]) -> None:
     with pytest.raises(httpx.ConnectError):
         asyncio.run(http.aget_with_retries(refused, "u", policy=apolicy))
     assert sleeps == [1.0, 1.0]
+
+
+def test_transport_exclude_wins_over_a_parent(sleeps: list[float]) -> None:
+    """An excluded subclass is raised at once while its parent is retried."""
+    policy = http.RetryPolicy(
+        transport_errors=(requests.ConnectionError, requests.Timeout),
+        transport_exclude=(requests.exceptions.SSLError,),
+        jitter=False,
+    )
+    session: Any = _Session([requests.ConnectionError("down"), _Resp(200)])
+    assert http.get_with_retries(session, "u", policy=policy).status_code == 200
+    handshake: Any = _Session([requests.exceptions.SSLError("handshake"), _Resp(200)])
+    with pytest.raises(requests.exceptions.SSLError):
+        http.get_with_retries(handshake, "u", policy=policy)
+    assert len(handshake.calls) == 1
+    default: Any = _Session([requests.exceptions.SSLError("handshake"), _Resp(200)])
+    assert http.get_with_retries(default, "u", policy=EXACT).status_code == 200
+    assert http.RetryPolicy().transport_exclude == ()
+    apolicy = http.RetryPolicy(transport_exclude=(httpx.ReadTimeout,), jitter=False)
+    asession: Any = _AsyncSession([httpx.ConnectTimeout("t"), _Resp(200)])
+    done = asyncio.run(http.aget_with_retries(asession, "u", policy=apolicy))
+    assert done.status_code == 200
+    slow: Any = _AsyncSession([httpx.ReadTimeout("t"), _Resp(200)])
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(http.aget_with_retries(slow, "u", policy=apolicy))
+    assert sleeps == [1.0, 1.0, 1.0]
+
+
+def test_retry_error_vetoes_a_retry(sleeps: list[float]) -> None:
+    """retry_error is asked only for retries the types allow, while one is left."""
+    asked: list[tuple[str, int]] = []
+
+    def _first_only(exc: BaseException, attempt: int) -> bool:
+        asked.append((type(exc).__name__, attempt))
+        return attempt < 2
+
+    error = requests.ConnectionError("down")
+    session: Any = _MethodSession([error, error, _Resp(200)])
+    with pytest.raises(requests.ConnectionError):
+        http.request_with_retries(
+            session, "POST", "u", policy=EXACT, retry_error=_first_only
+        )
+    assert asked == [("ConnectionError", 1), ("ConnectionError", 2)]
+    assert sleeps == [1.0]
+    asked.clear()
+    odd: Any = _Session([requests.exceptions.InvalidURL("bad"), error])
+    with pytest.raises(requests.exceptions.InvalidURL):
+        http.get_with_retries(odd, "u", retry_error=_first_only)
+    last: Any = _Session([error])
+    with pytest.raises(requests.ConnectionError):
+        http.get_with_retries(
+            last, "u", policy=http.RetryPolicy(max_retries=0), retry_error=_first_only
+        )
+    assert asked == []  # not retried by type, or no retry left
+    aerror = httpx.ConnectError("down")
+    asession: Any = _AsyncMethodSession([aerror, aerror, _Resp(200)])
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(
+            http.arequest_with_retries(
+                asession, "PUT", "u", policy=EXACT, retry_error=_first_only
+            )
+        )
+    aget: Any = _AsyncSession([aerror, _Resp(200)])
+    done = asyncio.run(
+        http.aget_with_retries(aget, "u", policy=EXACT, retry_error=lambda *_: True)
+    )
+    assert done.status_code == 200
+    assert asked == [("ConnectError", 1), ("ConnectError", 2)]
 
 
 def test_retry_event_is_public() -> None:
@@ -1448,6 +1527,195 @@ def test_aretry_answer(sleeps: list[float]) -> None:
     assert done.json() == {}
 
 
+def _blocked(resp: Any, attempt: int) -> http.AnswerRetry | None:
+    """
+    Retry a 429 after a 60-second block, starting the attempt count afresh.
+
+    Args:
+        resp (Any): The answer.
+        attempt (int): The attempt that got it.
+
+    Returns:
+        http.AnswerRetry | None: The retry for a 429, else ``None``.
+    """
+    del attempt  # the same block whatever the attempt
+    return http.AnswerRetry(60.0, restart=True) if resp.status_code == 429 else None
+
+
+#: Five status and transport retries, and three answer retries of their own.
+APART = http.RetryPolicy(max_retries=4, answer_retries=3, jitter=False)
+
+
+def test_answer_retry_is_public() -> None:
+    """AnswerRetry is exported and frozen; RetryEvent.kind is left out of ==."""
+    assert {"AnswerRetry", "RetryKind"} <= set(http.__all__)
+    retry = http.AnswerRetry(2.0)
+    assert not retry.restart
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(retry, "wait", 3.0)  # ruff: ignore[set-attr-with-constant] - assigning the frozen field directly fails type checking
+    event = http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 200", 200, kind="answer")
+    assert event == http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 200", 200)
+    assert http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 503").kind == "status"
+    assert http.RetryPolicy().answer_retries is None
+
+
+def test_answer_retry_restarts_the_count(sleeps: list[float]) -> None:
+    """A restart gives the 503s after a 429 the whole of max_retries again."""
+    events: list[http.RetryEvent] = []
+    attempts: list[int] = []
+    script = [_Resp(429), *[_Resp(503)] * 4, _Resp(200)]
+    resp = http.get_with_retries(
+        cast("Any", _Session(script)),
+        "u",
+        policy=APART,
+        retry_answer=_blocked,
+        on_retry=events.append,
+        before_attempt=attempts.append,
+    )
+    assert resp.status_code == 200
+    assert sleeps == [60.0, 1.0, 2.0, 4.0, 8.0]  # the backoff starts again too
+    assert attempts == [1, 1, 2, 3, 4, 5]
+    assert [(e.kind, e.attempt, e.attempts) for e in events] == [
+        ("answer", 2, 4),
+        ("status", 2, 5),
+        ("status", 3, 5),
+        ("status", 4, 5),
+        ("status", 5, 5),
+    ]
+    shared = http.RetryPolicy(max_retries=4, jitter=False)
+    script = [_Resp(429), *[_Resp(503)] * 4, _Resp(200)]
+    last = http.get_with_retries(
+        cast("Any", _Session(script)),
+        "u",
+        policy=shared,
+        retry_answer=lambda r, _: 60.0 if r.status_code == 429 else None,
+    )
+    assert last.status_code == 503  # 0.8: the 429 used one of the four retries
+
+
+def test_answer_retry_restarts_the_transport_budget(sleeps: list[float]) -> None:
+    """Two transport errors fit on each side of a restart, not without one."""
+    policy = http.RetryPolicy(max_retries=2, answer_retries=3, jitter=False)
+    error = requests.ConnectionError("down")
+    script: list[Any] = [error, error, _Resp(429), error, error, _Resp(200)]
+    resp = http.request_with_retries(
+        cast("Any", _MethodSession(list(script))),
+        "POST",
+        "u",
+        policy=policy,
+        retry_answer=_blocked,
+    )
+    assert resp.status_code == 200
+    assert sleeps == [1.0, 2.0, 60.0, 1.0, 2.0]
+    sleeps.clear()
+    with pytest.raises(requests.ConnectionError):
+        http.request_with_retries(
+            cast("Any", _MethodSession(list(script))),
+            "POST",
+            "u",
+            policy=policy,
+            retry_answer=lambda *_: http.AnswerRetry(60.0),
+        )
+    assert sleeps == [1.0, 2.0, 60.0]  # no restart: max_retries was used up
+
+
+def test_answer_budget_runs_out(sleeps: list[float]) -> None:
+    """Once answer_retries are used, the answer goes to the status rules."""
+    asked: list[int] = []
+
+    def _hook(resp: Any, attempt: int) -> http.AnswerRetry | None:
+        asked.append(attempt)
+        return _blocked(resp, attempt)
+
+    no_429 = dataclasses.replace(APART, answer_retries=2, statuses=frozenset({503}))
+    resp = http.get_with_retries(
+        cast("Any", _Session([_Resp(429)] * 4)), "u", policy=no_429, retry_answer=_hook
+    )
+    assert resp.status_code == 429  # returned for the caller to check
+    assert asked == [1, 1]
+    assert sleeps == [60.0, 60.0]
+    events: list[http.RetryEvent] = []
+    one = dataclasses.replace(APART, answer_retries=1)
+    done = http.get_with_retries(
+        cast("Any", _Session([_Resp(429), _Resp(429, "5"), _Resp(200)])),
+        "u",
+        policy=one,
+        retry_answer=_blocked,
+        on_retry=events.append,
+    )
+    assert done.status_code == 200
+    assert [(e.kind, e.wait) for e in events] == [("answer", 60.0), ("status", 5.0)]
+    for none in (0, -1):
+        asked.clear()
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(200)])),
+            "u",
+            policy=dataclasses.replace(APART, answer_retries=none),
+            retry_answer=_hook,
+        )
+        assert asked == []
+
+
+def test_shared_budget_bounds_restarts(sleeps: list[float]) -> None:
+    """Without answer_retries, restarts stop after max_retries answer retries."""
+    session: Any = _Session([_BodyResp(200, THROTTLED)] * 4)
+    resp = http.get_with_retries(
+        session,
+        "u",
+        policy=http.RetryPolicy(max_retries=2),
+        retry_answer=lambda *_: http.AnswerRetry(7.0, restart=True),
+    )
+    assert resp.json() == THROTTLED
+    assert len(session.calls) == 3
+    assert sleeps == [7.0, 7.0]
+    events: list[http.RetryEvent] = []
+    same: Any = _Session([_BodyResp(200, THROTTLED), _BodyResp(200, {})])
+    http.get_with_retries(
+        same,
+        "u",
+        retry_answer=lambda r, _: http.AnswerRetry(-1.0) if r.json() else None,
+        on_retry=events.append,
+    )
+    assert events == [http.RetryEvent("GET", "u", 0.0, 2, 5, "HTTP 200", 200)]
+
+
+def test_aanswer_retry_restarts_the_count(sleeps: list[float]) -> None:
+    """The async loops keep the answer budget and restart the same way."""
+    events: list[http.RetryEvent] = []
+    script = [_Resp(429), *[_Resp(503)] * 4, _Resp(200)]
+    resp = asyncio.run(
+        http.aget_with_retries(
+            cast("Any", _AsyncSession(script)),
+            "u",
+            policy=APART,
+            retry_answer=_blocked,
+            on_retry=events.append,
+        )
+    )
+    assert resp.status_code == 200
+    assert sleeps == [60.0, 1.0, 2.0, 4.0, 8.0]
+    assert [e.kind for e in events] == ["answer", *["status"] * 4]
+    sleeps.clear()
+    error = httpx.ConnectError("down")
+    policy = http.RetryPolicy(max_retries=2, answer_retries=3, jitter=False)
+    script2: list[Any] = [error, error, _Resp(429), error, error, _Resp(200)]
+    done = asyncio.run(
+        http.arequest_with_retries(
+            cast("Any", _AsyncMethodSession(script2)),
+            "PUT",
+            "u",
+            policy=policy,
+            retry_answer=_blocked,
+            on_retry=events.append,
+        )
+    )
+    assert done.status_code == 200
+    assert sleeps == [1.0, 2.0, 60.0, 1.0, 2.0]
+    assert [e.kind for e in events[5:]] == ["transport", "transport", "answer"] + [
+        "transport"
+    ] * 2
+
+
 def test_throttled_retry_follows_growth_and_floor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1528,6 +1796,79 @@ def test_aon_answer_sees_every_answer(sleeps: list[float]) -> None:
         )
     )
     assert gets == [502, 200]
+
+
+def test_describe_answer_words_the_debug_line(
+    sleeps: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """describe_answer replaces the answer line; None drops it; default unchanged."""
+    lg = logging.getLogger("wrapkit_http_test")
+    seen: list[tuple[int, str, float]] = []
+
+    def _size(resp: Any, label: str, seconds: float) -> str:
+        seen.append((resp.status_code, label, seconds))
+        return f"HTTP {resp.status_code} for {label}: 12 bytes %s"
+
+    with caplog.at_level(logging.DEBUG, logger="wrapkit_http_test"):
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(200)])), "u", logger=lg, label="plain"
+        )
+        http.request_with_retries(
+            cast("Any", _MethodSession([_Resp(503), _Resp(200)])),
+            "POST",
+            "u",
+            policy=EXACT,
+            logger=lg,
+            label="sized",
+            describe_answer=_size,
+        )
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(200)])),
+            "u",
+            logger=lg,
+            label="quiet",
+            describe_answer=lambda *_: None,
+        )
+    debug = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert [r.name for r in debug] == ["wrapkit_http_test"] * 3
+    assert re.fullmatch(r"HTTP 200 for plain in \d+\.\d\ds", debug[0].getMessage())
+    assert [r.getMessage() for r in debug[1:]] == [
+        "HTTP 503 for sized: 12 bytes %s",
+        "HTTP 200 for sized: 12 bytes %s",
+    ]
+    assert [(s, label) for s, label, _ in seen] == [(503, "sized"), (200, "sized")]
+    assert all(isinstance(t, float) and t >= 0 for *_, t in seen)
+    assert "quiet" not in caplog.text
+    http.get_with_retries(
+        cast("Any", _Session([_Resp(200)])), "u", describe_answer=_size
+    )
+    assert len(seen) == 2  # no logger, no line to word
+
+
+def test_adescribe_answer(caplog: pytest.LogCaptureFixture) -> None:
+    """The async loops word the answer line through describe_answer too."""
+    lg = logging.getLogger("wrapkit_ahttp_test")
+    with caplog.at_level(logging.DEBUG, logger="wrapkit_ahttp_test"):
+        asyncio.run(
+            http.aget_with_retries(
+                cast("Any", _AsyncSession([_Resp(204)])),
+                "u",
+                logger=lg,
+                label="a",
+                describe_answer=lambda r, label, _: f"{label} answered {r.status_code}",
+            )
+        )
+        asyncio.run(
+            http.arequest_with_retries(
+                cast("Any", _AsyncMethodSession([_Resp(204)])),
+                "DELETE",
+                "u",
+                logger=lg,
+                label="b",
+                describe_answer=lambda *_: None,
+            )
+        )
+    assert caplog.messages == ["a answered 204"]
 
 
 def test_ledger_is_read_back_from_disk(tmp_path: Any) -> None:
@@ -1614,6 +1955,57 @@ def test_on_give_up_replaces_the_warning(
     assert [e.seconds for e in events[2:]] == [121.0, 500.0]
     assert sleeps == []
     assert "GiveUpEvent" in http.__all__
+
+
+def test_on_give_up_on_the_last_attempt(
+    sleeps: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The last attempt's long Retry-After reaches on_give_up, marked last; no warning."""
+    events: list[http.GiveUpEvent] = []
+    lg = logging.getLogger("wrapkit_http_test")
+    one = http.RetryPolicy(max_retries=1, jitter=False)
+    with caplog.at_level(logging.WARNING, logger="wrapkit_http_test"):
+        resp = http.get_with_retries(
+            cast("Any", _Session([_Resp(503), _Resp(429, "300")])),
+            "u",
+            policy=one,
+            logger=lg,
+            label="x",
+            on_give_up=events.append,
+        )
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(429, "300")])),
+            "u",
+            policy=http.RetryPolicy(max_retries=0),
+            logger=lg,
+            label="quiet",
+        )
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(503), _Resp(503)])),
+            "u",
+            policy=one,
+            logger=lg,
+            label="short",
+            on_give_up=events.append,
+        )
+    assert resp.status_code == 429
+    assert events == [http.GiveUpEvent("x", "300", 300.0, 120.0, last=True)]
+    assert caplog.messages == [
+        "Retrying GET x in 1.0s (attempt 2/2): HTTP 503",
+        "Retrying GET short in 1.0s (attempt 2/2): HTTP 503",
+    ]
+    assert not http.GiveUpEvent("x", None, None, 120.0).last
+    asession: Any = _AsyncMethodSession([_Resp(503, "500")])
+    asyncio.run(
+        http.arequest_with_retries(
+            asession,
+            "PUT",
+            "u",
+            policy=http.RetryPolicy(max_retries=0),
+            on_give_up=events.append,
+        )
+    )
+    assert events[1] == http.GiveUpEvent("u", "500", 500.0, 120.0, last=True)
 
 
 def test_before_attempt_runs_after_the_throttle(sleeps: list[float]) -> None:
