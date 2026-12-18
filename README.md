@@ -38,7 +38,7 @@ pip install wrapkit
 In a wrapper's `pyproject.toml`:
 
 ```toml
-dependencies = ["wrapkit>=0.7,<0.8"]
+dependencies = ["wrapkit>=0.8,<0.9"]
 ```
 
 Releases before 0.4.0 exist only as git tags; a pinned tag still works:
