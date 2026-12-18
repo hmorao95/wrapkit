@@ -30,7 +30,13 @@ out in its own words (``on_give_up``, which receives a :class:`GiveUpEvent`).
 
 Sessions that retry inside urllib3 (an ``HTTPAdapter`` with a ``Retry``) get
 the same rules from :class:`ThrottledRetry`, which also makes every retry wait
-on a :class:`Throttle`; :func:`adapter_session` builds such a session.
+on a :class:`Throttle`; :func:`adapter_session` builds such a session. Built
+with :meth:`ThrottledRetry.from_args` instead, the retry keeps urllib3's own
+rules (its backoff, its ``Retry-After`` handling, ``RetryError`` when retries
+run out) and only adds the throttle; ``refused`` statuses are never retried.
+:func:`gate_session` makes the retries of a session someone else built wait
+on a throttle, keeping their settings, and :class:`RedirectGate` makes a
+session wait on it before following a redirect.
 
 A :class:`Throttle` keeps requests within a :class:`RateLimit`, sharing its
 budget with every throttle of the same key; one built ``within`` another also
@@ -65,7 +71,7 @@ from requests.adapters import HTTPAdapter, MaxRetryError, ResponseError, Retry
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
     from types import TracebackType
 
     from urllib3.connectionpool import ConnectionPool
@@ -80,6 +86,7 @@ __all__ = [
     "QuotaExhausted",
     "RateLimit",
     "RateLimitError",
+    "RedirectGate",
     "RetryEvent",
     "RetryPolicy",
     "Throttle",
@@ -87,6 +94,7 @@ __all__ = [
     "adapter_session",
     "aget_with_retries",
     "arequest_with_retries",
+    "gate_session",
     "get_with_retries",
     "request_with_retries",
     "user_agent",
@@ -1435,17 +1443,35 @@ class ThrottledRetry(Retry):
     (``max_retry_after``, ``default_retry_after``, ``retry_after_floor``,
     values with a unit word), the last answer
     returned rather than raised when retries run out, and no retry of a
-    failed certificate check. Built directly, with ``Retry``'s own arguments
-    and no ``policy``, it is a plain ``Retry`` plus the throttle.
+    failed certificate check.
+
+    Built without a policy (by :meth:`from_args`, or directly with
+    ``Retry``'s own arguments), it follows urllib3's rules: no wait before
+    the first retry, then ``backoff_factor * 2 ** (n - 1)`` after ``n``
+    failures in a row, capped at ``backoff_max``; a ``Retry-After`` (whole
+    seconds or an HTTP date, up to ``retry_after_max``) waited out instead
+    of the backoff on any retried answer, and a 413, 429 or 503 that
+    carries one retried even outside ``status_forcelist`` (another value,
+    such as ``"30 seconds"``, fails the request with ``requests``'
+    ``InvalidHeader``); and, with
+    ``raise_on_status`` (urllib3's default), ``requests``'
+    ``RetryError`` once retries run out. It differs from a plain ``Retry`` in
+    two ways only: every retry waits on the throttle, and a failed
+    certificate check is raised at once rather than retried.
+
+    Statuses in ``refused`` are never retried, whatever the policy, urllib3's
+    rules or a ``Retry-After`` say: for an API whose rate-limit window
+    cannot have reset by the time a retry would go out.
 
     urllib3 copies the object after every attempt through :meth:`new`, which
-    carries ``throttle`` and ``policy`` over. A subclass may override
-    ``is_retry`` and the like; one with state of its own extends :meth:`new`
-    to carry it too.
+    carries ``throttle``, ``policy`` and ``refused`` over. A subclass may
+    override ``is_retry`` and the like; one with state of its own extends
+    :meth:`new` to carry it too.
 
     Attributes:
         throttle (Throttle | None): Waited on before every retry.
         policy (RetryPolicy | None): The rules it follows, if built from one.
+        refused (frozenset[int]): Statuses that are never retried.
     """
 
     def __init__(
@@ -1453,21 +1479,27 @@ class ThrottledRetry(Retry):
         *args: Any,
         throttle: Throttle | None = None,
         policy: RetryPolicy | None = None,
+        refused: Collection[int] = frozenset(),
         **kwargs: Any,
     ) -> None:
         """
-        Store the throttle and the policy; pass everything else to ``Retry``.
+        Store the throttle, the policy and the refused statuses.
+
+        Everything else goes to ``Retry``.
 
         Args:
             *args (Any): Positional ``Retry`` arguments.
             throttle (Throttle | None): Waited on before every retry.
             policy (RetryPolicy | None): Rules for the waits, the
                 ``Retry-After`` handling and the statuses retried.
+            refused (Collection[int]): Statuses that are never retried, even
+                with a ``Retry-After``.
             **kwargs (Any): Keyword ``Retry`` arguments.
         """
         super().__init__(*args, **kwargs)
         self.throttle = throttle
         self.policy = policy
+        self.refused: frozenset[int] = frozenset(refused)
 
     @classmethod
     def from_policy(
@@ -1476,6 +1508,8 @@ class ThrottledRetry(Retry):
         throttle: Throttle | None = None,
         *,
         allowed_methods: Collection[str] = Retry.DEFAULT_ALLOWED_METHODS,
+        raise_on_status: bool = False,
+        refused: Collection[int] = frozenset(),
     ) -> Self:
         """
         Build a retry that follows ``policy`` and waits on ``throttle``.
@@ -1487,6 +1521,10 @@ class ThrottledRetry(Retry):
             allowed_methods (Collection[str]): Methods that are retried;
                 urllib3's idempotent methods by default. Add ``"POST"`` only
                 for an API whose POSTs just read data.
+            raise_on_status (bool): Once retries run out on a retried
+                status, make ``requests`` raise ``RetryError`` rather than
+                return the last answer (the default).
+            refused (Collection[int]): Statuses that are never retried.
 
         Returns:
             Self: The retry, ready for ``HTTPAdapter(max_retries=...)``.
@@ -1497,27 +1535,68 @@ class ThrottledRetry(Retry):
             status_forcelist=policy.statuses,
             allowed_methods=allowed_methods,
             backoff_factor=policy.backoff,
-            raise_on_status=False,
+            raise_on_status=raise_on_status,
             respect_retry_after_header=True,
             throttle=throttle,
             policy=policy,
+            refused=refused,
         )
+
+    @classmethod
+    def from_args(
+        cls,
+        throttle: Throttle | None,
+        /,
+        *,
+        refused: Collection[int] = frozenset(),
+        **retry_kwargs: Any,
+    ) -> Self:
+        """
+        Build a retry that follows urllib3's own rules and waits on ``throttle``.
+
+        No :class:`RetryPolicy` is involved: the waits, the ``Retry-After``
+        handling and what happens when retries run out are urllib3's, set by
+        ``retry_kwargs`` (see the class docstring). For example::
+
+            ThrottledRetry.from_args(
+                throttle,
+                total=3,
+                backoff_factor=1.0,
+                status_forcelist=(429, 500, 502, 503, 504),
+                allowed_methods={"GET"},
+            )
+
+        waits 0, 2 and 4 seconds (or each ``Retry-After``) before the three
+        retries, each time also on ``throttle``, and makes ``requests`` raise
+        ``RetryError`` after a fourth failure.
+
+        Args:
+            throttle (Throttle | None): Waited on before every retry.
+            refused (Collection[int]): Statuses that are never retried.
+            **retry_kwargs (Any): Keyword arguments of urllib3's ``Retry``.
+
+        Returns:
+            Self: The retry, ready for ``HTTPAdapter(max_retries=...)``.
+        """
+        return cls(throttle=throttle, policy=None, refused=refused, **retry_kwargs)
 
     def new(self, **kw: Any) -> Self:
         """
         Copy the retry state, as urllib3 does after each attempt.
 
         ``Retry.new`` rebuilds the object from ``Retry``'s own arguments only,
-        which would drop the throttle and the policy.
+        which would drop the throttle, the policy and the refused statuses.
 
         Args:
             **kw (Any): Fields to change, passed to ``Retry.new``.
 
         Returns:
-            Self: The copy, with the same throttle and policy.
+            Self: The copy, with the same throttle, policy and refused
+            statuses.
         """
         retry = super().new(**kw)
         retry.throttle, retry.policy = self.throttle, self.policy
+        retry.refused = self.refused
         return retry
 
     def is_retry(
@@ -1529,8 +1608,9 @@ class ThrottledRetry(Retry):
         """
         Tell whether an answer is retried.
 
-        With a policy, only its ``statuses`` are (urllib3 alone would also
-        retry a 413 that carries ``Retry-After``).
+        A status in ``refused`` never is. With a policy, only its
+        ``statuses`` are (urllib3 alone would also retry a 413 that carries
+        ``Retry-After``).
 
         Args:
             method (str): The HTTP method.
@@ -1540,6 +1620,8 @@ class ThrottledRetry(Retry):
         Returns:
             bool: Whether urllib3 retries it.
         """
+        if status_code in self.refused:
+            return False
         if self.policy is not None and status_code not in self.policy.statuses:
             return False
         return super().is_retry(method, status_code, has_retry_after)
@@ -1646,7 +1728,111 @@ class ThrottledRetry(Retry):
             self.throttle.wait()
 
 
-def adapter_session(
+class RedirectGate:
+    """
+    A ``requests`` response hook that waits on a throttle before a redirect.
+
+    ``requests`` follows redirects itself, outside urllib3's retries and
+    outside a client's own throttle, so each redirect is one more request
+    the provider counts. Added to ``session.hooks["response"]``, the gate
+    waits on ``throttle`` whenever an answer is a redirect that ``requests``
+    is about to follow (``response.is_redirect``); other answers pass at
+    once. :func:`gate_session` and :func:`adapter_session` add it.
+
+    Attributes:
+        throttle (Throttle): Waited on before each redirect.
+    """
+
+    def __init__(self, throttle: Throttle) -> None:
+        """
+        Keep the throttle.
+
+        Args:
+            throttle (Throttle): Waited on before each redirect.
+        """
+        self.throttle = throttle
+
+    def __call__(self, response: requests.Response, *_: Any, **__: Any) -> None:
+        """
+        Wait on the throttle if the answer is a redirect.
+
+        Args:
+            response (requests.Response): An answer; only redirects wait.
+            *_ (Any): Other hook arguments, ignored.
+            **__ (Any): Other hook arguments, ignored.
+        """
+        if response.is_redirect:
+            self.throttle.wait()
+
+
+def _gate_redirects(session: requests.Session, throttle: Throttle | None) -> None:
+    """
+    Replace any :class:`RedirectGate` among a session's response hooks.
+
+    Args:
+        session (requests.Session): The session, changed in place; one
+            without ``hooks`` is left as it is.
+        throttle (Throttle | None): The new gate's throttle; ``None`` only
+            removes the old gates.
+    """
+    hooks = getattr(session, "hooks", None)
+    if hooks is None:
+        return
+    current = hooks.get("response", [])
+    if callable(current):  # requests also accepts a single hook
+        current = [current]
+    kept = [hook for hook in current if not isinstance(hook, RedirectGate)]
+    if throttle is not None:
+        kept.append(RedirectGate(throttle))
+    if kept or "response" in hooks:
+        hooks["response"] = kept
+
+
+def gate_session(
+    session: requests.Session,
+    throttle: Throttle,
+    *,
+    refused: Collection[int] = frozenset(),
+    retry_class: type[ThrottledRetry] = ThrottledRetry,
+    throttle_redirects: bool = True,
+) -> None:
+    """
+    Make every retry and redirect of a session someone else built wait on a throttle.
+
+    For a session a client did not create: its retry settings are the
+    caller's and stay, but its retries should still count against the
+    provider's limit. Each mounted ``HTTPAdapter``'s urllib3 ``Retry`` is
+    replaced by a ``retry_class`` with the same settings and counts (its
+    ``__dict__`` is copied), no policy (urllib3's own rules, as the session
+    had them), ``throttle`` and ``refused``. Any :class:`RedirectGate` an
+    earlier call added is removed, and with ``throttle_redirects`` a new one
+    waits on ``throttle`` before each redirect, so gating twice leaves one
+    gate. The first attempt of each request stays the caller's to throttle.
+    A session with no adapters or hooks (a test double, say) is left as it
+    is; so is an adapter that is not an ``HTTPAdapter`` with a ``Retry``.
+
+    Args:
+        session (requests.Session): The session, changed in place.
+        throttle (Throttle): Waited on before every retry and redirect.
+        refused (Collection[int]): Statuses that are never retried.
+        retry_class (type[ThrottledRetry]): The retry class to install, such
+            as a subclass that overrides ``is_retry``.
+        throttle_redirects (bool): Wait on ``throttle`` before each
+            redirect too.
+    """
+    for adapter in getattr(session, "adapters", {}).values():
+        old = getattr(adapter, "max_retries", None)
+        if isinstance(adapter, HTTPAdapter) and isinstance(old, Retry):
+            gated = retry_class.__new__(retry_class)
+            gated.__dict__.update(old.__dict__)  # the same settings and counts
+            gated.policy = None
+            gated.throttle = throttle
+            gated.refused = frozenset(refused)
+            adapter.max_retries = gated
+    _gate_redirects(session, throttle if throttle_redirects else None)
+
+
+def adapter_session(  # ruff: ignore[too-many-arguments] - keyword-only session options
     throttle: Throttle | None,
     policy: RetryPolicy | None = None,
     *,
@@ -1654,41 +1840,89 @@ def adapter_session(
     user_agent: str | None = None,
     allowed_methods: Collection[str] = Retry.DEFAULT_ALLOWED_METHODS,
     retry_class: type[ThrottledRetry] = ThrottledRetry,
+    retry_args: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+    refused: Collection[int] = frozenset(),
+    raise_on_status: bool = False,
+    throttle_redirects: bool = False,
 ) -> requests.Session:
     """
     Build a ``requests`` session that retries inside urllib3, throttled.
 
-    An ``HTTPAdapter`` with a :class:`ThrottledRetry` built from ``policy`` is
-    mounted on ``http://`` and ``https://``. Every retry waits on
-    ``throttle``; the first attempt of each request is the caller's to
-    throttle. Send requests through it once (for :class:`wrapkit.client.BaseClient`,
-    ``retries="session"``), not through :func:`request_with_retries`, or
-    each failure is retried twice over.
+    An ``HTTPAdapter`` with a :class:`ThrottledRetry` is mounted on
+    ``http://`` and ``https://``: built from ``policy`` by default, or, when
+    ``retry_args`` is given, from those urllib3 ``Retry`` arguments with
+    urllib3's own rules (:meth:`ThrottledRetry.from_args`). Every retry
+    waits on ``throttle``; the first attempt of each request is the
+    caller's to throttle. Send requests through it once (for
+    :class:`wrapkit.client.BaseClient`, ``retries="session"`` or
+    ``"adapter"``), not through :func:`request_with_retries`, or each
+    failure is retried twice over. For example, a wrapper's public session
+    builder::
+
+        def build_session(throttle: Throttle | None = None) -> requests.Session:
+            return adapter_session(
+                throttle,
+                retry_args={
+                    "total": 3,
+                    "backoff_factor": 1.0,
+                    "status_forcelist": (429, 500, 502, 503, 504),
+                    "allowed_methods": {"GET"},
+                },
+                headers={"Accept": "application/json"},
+                user_agent="example-client/1.0",
+            )
 
     Args:
-        throttle (Throttle | None): Waited on before every retry.
+        throttle (Throttle | None): Waited on before every retry (and
+            redirect, with ``throttle_redirects``).
         policy (RetryPolicy | None): Retry rules; the default
-            :class:`RetryPolicy` when ``None``.
+            :class:`RetryPolicy` when ``None``. Ignored with ``retry_args``.
         session (requests.Session | None): A session to mount the adapter on;
             a new one when ``None``.
         user_agent (str | None): Set as the session's ``User-Agent`` when
-            given.
+            given (after ``headers``, so it wins over one there).
         allowed_methods (Collection[str]): Methods that are retried;
-            urllib3's idempotent methods by default.
+            urllib3's idempotent methods by default. Ignored with
+            ``retry_args``.
         retry_class (type[ThrottledRetry]): A subclass to use instead, such
             as one that overrides ``is_retry``.
+        retry_args (Mapping[str, Any] | None): urllib3 ``Retry`` keyword
+            arguments; when given, the retry follows urllib3's rules and
+            ``policy``, ``allowed_methods`` and ``raise_on_status`` are not
+            used.
+        headers (Mapping[str, str] | None): Headers set on the session.
+        refused (Collection[int]): Statuses that are never retried.
+        raise_on_status (bool): With ``policy``, raise ``RetryError`` rather
+            than return the last answer when retries run out.
+        throttle_redirects (bool): Add a :class:`RedirectGate` that waits on
+            ``throttle`` before each redirect (when there is a throttle).
 
     Returns:
         requests.Session: The session.
     """
     if session is None:
         session = requests.Session()
+    if headers is not None:
+        session.headers.update(headers)
     if user_agent is not None:
         session.headers["User-Agent"] = user_agent
-    retry = retry_class.from_policy(policy, throttle, allowed_methods=allowed_methods)
+    retry = (
+        retry_class.from_policy(
+            policy,
+            throttle,
+            allowed_methods=allowed_methods,
+            raise_on_status=raise_on_status,
+            refused=refused,
+        )
+        if retry_args is None
+        else retry_class.from_args(throttle, refused=refused, **retry_args)
+    )
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
+    if throttle_redirects and throttle is not None:
+        _gate_redirects(session, throttle)
     return session
 
 
