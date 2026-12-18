@@ -656,7 +656,11 @@ def test_rule_table() -> None:
 
 
 def test_layout_names_no_wrapper() -> None:
-    """The checker's source names no wrapper: its examples use example-client."""
+    """
+    The checker's strings name no wrapper (``-client`` or ``-api``).
+
+    The placeholder ``example-client`` is the one such name allowed.
+    """
     source = Path(layout.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     strings = " ".join(
@@ -1645,17 +1649,20 @@ def test_api_page_options(tmp_path: Path) -> None:
 
 
 def test_readme_without_markers_skips_the_tree(tmp_path: Path) -> None:
-    """C1 alone reports a README without the layout markers; no README is A1 alone."""
-    assert rules(run(tmp_path / "bare", {"README.md": "# example-client\n"})) >= {
-        "C1",
-        "G3",
-        "K2",
-    }
+    """A README without the layout markers gets C1 but no C2; no README is A1 alone."""
+    bare = rules(run(tmp_path / "bare", {"README.md": "# example-client\n"}))
+    assert bare >= {"C1", "G3", "K2"}
+    assert "C2" not in bare
     assert rules(run(tmp_path / "none", {"README.md": None})) == {"A1"}
 
 
 def test_other_files_absent(tmp_path: Path) -> None:
-    """Absent files are reported once, under A1 or A2, not by every rule that reads them."""
+    """
+    Absent files are reported once, under A1 or A2, not by every rule that reads them.
+
+    The one exception is J2, which also fires for the missing AGENTS.md: there
+    is no quality-gate block to compare with CI.
+    """
     missing = [
         "AGENTS.md",
         "CHANGELOG.md",

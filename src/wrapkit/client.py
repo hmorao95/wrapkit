@@ -844,7 +844,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     force_user_agent: ClassVar[bool] = False
     #: Log the request line (``_announce``) before every attempt, after the
     #: throttle wait, rather than once before the first; a cache hit is
-    #: announced once, before it is returned. ``False``: once per ``_send``.
+    #: announced once, before it is returned. ``False``: once per ``_send``,
+    #: plus again before the retries of ``announce_retry_kinds``.
     announce_each_attempt: ClassVar[bool] = False
     #: Retry kinds (:data:`~wrapkit.http.RetryKind`), such as
     #: ``frozenset({"answer"})``, before whose retries the request line is
@@ -1216,9 +1217,10 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             name (str): The entry's name.
 
         Returns:
-            tuple[_Endpoint, float | None]: The entry, and the caller's
-            ``requests_per_second`` when it is no faster than the entry's
-            limit (``None``, the limit's own rate, otherwise).
+            tuple[_Endpoint, float | None]: The entry, and the client's
+            rate (``requests_per_second``, else ``default_rate``) when it is
+            no faster than the entry's limit (``None``, the limit's own
+            rate, otherwise).
 
         Raises:
             KeyError: If there is no entry of that name; the message lists
@@ -1884,12 +1886,12 @@ class BaseClient(_ClientCore[requests.Response]):
     ``_throttle_key`` and ``_throttle_for`` (the throttle), ``_retry_policy``,
     ``_retry_answer``, ``_retry_error``, ``_on_retry``, ``_on_give_up``,
     ``_on_answer``, ``_describe_answer``, ``_no_attempts`` and
-    ``_attempt_guard`` (the retries), ``_transport_error`` (the error raised for a transport
-    failure), ``_resolve_key`` and ``_key_header_for`` (the key),
-    ``_user_agent`` (the User-Agent) and ``_adapter_throttle`` (the throttle
-    of ``retries="adapter"``). Helpers it may call: ``_mask`` (mask the secrets in a text),
-    ``_register_secret`` (mask one more secret) and ``_endpoint_throttle``
-    (the throttle of a ``rate_limits`` entry).
+    ``_attempt_guard`` (the retries), ``_transport_error`` (the error raised
+    for a transport failure), ``_resolve_key`` and ``_key_header_for`` (the
+    key), ``_user_agent`` (the User-Agent) and ``_adapter_throttle`` (the
+    throttle of ``retries="adapter"``). Helpers it may call: ``_mask`` (mask
+    the secrets in a text), ``_register_secret`` (mask one more secret) and
+    ``_endpoint_throttle`` (the throttle of a ``rate_limits`` entry).
 
     With ``retries="adapter"`` the retries happen inside urllib3, as with
     ``"session"``, but the client sets them up: each request is sent once
@@ -2043,9 +2045,12 @@ class BaseClient(_ClientCore[requests.Response]):
 
         Raises:
             TypeError: If an option is unknown.
-            ValueError: If ``retries`` is invalid, or
-                ``requests_per_second`` exceeds the limit
-                (``RateLimitError``).
+            ValueError: If ``retries`` is invalid, ``requests_per_second``
+                exceeds the limit (``RateLimitError``), or two
+                ``rate_limits`` entries share a throttle key but state
+                different limits.
+            Exception: ``error_class``, from ``_require_key``, when
+                ``key_required`` is set and there is no key.
         """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
         self._configure(options, ClientOptions.__optional_keys__)
         session = options.get("session")
@@ -2215,8 +2220,8 @@ class BaseClient(_ClientCore[requests.Response]):
         ``throttle`` passed to :meth:`_send` wins over it.
 
         Args:
-            path_or_url (str): The request's path or URL; a subclass with
-                per-endpoint limits picks its throttle by it.
+            path_or_url (str): The request's path or URL, matched against
+                ``rate_limits``.
 
         Returns:
             Throttle: The matching entry's throttle, else the client's.
@@ -2228,11 +2233,11 @@ class BaseClient(_ClientCore[requests.Response]):
         """
         Return the throttle of a ``rate_limits`` entry, built on first use.
 
-        The throttle keeps the entry's limit under its key, at the caller's
-        ``requests_per_second`` when that is slower than the limit (the
-        limit's own rate otherwise), and waits ``within`` the client's
-        default throttle when the entry says so. It is built once per
-        client.
+        The throttle keeps the entry's limit under its key, at the client's
+        rate (``requests_per_second``, else ``default_rate``) when that is no
+        faster than the limit (the limit's own rate otherwise), and waits
+        ``within`` the client's default throttle when the entry says so. It
+        is built once per client.
 
         Args:
             name (str): The entry's name, as in ``rate_limits``.
@@ -2323,14 +2328,17 @@ class BaseClient(_ClientCore[requests.Response]):
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
+            Exception: ``error_class``, from ``_check``, for an error answer.
             requests.RequestException: A transport error, of the same type
                 as the one ``requests`` raised, with the key masked in its
-                message and raised ``from None``: the original error (whose
-                message quotes the URL, key included) is neither its cause
-                nor its context, so it never reaches a traceback. With ``chain_transport_cause`` it
-                is raised from a masked copy of the original's causes
-                instead (:class:`TransportCause`). A subclass may raise
-                another error instead (``_transport_error``).
+                message, a ``request`` holding only the method and the
+                masked URL, and no ``response``, raised ``from None``: the
+                original error (whose message quotes the URL, key included)
+                is neither its cause nor its context, so it never reaches a
+                traceback. With ``chain_transport_cause`` it is raised from a
+                masked copy of the original's causes instead
+                (:class:`TransportCause`). A subclass may raise another
+                error instead (``_transport_error``).
         """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
         if stream and cache:
             msg = "stream=True cannot be combined with cache=True."
@@ -2434,7 +2442,9 @@ class BaseClient(_ClientCore[requests.Response]):
             BaseException: A copy of ``exc`` of the same type with the
             secrets masked in its message (a plain
             ``requests.RequestException`` when the type cannot be rebuilt
-            from a message, or ``exc`` is not a ``requests`` error).
+            from a message, or ``exc`` is not a ``requests`` error). Its
+            ``request`` keeps only the method and the masked URL (``None``
+            when ``exc`` had none), and it has no ``response``.
         """
         del label  # the default keeps the library's own message
         if isinstance(exc, requests.RequestException):
@@ -2542,8 +2552,11 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         Raises:
             TypeError: If an option is unknown.
             ValueError: If ``retries`` is invalid (``"adapter"`` included:
-                it needs a ``requests`` session), or ``requests_per_second``
-                exceeds the limit.
+                it needs a ``requests`` session), ``requests_per_second``
+                exceeds the limit, or two ``rate_limits`` entries share a
+                throttle key but state different limits.
+            Exception: ``error_class``, from ``_require_key``, when
+                ``key_required`` is set and there is no key.
         """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
         self._configure(options, AsyncClientOptions.__optional_keys__)
         session = options.get("session")
@@ -2755,11 +2768,13 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
+            Exception: ``error_class``, from ``_check``, for an error answer.
             httpx.HTTPError: A transport error, of the same type as the one
-                ``httpx`` raised, with the key masked in its message and
-                raised ``from None``, so the original (neither its cause nor
-                its context) never reaches a traceback (with ``chain_transport_cause``, from a masked copy
-                of its causes). A subclass may raise another error instead
+                ``httpx`` raised, with the key masked in its message and no
+                ``request``, raised ``from None``, so the original (neither
+                its cause nor its context) never reaches a traceback (with
+                ``chain_transport_cause``, from a masked copy of its
+                causes). A subclass may raise another error instead
                 (``_transport_error``).
         """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
         if isinstance(throttle, str):
@@ -2869,7 +2884,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         Return the error ``_send`` raises for a transport failure.
 
         As for :meth:`BaseClient._transport_error`, with the error ``httpx``
-        raised.
+        raised, except that the copy has no ``request`` at all (reading it
+        raises ``httpx``'s ``RuntimeError``), where the ``requests`` copy
+        keeps one with the method and the masked URL.
 
         Args:
             exc (BaseException): The error ``httpx`` raised.
@@ -2877,9 +2894,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
         Returns:
             BaseException: A copy of ``exc`` of the same type with the
-            secrets masked in its message (a plain ``httpx.HTTPError`` when
-            the type cannot be rebuilt from a message, or ``exc`` is not an
-            ``httpx`` error).
+            secrets masked in its message and no ``request`` (a plain
+            ``httpx.HTTPError`` when the type cannot be rebuilt from a
+            message, or ``exc`` is not an ``httpx`` error).
         """
         del label  # the default keeps the library's own message
         if isinstance(exc, httpx.HTTPError):
@@ -2889,6 +2906,11 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
     def _masked(self, exc: httpx.HTTPError) -> httpx.HTTPError:
         """
         Copy a transport error with the key masked in its message.
+
+        Unlike :meth:`BaseClient._masked`, the copy is built from the message
+        alone: it has no ``request`` (reading it raises ``httpx``'s
+        ``RuntimeError``), so the original's URL, headers and body are not
+        kept.
 
         Args:
             exc (httpx.HTTPError): The error.

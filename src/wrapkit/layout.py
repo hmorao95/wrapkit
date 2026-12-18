@@ -26,9 +26,11 @@ Options:
 * ``--list-rules`` and ``--explain RULE``.
 
 Exit codes: 0 when there is no error (warnings are printed), 1 for errors
-(or warnings under ``--strict``), 2 for a usage or configuration problem
-(not a wrapper repository, a bad ``[tool.wrapkit.layout]`` table, an
-unknown rule, an exception without a ``reason``).
+(or warnings under ``--strict``), 2 for a usage or configuration problem,
+for example a bad option or no ``check`` command, a ``PATH`` that is not a
+directory, git missing or ``PATH`` outside a git repository (without
+``--no-git``), not a wrapper repository, a bad ``[tool.wrapkit.layout]``
+table, an unknown rule or an exception without a ``reason``.
 
 A repository configures the checker in its ``pyproject.toml``; the keys are
 in :data:`CONFIG_KEYS`::
@@ -240,8 +242,9 @@ RULES: Mapping[str, Rule] = _rules(
         "B4",
         "E",
         (
-            "No HTTP calls outside `client.py` (`requests.<verb>(`, `Session(`, "
-            "`httpx.Client(`, `httpx.AsyncClient(`, `urlopen(`)."
+            "No HTTP calls outside `client.py` (`requests.<verb>(` or "
+            "`httpx.<verb>(`, `Session(`, `httpx.Client(`, `httpx.AsyncClient(`, "
+            "`urlopen(`)."
         ),
     ),
     ("B5", "E", "`client.py` never imports `cli`."),
@@ -249,8 +252,8 @@ RULES: Mapping[str, Rule] = _rules(
         "B6",
         "W",
         (
-            "Each `src/<pkg>/<module>.py` (a leading `_` ignored) has a "
-            "`tests/test_<module>.py`."
+            "Each `src/<pkg>/<module>.py` (modules whose name starts with `_` are "
+            "exempt) has a `tests/test_<module>.py`."
         ),
     ),
     (
@@ -431,7 +434,7 @@ RULES: Mapping[str, Rule] = _rules(
         "E",
         "A coverage floor stated in AGENTS.md (`coverage >= N%`) equals `fail_under`.",
     ),
-    ("I4", "W", "`ty` is a `dev` dependency and CI runs it."),
+    ("I4", "W", "`ty` is in a dependency group and CI runs it."),
     ("I5", "W", "`[tool.deptry]` is present."),
     ("I6", "W", '`license = "MIT"` (SPDX) with `license-files = ["LICENSE"]`.'),
     ("I7", "W", "`[project.urls]` has Homepage, Repository, Changelog and Issues."),
@@ -575,8 +578,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "exceptions",
         "[]",
         (
-            "`[[tool.wrapkit.layout.exceptions]]` tables: `rule`, optional `paths` (glob "
-            "patterns; every path when absent) and a required `reason`."
+            "`[[tool.wrapkit.layout.exceptions]]` tables: `rule` (one rule ID, not a "
+            "group letter), optional `paths` (glob patterns; every path when absent) "
+            "and a required `reason`."
         ),
     ),
 )
@@ -836,8 +840,10 @@ def _waiver(entry: object, index: int) -> _Waiver:
         _Waiver: The entry.
 
     Raises:
-        LayoutError: For a missing ``rule`` or ``reason``, an unknown rule or
-            key, or bad ``paths``.
+        LayoutError: For an entry that is not a table, a missing ``rule`` or
+            ``reason``, a ``rule`` that is not a single rule ID (a group
+            letter such as ``"F"`` is refused), an unknown rule or key, or
+            bad ``paths``.
     """
     where = f"[[tool.wrapkit.layout.exceptions]] entry {index + 1}"
     if not isinstance(entry, dict):
@@ -1519,7 +1525,8 @@ def _http_call(node: ast.Call) -> str | None:
         node (ast.Call): A call.
 
     Returns:
-        str | None: The call's source, or ``None`` when it is not one.
+        str | None: The callee's source (``requests.get``, without the
+        arguments), or ``None`` when the call is not one.
     """
     func = node.func
     owner = (
@@ -1603,7 +1610,11 @@ def _check_modules(ctx: _Context) -> None:
 
 def _check_wrapkit_use(ctx: _Context) -> None:
     """
-    Rules B7 and B8: tests use ``wrapkit.testing``, not wrapkit's private names.
+    Rules B7 and B8: no private wrapkit names; conftest.py loads ``wrapkit.testing``.
+
+    B7 looks for wrapkit's private names in ``src/`` as well as ``tests/``;
+    B8 checks that ``tests/conftest.py`` sets ``pytest_plugins`` to load
+    ``wrapkit.testing``.
 
     Args:
         ctx (_Context): The run.
@@ -2532,7 +2543,10 @@ def _directives(text: str) -> list[tuple[str, int, dict[str, str]]]:
 
 def _check_api_docs(ctx: _Context) -> None:
     """
-    Rules H1 and H2: the client's API page renders no settings attribute.
+    Rules H1 and H2: the client's API page and its ``:exclude-members:`` line.
+
+    H1: the page renders no settings attribute. H2: its ``:exclude-members:``
+    line is exactly ``SETTINGS_ATTRIBUTES``.
 
     Args:
         ctx (_Context): The run.
@@ -2585,7 +2599,8 @@ def _assigned(node: ast.ClassDef) -> set[str]:
         node (ast.ClassDef): The class.
 
     Returns:
-        set[str]: Names assigned or annotated with a value at class level.
+        set[str]: Names assigned or annotated at class level, with or
+        without a value.
     """
     names: set[str] = set()
     for item in node.body:
@@ -2600,7 +2615,10 @@ def _assigned(node: ast.ClassDef) -> set[str]:
 
 def _check_pyproject(ctx: _Context) -> None:
     """
-    Rule I1: the settings every pyproject.toml shares.
+    Rule I1 (the settings every pyproject.toml shares), then the metadata rules.
+
+    The project-metadata rules, I2 to I7 and I9 to I11, run through
+    ``_check_project_metadata``.
 
     Args:
         ctx (_Context): The run.
@@ -2815,8 +2833,9 @@ def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
     Read which gate tools and Python versions ``ci.yml`` runs.
 
     A call to wrapkit's ``wrapper-ci.yml`` counts as every tool it runs
-    with the inputs given (``ty: false`` and ``interrogate: false`` leave
-    those out) and the Python versions of ``python-versions``.
+    with the inputs given (a ``<tool>: false`` input, such as
+    ``ty: false``, leaves that tool out) and the versions of
+    ``python-versions`` (3.12, the input's default, when it is not given).
 
     Args:
         repo (_Repo): The repository.
@@ -2838,7 +2857,7 @@ def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
         for minor in _PY_VERSION.findall(line)
     }
     if _SHARED_CI.search(text):
-        # Every gate tool, less those the caller turns off (ty, interrogate).
+        # Every gate tool, less those the caller turns off (`ty: false`, say).
         tools |= {
             tool
             for tool in _GATE_TOOLS
@@ -3237,8 +3256,10 @@ def check(
         plus X1 for each exception that matched none, sorted by path and line.
 
     Raises:
-        LayoutError: For a missing directory, a repository that is not a
-            wrapper repository, a bad configuration or an unknown rule.
+        LayoutError: For a missing directory, git missing or ``path``
+            outside a git repository (unless ``git=False``), a repository
+            that is not a wrapper repository, a bad configuration or an
+            unknown rule.
     """
     root = Path(path)
     if not root.is_dir():
