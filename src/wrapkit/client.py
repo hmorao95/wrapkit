@@ -189,6 +189,7 @@ SETTINGS_ATTRIBUTES: tuple[str, ...] = (
     "chain_transport_cause",
     "session_user_agent",
     "live_retry_policy",
+    "give_up_on_last",
 )
 
 
@@ -864,6 +865,11 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: the rules built at construction. A ``retry_policy`` given to
     #: ``_send`` still wins.
     live_retry_policy: ClassVar[bool] = False
+    #: Also call ``_on_give_up`` (with ``event.last`` set) for a
+    #: ``Retry-After`` too long to wait out on the last attempt, which is not
+    #: retried anyway, so a client that words the give-up in ``_check`` hears
+    #: of it there too. Off by default: a 0.8 override is called as before.
+    give_up_on_last: ClassVar[bool] = False
     #: Headers set on a session the client creates (``Accept:
     #: application/json``, say), whatever ``retries`` is; a session passed in
     #: or assigned keeps its own.
@@ -1334,8 +1340,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Called instead of retrying when the server asks for a longer wait
         than ``_policy.max_retry_after``; the answer then goes to ``_check``.
-        Also called, with ``event.last`` set, when such an answer comes on
-        the last attempt, which would not have been retried anyway; the
+        With ``give_up_on_last`` set, also called with ``event.last`` set when
+        such an answer comes on the last attempt (not retried anyway); the
         default logs nothing then. Override to word the warning differently
         (or to note the give-up for ``_check``).
 
@@ -1352,21 +1358,6 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             event.label,
             event.retry_after,
         )
-
-    def _give_up_hook(self) -> Callable[[GiveUpEvent], None] | None:
-        """
-        Return ``_on_give_up`` when a subclass overrides it, else ``None``.
-
-        The default's warning is the one the retry functions log without a
-        hook, and it is silent on the last attempt; passing ``None`` then
-        keeps them from reading the headers of a last answer, as in 0.8.
-
-        Returns:
-            Callable[[GiveUpEvent], None] | None: The hook, or ``None``.
-        """
-        if type(self)._on_give_up is _ClientCore._on_give_up:  # ruff: ignore[private-member-access] - compares the hook with its own default
-            return None
-        return self._on_give_up
 
     def _on_answer(self, resp: RespT, attempt: int) -> None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
@@ -1956,6 +1947,8 @@ class BaseClient(_ClientCore[requests.Response]):
             session the client creates.
         live_retry_policy (bool): Build the retry rules with
             ``_retry_policy`` for each request rather than once.
+        give_up_on_last (bool): Also call ``_on_give_up`` for a long
+            ``Retry-After`` on the last attempt.
         session_headers (Mapping[str, str]): Headers set on a session the
             client creates.
         adapter_retry_args (Mapping[str, Any] | None): With
@@ -2382,7 +2375,8 @@ class BaseClient(_ClientCore[requests.Response]):
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
                 on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._give_up_hook(),
+                on_give_up=self._on_give_up,
+                give_up_on_last=self.give_up_on_last,
                 before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
                 describe_answer=lambda r, name, s: self._describe_answer(
@@ -2806,7 +2800,8 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
                 on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._give_up_hook(),
+                on_give_up=self._on_give_up,
+                give_up_on_last=self.give_up_on_last,
                 before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
                 describe_answer=lambda r, name, s: self._describe_answer(

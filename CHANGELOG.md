@@ -160,11 +160,13 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
     <seconds>s` (same logger, same level); `None` from it logs no line.
   - `retry_error(exc, attempt)`: asked once the policy's types would retry a
     transport error and a retry is left; `False` raises the error at once.
-- `GiveUpEvent.last` (default `False`): `on_give_up` is now also called for
-  a `Retry-After` above `max_retry_after` on the last attempt, with
+- `GiveUpEvent.last` (default `False`) and a `give_up_on_last` argument of the
+  four retry functions (default `False`): with it, `on_give_up` is also called
+  for a `Retry-After` above `max_retry_after` on the last attempt, with
   `last=True`, so a client that words that error need not recompute
-  `gives_up()` in `_check`. The default warning is not logged for it, so
-  the log output is unchanged.
+  `gives_up()` in `_check`. No warning is logged for it. The clients' setting
+  of the same name passes it; off by default, so a 0.8 `_on_give_up` override
+  or callback is called exactly as before.
 - `BaseClient` / `AsyncBaseClient` hooks:
   - `_describe_answer(resp, label, seconds)`, passed to the retry functions
     by `_send`; the default returns the same text as before.
@@ -222,13 +224,10 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
   shrinks (`0.5` halves each wait); it still rejects a `growth` of 0 or
   less, NaN and a negative `backoff`. Some clients' backoff bases are below
   1, and 0.8 refused them.
-- A `_on_give_up` override (or an `on_give_up` callback) is now also called for
-  a long `Retry-After` on the last attempt, with `event.last` set. One that logs
-  a warning should return early when `event.last` is true to keep its 0.8
-  output; the default handler does. The clients pass `_on_give_up` to the retry
-  functions only when a subclass overrides it, and the functions read a last
-  answer's headers only for such a hook, so test doubles without `headers` work
-  as in 0.8.
+- `announce_each_attempt` is typed `bool | frozenset[RetryKind]`. A mixin that
+  also annotates it as `ClassVar[bool]` and is combined with a client class
+  fails mypy's check of the two bases; annotate it with the wider type (or
+  drop the annotation).
 
 ### Security
 

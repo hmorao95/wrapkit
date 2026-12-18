@@ -1187,6 +1187,8 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
     logger: logging.Logger | None,
     retry_answer: Callable[[RespT, int], float | AnswerRetry | None] | None = None,
     on_give_up: Callable[[GiveUpEvent], None] | None = None,
+    *,
+    give_up_on_last: bool = False,
 ) -> _Verdict | None:
     """
     Decide what follows an answer: return it, or wait and retry.
@@ -1204,6 +1206,8 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
             status rules.
         on_give_up (Callable[[GiveUpEvent], None] | None): Called instead
             of the "not retrying" warning.
+        give_up_on_last (bool): Also call ``on_give_up`` on the last
+            attempt.
 
     Returns:
         _Verdict | None: How the answer is retried, or ``None`` when it is
@@ -1216,7 +1220,9 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
         if pause is not None:
             return _Verdict("answer", max(pause, 0.0))
     last = not tally.can_retry()
-    if resp.status_code not in policy.statuses or (last and on_give_up is None):
+    if resp.status_code not in policy.statuses or (
+        last and (on_give_up is None or not give_up_on_last)
+    ):
         return None  # final; a last answer's headers stay unread, as in 0.8
     header = resp.headers.get("Retry-After")
     if policy.gives_up(resp.status_code, header):
@@ -1224,7 +1230,7 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
             seconds = policy.retry_after(resp.status_code, header)
             limit = policy.max_retry_after
             on_give_up(GiveUpEvent(name, header, seconds, limit, last=last))
-        elif not last:
+        else:  # not the last attempt: that one returned above
             _log_gave_up(logger, name, header)
         return None
     if last:
@@ -1252,6 +1258,7 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
     describe_answer: Callable[[requests.Response, str, float], str | None]
     | None = None,
     retry_error: Callable[[BaseException, int], bool] | None = None,
+    give_up_on_last: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
     """
@@ -1301,8 +1308,8 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
             of the WARNING ``<label>: server asks to retry after <header>s,
             longer than the retry policy allows; not retrying`` when a
             ``Retry-After`` exceeds ``max_retry_after``; also, with
-            ``last=True``, for such an answer on the last attempt, which
-            logs no warning by default.
+            ``last=True``, for such an answer on the last attempt when
+            ``give_up_on_last`` is set.
         before_attempt (Callable[[int], None] | None): Called with the
             attempt number (from 1) right before each attempt is sent, after
             the throttle wait.
@@ -1323,6 +1330,11 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
             once the policy's type rules would retry it and a retry is
             left; ``False`` raises the error at once. Its message may quote
             the URL: redact it before logging it.
+        give_up_on_last (bool): Also call ``on_give_up`` (with
+            ``last=True``) for a ``Retry-After`` too long to wait out on the
+            last attempt, which would not have been retried anyway (and
+            logs no warning). Off by default, so a callback written for 0.8
+            is called as before.
         **kwargs (Any): Passed to the session (``params``, ``json``, ``data``,
             ``timeout``, ``headers``, ...).
 
@@ -1370,7 +1382,14 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
                 resp, tally.attempt, name, started, logger, on_answer, describe_answer
             )
             found = _verdict(
-                resp, policy, tally, name, logger, retry_answer, on_give_up
+                resp,
+                policy,
+                tally,
+                name,
+                logger,
+                retry_answer,
+                on_give_up,
+                give_up_on_last=give_up_on_last,
             )
             if found is None:
                 return resp
@@ -1413,6 +1432,7 @@ def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request
     describe_answer: Callable[[requests.Response, str, float], str | None]
     | None = None,
     retry_error: Callable[[BaseException, int], bool] | None = None,
+    give_up_on_last: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
     """
@@ -1452,6 +1472,8 @@ def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request
         retry_error (Callable[[BaseException, int], bool] | None): May veto
             the retry of a transport error, as for
             :func:`request_with_retries`.
+        give_up_on_last (bool): Also report a long ``Retry-After`` on the
+            last attempt, as for :func:`request_with_retries`.
         **kwargs (Any): Passed to ``session.get`` (``params``, ``timeout``,
             ``headers``, ...).
 
@@ -1478,6 +1500,7 @@ def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request
         attempt_guard=attempt_guard,
         describe_answer=describe_answer,
         retry_error=retry_error,
+        give_up_on_last=give_up_on_last,
         **kwargs,
     )
 
@@ -1501,6 +1524,7 @@ async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-o
     | None = None,
     describe_answer: Callable[[httpx.Response, str, float], str | None] | None = None,
     retry_error: Callable[[BaseException, int], bool] | None = None,
+    give_up_on_last: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     """
@@ -1542,6 +1566,8 @@ async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-o
         retry_error (Callable[[BaseException, int], bool] | None): May veto
             the retry of a transport error, as for
             :func:`request_with_retries`.
+        give_up_on_last (bool): Also report a long ``Retry-After`` on the
+            last attempt, as for :func:`request_with_retries`.
         **kwargs (Any): Passed to the client.
 
     Returns:
@@ -1584,7 +1610,14 @@ async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-o
                 resp, tally.attempt, name, started, logger, on_answer, describe_answer
             )
             found = _verdict(
-                resp, policy, tally, name, logger, retry_answer, on_give_up
+                resp,
+                policy,
+                tally,
+                name,
+                logger,
+                retry_answer,
+                on_give_up,
+                give_up_on_last=give_up_on_last,
             )
             if found is None:
                 return resp
@@ -1623,6 +1656,7 @@ async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only 
     | None = None,
     describe_answer: Callable[[httpx.Response, str, float], str | None] | None = None,
     retry_error: Callable[[BaseException, int], bool] | None = None,
+    give_up_on_last: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     """
@@ -1660,6 +1694,8 @@ async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only 
         retry_error (Callable[[BaseException, int], bool] | None): May veto
             the retry of a transport error, as for
             :func:`request_with_retries`.
+        give_up_on_last (bool): Also report a long ``Retry-After`` on the
+            last attempt, as for :func:`request_with_retries`.
         **kwargs (Any): Passed to ``client.get``.
 
     Returns:
@@ -1684,6 +1720,7 @@ async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only 
         attempt_guard=attempt_guard,
         describe_answer=describe_answer,
         retry_error=retry_error,
+        give_up_on_last=give_up_on_last,
         **kwargs,
     )
 

@@ -2293,6 +2293,8 @@ def test_on_give_up_hook_on_the_last_attempt(
     class Noting(Example):
         """Notes a give-up, as a client that words it in _check would."""
 
+        give_up_on_last = True
+
         @override
         def _on_give_up(self, event: http.GiveUpEvent) -> None:
             """
@@ -2302,6 +2304,19 @@ def test_on_give_up_hook_on_the_last_attempt(
                 event (http.GiveUpEvent): The give-up.
             """
             seen.append(event)
+
+    class Older(Example):
+        """A 0.8 override that warns: not called on the last attempt by default."""
+
+        @override
+        def _on_give_up(self, event: http.GiveUpEvent) -> None:
+            """
+            Warn, as a 0.8 override did, without looking at ``event.last``.
+
+            Args:
+                event (http.GiveUpEvent): The give-up.
+            """
+            self.logger.warning("gave up on %s", event.label)
 
     client = Example(session=_session(_resp(429, headers=long_wait)), max_retries=0)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
@@ -2313,6 +2328,11 @@ def test_on_give_up_hook_on_the_last_attempt(
         noting = Noting(session=_session(_resp(429, headers=long_wait)), max_retries=0)
         with pytest.raises(ExampleError):
             noting._send("GET", "y")
+        old_style = Older(
+            session=_session(_resp(429, headers=long_wait)), max_retries=0
+        )
+        with pytest.raises(ExampleError):
+            old_style._send("GET", "w")
     assert caplog.messages == []
     assert seen == [http.GiveUpEvent("y", "300", 300.0, 120.0, last=True)]
 

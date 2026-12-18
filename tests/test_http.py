@@ -1960,7 +1960,7 @@ def test_on_give_up_replaces_the_warning(
 def test_on_give_up_on_the_last_attempt(
     sleeps: list[float], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The last attempt's long Retry-After reaches on_give_up, marked last; no warning."""
+    """Asked for, the last attempt's long Retry-After reaches on_give_up, marked last."""
     events: list[http.GiveUpEvent] = []
     lg = logging.getLogger("wrapkit_http_test")
     one = http.RetryPolicy(max_retries=1, jitter=False)
@@ -1971,6 +1971,15 @@ def test_on_give_up_on_the_last_attempt(
             policy=one,
             logger=lg,
             label="x",
+            on_give_up=events.append,
+            give_up_on_last=True,
+        )
+        http.get_with_retries(
+            cast("Any", _Session([_Resp(503), _Resp(429, "300")])),
+            "u",
+            policy=one,
+            logger=lg,
+            label="unasked",
             on_give_up=events.append,
         )
         http.get_with_retries(
@@ -1987,11 +1996,13 @@ def test_on_give_up_on_the_last_attempt(
             logger=lg,
             label="short",
             on_give_up=events.append,
+            give_up_on_last=True,
         )
     assert resp.status_code == 429
     assert events == [http.GiveUpEvent("x", "300", 300.0, 120.0, last=True)]
     assert caplog.messages == [
         "Retrying GET x in 1.0s (attempt 2/2): HTTP 503",
+        "Retrying GET unasked in 1.0s (attempt 2/2): HTTP 503",
         "Retrying GET short in 1.0s (attempt 2/2): HTTP 503",
     ]
     assert not http.GiveUpEvent("x", None, None, 120.0).last
@@ -2003,6 +2014,7 @@ def test_on_give_up_on_the_last_attempt(
             "u",
             policy=http.RetryPolicy(max_retries=0),
             on_give_up=events.append,
+            give_up_on_last=True,
         )
     )
     assert events[1] == http.GiveUpEvent("u", "500", 500.0, 120.0, last=True)
