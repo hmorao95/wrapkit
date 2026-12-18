@@ -190,6 +190,7 @@ SETTINGS_ATTRIBUTES: tuple[str, ...] = (
     "session_user_agent",
     "live_retry_policy",
     "give_up_on_last",
+    "announce_retry_kinds",
 )
 
 
@@ -844,10 +845,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: Log the request line (``_announce``) before every attempt, after the
     #: throttle wait, rather than once before the first; a cache hit is
     #: announced once, before it is returned. ``False``: once per ``_send``.
-    #: A frozenset of retry kinds (:data:`~wrapkit.http.RetryKind`), such as
-    #: ``frozenset({"answer"})``: once before the first attempt, and again,
-    #: after the throttle wait, only before retries of those kinds.
-    announce_each_attempt: ClassVar[bool | frozenset[RetryKind]] = False
+    announce_each_attempt: ClassVar[bool] = False
+    #: Retry kinds (:data:`~wrapkit.http.RetryKind`), such as
+    #: ``frozenset({"answer"})``, before whose retries the request line is
+    #: logged again, after the throttle wait; it is logged once before the
+    #: first attempt as usual. Unused when ``announce_each_attempt`` is set.
+    announce_retry_kinds: ClassVar[frozenset[RetryKind]] = frozenset()
     #: Name under which ``repr`` shows whether a key is set, for a wrapper
     #: whose public parameter has another name (``token``, say).
     key_repr_name: ClassVar[str] = "api_key"
@@ -1718,7 +1721,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         name = path_or_url if label is None else label
         pairs = _pairs(params)
         log_name = name if log_label is None else log_label
-        if self.announce_each_attempt is not True:
+        if not self.announce_each_attempt:
             self._announce(verb, log_name, pairs, body)
         key = (
             self._cache_key(verb, url, pairs, body)
@@ -1740,12 +1743,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             tuple[Callable[[RetryEvent], None], Callable[[int], None] | None]:
             ``on_retry``, which is ``_on_retry``, and ``before_attempt``: a
             call to ``_announce`` when ``announce_each_attempt`` is true,
-            one after the retries of its kinds when it is a frozenset, else
+            one after the retries of the ``announce_retry_kinds``, else
             ``None``.
         """
-        kinds = self.announce_each_attempt
-        if kinds is True:
+        if self.announce_each_attempt:
             return self._on_retry, lambda _: self._announce_prepared(prepared)
+        kinds = self.announce_retry_kinds
         if not kinds:
             return self._on_retry, None
         again = _Reannouncer(kinds, self._on_retry, prepared, self._announce_prepared)
@@ -1784,7 +1787,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
                 prepared.name,
             )
             return None
-        if self.announce_each_attempt is True:
+        if self.announce_each_attempt:
             self._announce_prepared(prepared)
         return payload
 
@@ -1934,10 +1937,11 @@ class BaseClient(_ClientCore[requests.Response]):
         connect_timeout (float | None): Seconds allowed to connect, or
             ``None``; when set, ``(connect_timeout, timeout)`` is sent to
             ``requests``.
-        announce_each_attempt (bool | frozenset[RetryKind]): Log the
-            request line (``_announce``) before every attempt, retries
-            included, rather than once per ``_send``; or, given retry kinds,
-            again only before retries of those kinds.
+        announce_each_attempt (bool): Log the request line (``_announce``)
+            before every attempt, retries included, rather than once per
+            ``_send``.
+        announce_retry_kinds (frozenset[RetryKind]): Log the request line
+            again only before retries of these kinds.
         key_repr_name (str): Name of the key's ``set``/``unset`` field in
             ``repr``.
         chain_transport_cause (bool): Raise a transport error from a masked

@@ -145,10 +145,10 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
   left out of `==`) and the type alias `wrapkit.http.RetryKind`. A retry
   counted in `answer_retries` is numbered in that budget
   (`attempt`/`attempts`).
-- `announce_each_attempt` also takes a frozenset of retry kinds, such as
-  `frozenset({"answer"})`: the request line is logged once before the
-  first attempt and again, after the throttle wait, only before retries of
-  those kinds. `True` and `False` mean what they did.
+- `announce_retry_kinds` client setting (default empty): retry kinds, such as
+  `frozenset({"answer"})`, before whose retries the request line is logged
+  again, after the throttle wait; it is still logged once before the first
+  attempt. `announce_each_attempt` is unchanged and wins when set.
 - `RetryPolicy.transport_exclude` (default `()`): transport errors never
   retried, checked before `transport_errors`, for a subclass of a type that
   is retried (`requests.exceptions.SSLError` under
@@ -224,10 +224,6 @@ settings a 0.8 subclass behaves as before, except where "Changed" says so.
   shrinks (`0.5` halves each wait); it still rejects a `growth` of 0 or
   less, NaN and a negative `backoff`. Some clients' backoff bases are below
   1, and 0.8 refused them.
-- `announce_each_attempt` is typed `bool | frozenset[RetryKind]`. A mixin that
-  also annotates it as `ClassVar[bool]` and is combined with a client class
-  fails mypy's check of the two bases; annotate it with the wider type (or
-  drop the annotation).
 
 ### Security
 

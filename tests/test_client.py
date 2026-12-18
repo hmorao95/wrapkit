@@ -2411,6 +2411,34 @@ def _request_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [m for m in caplog.messages if m.startswith(("GET ", "POST "))]
 
 
+class _AnnouncingMixin:
+    """A wrapper mixin that annotates the setting as 0.8 typed it."""
+
+    announce_each_attempt: ClassVar[bool] = True
+
+
+class MixedEachAttempt(_AnnouncingMixin, Example):
+    """Type-checks only while the setting keeps its 0.8 type (mypy runs on tests)."""
+
+
+class EachAttemptAndKinds(Example):
+    """Sets both: logging before every attempt wins."""
+
+    announce_each_attempt = True
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
+
+
+def test_announce_each_attempt_wins_over_retry_kinds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With both set, and through a mixin, every attempt is announced."""
+    for cls in (EachAttemptAndKinds, MixedEachAttempt):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            cls(session=_session(_resp(503), _resp(200)))._send("GET", "x")
+        assert len(_request_lines(caplog)) == 2
+
+
 def test_announce_each_attempt(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2465,9 +2493,7 @@ class Blocked(Example):
     retry_policy = http.RetryPolicy(
         statuses=frozenset({500, 502, 503, 504}), jitter=False
     )
-    announce_each_attempt: ClassVar[bool | frozenset[http.RetryKind]] = frozenset(
-        {"answer"}
-    )
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
 
     @override
     def _retry_policy(self) -> http.RetryPolicy:
@@ -2524,9 +2550,7 @@ class AsyncBlocked(AsyncExample):
     retry_policy = http.RetryPolicy(
         statuses=frozenset({500, 502, 503, 504}), jitter=False, answer_retries=2
     )
-    announce_each_attempt: ClassVar[bool | frozenset[http.RetryKind]] = frozenset(
-        {"answer"}
-    )
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
 
     @override
     def _retry_answer(
@@ -2581,7 +2605,7 @@ def test_announce_each_attempt_with_no_kinds(caplog: pytest.LogCaptureFixture) -
     class Once(Example):
         """Names no retry kind."""
 
-        announce_each_attempt: ClassVar[bool | frozenset[http.RetryKind]] = frozenset()
+        announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset()
 
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         Once(session=_session(_resp(503), _resp(200)))._send("GET", "x")
