@@ -1212,10 +1212,10 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
             return _Verdict("answer", max(pause.wait, 0.0), pause.restart)
         if pause is not None:
             return _Verdict("answer", max(pause, 0.0))
-    if resp.status_code not in policy.statuses:
-        return None
-    header = resp.headers.get("Retry-After")
     last = not tally.can_retry()
+    if resp.status_code not in policy.statuses or (last and on_give_up is None):
+        return None  # final; a last answer's headers stay unread, as in 0.8
+    header = resp.headers.get("Retry-After")
     if policy.gives_up(resp.status_code, header):
         if on_give_up is not None:
             seconds = policy.retry_after(resp.status_code, header)

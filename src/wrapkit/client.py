@@ -1295,6 +1295,21 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             event.retry_after,
         )
 
+    def _give_up_hook(self) -> Callable[[GiveUpEvent], None] | None:
+        """
+        Return ``_on_give_up`` when a subclass overrides it, else ``None``.
+
+        The default's warning is the one the retry functions log without a
+        hook, and it is silent on the last attempt; passing ``None`` then
+        keeps them from reading the headers of a last answer, as in 0.8.
+
+        Returns:
+            Callable[[GiveUpEvent], None] | None: The hook, or ``None``.
+        """
+        if type(self)._on_give_up is _ClientCore._on_give_up:  # ruff: ignore[private-member-access] - compares the hook with its own default
+            return None
+        return self._on_give_up
+
     def _on_answer(self, resp: RespT, attempt: int) -> None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
         See every answer from the network, retried ones included.
@@ -2309,7 +2324,7 @@ class BaseClient(_ClientCore[requests.Response]):
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
                 on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._on_give_up,
+                on_give_up=self._give_up_hook(),
                 before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
                 describe_answer=lambda r, name, s: self._describe_answer(
@@ -2733,7 +2748,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
                 on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._on_give_up,
+                on_give_up=self._give_up_hook(),
                 before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
                 describe_answer=lambda r, name, s: self._describe_answer(

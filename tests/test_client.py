@@ -2315,6 +2315,55 @@ def test_on_give_up_hook_on_the_last_attempt(
     assert seen == [http.GiveUpEvent("y", "300", 300.0, 120.0, last=True)]
 
 
+class _Headerless:
+    """A test double of an answer with a status and nothing else, as wrappers write them."""
+
+    status_code = 503
+    encoding = "utf-8"
+
+
+def test_last_answer_headers_are_not_read_without_a_hook() -> None:
+    """As in 0.8, a last retryable answer's headers are read only for an overriding hook."""
+
+    class Lenient(Example):
+        """Hands every answer back."""
+
+        @override
+        def _check(self, resp: requests.Response, label: str) -> None:
+            """
+            Accept the answer.
+
+            Args:
+                resp (requests.Response): The answer.
+                label (str): Its name.
+            """
+
+    double = _Headerless()
+    once = Lenient(session=_session(double), max_retries=0)
+    assert cast("object", once._send("GET", "x")) is double
+    by_session = Lenient(session=_session(double), retries="session")
+    assert cast("object", by_session._send("GET", "x")) is double
+    plain = http.get_with_retries(
+        _session(double), "u", policy=http.RetryPolicy(max_retries=0)
+    )
+    assert cast("object", plain) is double
+
+
+def test_default_on_give_up_warns_unless_last(caplog: pytest.LogCaptureFixture) -> None:
+    """An override that calls the default gets its warning, and silence when last."""
+    client = Example()
+    event = http.GiveUpEvent("x", "300", 300.0, 120.0)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        client._on_give_up(dataclasses.replace(event, last=True))
+        client._on_give_up(event)
+    assert caplog.messages == [
+        (
+            "x: server asks to retry after 300s, longer than the retry policy "
+            "allows; not retrying"
+        )
+    ]
+
+
 class EachAttempt(Example):
     """Logs the request line before every attempt."""
 
