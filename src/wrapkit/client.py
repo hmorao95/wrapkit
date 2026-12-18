@@ -28,8 +28,8 @@ Where a wrapper differs, it overrides a documented hook rather than
 ``_announce``, ``_repr_fields``, ``_rate_limit``, ``_throttle_key``,
 ``_throttle_for``, ``_resolve_key``, ``_retry_policy``, ``_retry_answer``,
 ``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts``,
-``_attempt_guard``, ``_transport_error``, ``_key_header_for`` and
-``_user_agent`` (see :class:`BaseClient`). It may call the
+``_attempt_guard``, ``_transport_error``, ``_key_header_for``,
+``_user_agent`` and ``_adapter_throttle`` (see :class:`BaseClient`). It may call the
 helpers ``_mask`` and ``_register_secret``, and read (never assign) these
 attributes, which keep their names and types across minor releases:
 
@@ -56,7 +56,10 @@ page. To leave them out, add this to the subclass's ``autoclass``::
         default_timeout, rate_limit, default_rate, throttle_key, retry_policy,
         logger, error_class, key_env, key_params, key_header, key_required,
         missing_key_message, response_encoding, default_cache_ttl,
-        force_user_agent, announce_each_attempt, default_connect_timeout
+        force_user_agent, announce_each_attempt, default_connect_timeout,
+        session_headers, adapter_retry_args, retry_methods,
+        adapter_raise_on_status, retry_class, refused_statuses,
+        throttle_redirects, caller_session
 
 Example:
     >>> class ExampleClient(BaseClient):
@@ -84,11 +87,13 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from importlib import metadata
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import requests
+from requests.adapters import Retry
 from requests.structures import CaseInsensitiveDict
 
 from wrapkit.cache import DiskCache, cache_key, resolve_cache_dir
@@ -96,7 +101,10 @@ from wrapkit.http import (
     AsyncThrottle,
     RetryPolicy,
     Throttle,
+    ThrottledRetry,
+    adapter_session,
     arequest_with_retries,
+    gate_session,
     request_with_retries,
     user_agent,
 )
@@ -123,8 +131,9 @@ __all__ = [
 #: Query parameters as a mapping or as (name, value) pairs.
 type Params = Mapping[str, Any] | Sequence[tuple[str, Any]]
 
-#: How a client retries: wrapkit's loop, or the session's own (one request).
-type RetryMode = Literal["wrapkit", "session"]
+#: How a client retries: wrapkit's loop, or the session's own (one request),
+#: or (``BaseClient`` only) a throttled urllib3 adapter the client mounts.
+type RetryMode = Literal["wrapkit", "session", "adapter"]
 
 #: Words that mark an HTML answer as a bot challenge rather than an error page.
 CHALLENGE_MARKERS = (
@@ -495,6 +504,13 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: throttle wait, rather than once before the first; a cache hit is
     #: announced once, before it is returned. ``False``: once per ``_send``.
     announce_each_attempt: ClassVar[bool] = False
+    #: Headers set on a session the client creates (``Accept:
+    #: application/json``, say), whatever ``retries`` is; a session passed in
+    #: or assigned keeps its own.
+    session_headers: ClassVar[Mapping[str, str]] = MappingProxyType({})
+
+    # The values the ``retries`` option accepts.
+    _retry_modes: ClassVar[tuple[str, ...]] = ("wrapkit", "session")
 
     # Masks the key in logs and messages: one per logger and key parameters.
     _redact: ClassVar[RedactFilter] = _redact_filter(logger.name, key_params)
@@ -526,8 +542,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Raises:
             TypeError: If an option is unknown.
-            ValueError: If ``retries`` is neither ``"wrapkit"`` nor
-                ``"session"``.
+            ValueError: If ``retries`` is not one of the class's modes
+                (``"wrapkit"`` or ``"session"``, and on :class:`BaseClient`
+                ``"adapter"``).
         """
         unknown = sorted(set(options) - allowed)
         if unknown:
@@ -536,8 +553,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             )
             raise TypeError(msg)
         retries = options.get("retries", "wrapkit")
-        if retries not in {"wrapkit", "session"}:
-            msg = f"retries must be 'wrapkit' or 'session', got {retries!r}."
+        if retries not in self._retry_modes:
+            *first, last = (repr(mode) for mode in self._retry_modes)
+            msg = f"retries must be {', '.join(first)} or {last}, got {retries!r}."
             raise ValueError(msg)
         self.retries: RetryMode = retries
         self.base_url: str = options.get("base_url") or self.default_base_url
@@ -551,7 +569,14 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         self._redact.register(self._api_key)
         if self.key_required:
             self._require_key()
-        self._policy: RetryPolicy = self._retry_options(self._retry_policy())
+        # "adapter" mounts a urllib3 retry built from the policy as it is
+        # before its retries are zeroed for _send; "session" zeroes them as
+        # soon as _retry_options sees them, as in 0.8.
+        self._sends_once = retries == "session"
+        policy = self._retry_options(self._retry_policy())
+        self._adapter_policy: RetryPolicy = policy
+        self._sends_once = retries != "wrapkit"
+        self._policy: RetryPolicy = self._retry_options(policy)
         directory = resolve_cache_dir(options.get("cache_dir"), self.logger.name)
         self._cache = (
             DiskCache(
@@ -734,11 +759,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Returns:
             RetryPolicy: ``policy`` with the ``max_retries`` option as its
-            count, and no retries at all with ``retries="session"``.
+            count, and no retries at all with ``retries="session"`` or
+            ``"adapter"``.
         """
         if self._max_retries_option is not None:
             policy = dataclasses.replace(policy, max_retries=self._max_retries_option)
-        if self.retries == "session":
+        if self._sends_once:
             policy = dataclasses.replace(policy, max_retries=0)
         return policy
 
@@ -1285,9 +1311,24 @@ class BaseClient(_ClientCore[requests.Response]):
     ``_throttle_for`` (the throttle), ``_retry_policy``, ``_retry_answer``,
     ``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts`` and
     ``_attempt_guard`` (the retries), ``_transport_error`` (the error raised for a transport
-    failure), ``_resolve_key`` and ``_key_header_for`` (the key) and
-    ``_user_agent`` (the User-Agent). Helpers it may call: ``_mask`` (mask the secrets in a text)
+    failure), ``_resolve_key`` and ``_key_header_for`` (the key),
+    ``_user_agent`` (the User-Agent) and ``_adapter_throttle`` (the throttle
+    of ``retries="adapter"``). Helpers it may call: ``_mask`` (mask the secrets in a text)
     and ``_register_secret`` (mask one more secret).
+
+    With ``retries="adapter"`` the retries happen inside urllib3, as with
+    ``"session"``, but the client sets them up: each request is sent once
+    through ``_send``, and the constructor mounts an ``HTTPAdapter`` with a
+    ``retry_class`` (a :class:`~wrapkit.http.ThrottledRetry`) on ``https://``
+    and ``http://`` of **a session it creates**. That retry follows urllib3's
+    own rules from ``adapter_retry_args`` when they are set, else the retry
+    policy (``retry_methods``, ``adapter_raise_on_status``); either way every
+    retry waits on ``_adapter_throttle()``, ``refused_statuses`` are never
+    retried, and with ``throttle_redirects`` every redirect waits too. A
+    session passed in, or assigned later through :attr:`session`, keeps its
+    own adapters and retries untouched, unless ``caller_session`` is
+    ``"gate"``: its retries then keep their settings but wait on the
+    throttle (see :func:`~wrapkit.http.gate_session`).
 
     Attributes:
         distribution (str): Distribution name, for the version and the
@@ -1322,6 +1363,26 @@ class BaseClient(_ClientCore[requests.Response]):
         announce_each_attempt (bool): Log the request line (``_announce``)
             before every attempt, retries included, rather than once per
             ``_send``.
+        session_headers (Mapping[str, str]): Headers set on a session the
+            client creates.
+        adapter_retry_args (Mapping[str, Any] | None): With
+            ``retries="adapter"``, urllib3 ``Retry`` arguments the adapter's
+            retry is built from (urllib3's own rules); ``None`` builds it
+            from the retry policy.
+        retry_methods (frozenset[str]): With ``retries="adapter"`` and no
+            ``adapter_retry_args``, the methods retried.
+        adapter_raise_on_status (bool): With ``retries="adapter"`` and no
+            ``adapter_retry_args``, raise ``RetryError`` rather than return
+            the last answer when retries run out.
+        retry_class (type[ThrottledRetry]): With ``retries="adapter"``, the
+            retry class mounted (or swapped in by ``caller_session``).
+        refused_statuses (frozenset[int]): With ``retries="adapter"``,
+            statuses never retried, even with a ``Retry-After``.
+        throttle_redirects (bool): With ``retries="adapter"``, wait on the
+            throttle before following each redirect.
+        caller_session (Literal["leave", "gate"]): With
+            ``retries="adapter"``, what happens to a session passed in or
+            assigned: ``"leave"`` it as it is, or ``"gate"`` its retries.
         _policy (RetryPolicy): The retry rules in use. Stable: subclasses
             may read it, never assign it.
         _throttle (Throttle): The client's default throttle. Stable:
@@ -1331,6 +1392,37 @@ class BaseClient(_ClientCore[requests.Response]):
     """
 
     _stock_agent: ClassVar[str] = "python-requests/"
+    _retry_modes: ClassVar[tuple[str, ...]] = ("wrapkit", "session", "adapter")
+
+    #: With ``retries="adapter"``: urllib3 ``Retry`` keyword arguments
+    #: (``total``, ``backoff_factor``, ``status_forcelist``, ...) the
+    #: adapter's retry is built from, with urllib3's own rules
+    #: (:meth:`~wrapkit.http.ThrottledRetry.from_args`); the ``max_retries``
+    #: option replaces their ``total``. ``None`` builds it from the retry
+    #: policy (:meth:`~wrapkit.http.ThrottledRetry.from_policy`).
+    adapter_retry_args: ClassVar[Mapping[str, Any] | None] = None
+    #: With ``retries="adapter"`` and no ``adapter_retry_args``: the methods
+    #: retried (urllib3's idempotent ones by default).
+    retry_methods: ClassVar[frozenset[str]] = Retry.DEFAULT_ALLOWED_METHODS
+    #: With ``retries="adapter"`` and no ``adapter_retry_args``: raise
+    #: ``requests``' ``RetryError`` once retries run out, rather than return
+    #: the last answer.
+    adapter_raise_on_status: ClassVar[bool] = False
+    #: With ``retries="adapter"``: the retry class mounted on the client's
+    #: session (and swapped into a caller's with ``caller_session="gate"``).
+    retry_class: ClassVar[type[ThrottledRetry]] = ThrottledRetry
+    #: With ``retries="adapter"``: statuses never retried, even with a
+    #: ``Retry-After``.
+    refused_statuses: ClassVar[frozenset[int]] = frozenset()
+    #: With ``retries="adapter"``: wait on the throttle before following each
+    #: redirect (:class:`~wrapkit.http.RedirectGate`).
+    throttle_redirects: ClassVar[bool] = False
+    #: With ``retries="adapter"``: what happens to a session passed in or
+    #: assigned through :attr:`session`. ``"leave"`` leaves it as it is;
+    #: ``"gate"`` keeps its retry settings but makes its retries (and, with
+    #: ``throttle_redirects``, its redirects) wait on the throttle and never
+    #: retry ``refused_statuses`` (:func:`~wrapkit.http.gate_session`).
+    caller_session: ClassVar[Literal["leave", "gate"]] = "leave"
 
     def __init__(self, **options: Unpack[ClientOptions]) -> None:
         """
@@ -1355,7 +1447,9 @@ class BaseClient(_ClientCore[requests.Response]):
                 retries with :func:`~wrapkit.http.request_with_retries`;
                 ``"session"`` sends each request once, for a session that
                 retries by itself, such as
-                :func:`~wrapkit.http.adapter_session`).
+                :func:`~wrapkit.http.adapter_session`; ``"adapter"`` sends
+                each request once too, and mounts a throttled urllib3 retry
+                on a session the client creates, see the class docstring).
 
         Raises:
             TypeError: If an option is unknown.
@@ -1369,6 +1463,8 @@ class BaseClient(_ClientCore[requests.Response]):
         self._session: requests.Session = (
             requests.Session() if session is None else session
         )
+        if session is None and self.session_headers:
+            self._session.headers.update(self.session_headers)
         throttle = options.get("throttle")
         self._throttle: Throttle = (
             Throttle(
@@ -1380,6 +1476,59 @@ class BaseClient(_ClientCore[requests.Response]):
             if throttle is None
             else throttle
         )
+        if self.retries == "adapter":
+            if self._owns_session:
+                self._mount_adapter()
+            else:
+                self._gate_caller_session(self._session)
+
+    def _adapter_throttle(self) -> Throttle:
+        """
+        Return the throttle urllib3's retries wait on with ``retries="adapter"``.
+
+        Called by the constructor, after ``_throttle`` is built, and when a
+        session is assigned with ``caller_session="gate"``. Override to give
+        the retries another throttle. It must not rely on what a subclass
+        sets after ``super().__init__`` returns, which is why it does not
+        call ``_throttle_for``.
+
+        Returns:
+            Throttle: ``_throttle``.
+        """
+        return self._throttle
+
+    def _mount_adapter(self) -> None:
+        """Mount the throttled urllib3 retry of ``retries="adapter"`` on the session."""
+        retry_args = self.adapter_retry_args
+        if retry_args is not None and self._max_retries_option is not None:
+            retry_args = {**retry_args, "total": self._max_retries_option}
+        adapter_session(
+            self._adapter_throttle(),
+            self._adapter_policy,
+            session=self._session,
+            allowed_methods=self.retry_methods,
+            retry_class=self.retry_class,
+            retry_args=retry_args,
+            refused=self.refused_statuses,
+            raise_on_status=self.adapter_raise_on_status,
+            throttle_redirects=self.throttle_redirects,
+        )
+
+    def _gate_caller_session(self, session: requests.Session) -> None:
+        """
+        Gate a caller's session with ``caller_session="gate"``; else leave it.
+
+        Args:
+            session (requests.Session): A session passed in or assigned.
+        """
+        if self.caller_session == "gate":
+            gate_session(
+                session,
+                self._adapter_throttle(),
+                refused=self.refused_statuses,
+                retry_class=self.retry_class,
+                throttle_redirects=self.throttle_redirects,
+            )
 
     @property
     def session(self) -> requests.Session:
@@ -1390,7 +1539,9 @@ class BaseClient(_ClientCore[requests.Response]):
         A session the client created is closed when replaced; one that was
         passed in or assigned is the caller's and is never closed by the
         client. Its own User-Agent is kept unless ``force_user_agent`` is
-        set, as for a session passed to the constructor.
+        set, as for a session passed to the constructor. With
+        ``retries="adapter"`` its adapters are left as they are, unless
+        ``caller_session`` is ``"gate"``.
 
         Returns:
             requests.Session: The session.
@@ -1411,6 +1562,8 @@ class BaseClient(_ClientCore[requests.Response]):
             self._session.close()
         self._session = session
         self._owns_session = False
+        if self.retries == "adapter":
+            self._gate_caller_session(session)
 
     def close(self) -> None:
         """Close the session if the client created it."""
@@ -1719,8 +1872,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
         Raises:
             TypeError: If an option is unknown.
-            ValueError: If ``retries`` is invalid, or
-                ``requests_per_second`` exceeds the limit.
+            ValueError: If ``retries`` is invalid (``"adapter"`` included:
+                it needs a ``requests`` session), or ``requests_per_second``
+                exceeds the limit.
         """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
         self._configure(options, AsyncClientOptions.__optional_keys__)
         session = options.get("session")
@@ -1728,6 +1882,8 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         self._session: httpx.AsyncClient = (
             httpx.AsyncClient(follow_redirects=True) if session is None else session
         )
+        if session is None and self.session_headers:
+            self._session.headers.update(self.session_headers)
         throttle = options.get("throttle")
         self._throttle: AsyncThrottle = (
             AsyncThrottle(
