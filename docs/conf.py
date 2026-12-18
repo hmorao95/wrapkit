@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from importlib import metadata
+from typing import Any
+
+from wrapkit import layout
 
 project = "wrapkit"
 author = "Hugo Morão"
@@ -54,3 +57,28 @@ html_theme_options = {
     "github_url": "https://github.com/hmorao95/wrapkit",
     "navigation_with_keys": True,
 }
+
+
+def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # ruff: ignore[unused-function-argument] - Sphinx passes the app
+    """
+    Put the rule and settings tables of ``wrapkit.layout`` on the layout page.
+
+    Args:
+        app (object): The Sphinx application.
+        docname (str): The page being read.
+        source (list[str]): Its source, replaced in place.
+    """
+    if docname == "layout":
+        source[0] = source[0].replace(
+            "<!-- layout-reference -->", layout.reference_markdown()
+        )
+
+
+def setup(app: Any) -> None:  # ruff: ignore[any-type] - Sphinx is only in the docs group
+    """
+    Generate the layout page's reference tables from the rule table.
+
+    Args:
+        app (Any): The Sphinx application.
+    """
+    app.connect("source-read", _layout_reference)

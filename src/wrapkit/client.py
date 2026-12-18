@@ -9,7 +9,8 @@ variables, key parameter names or key header) and sends every request
 through ``_send``, which takes care of:
 
 * the base URL, the timeout (with an optional separate connect timeout) and a
-  browser-like User-Agent naming the distribution and its installed version;
+  browser-like User-Agent naming the distribution and its installed version
+  (also set on a session the client creates, with ``session_user_agent``);
 * the throttle (shared by every client of the host, or chosen per request)
   and the retries;
 * the API key: read from ``api_key`` or the environment, sent in a header
@@ -17,7 +18,9 @@ through ``_send``, which takes care of:
   :class:`~wrapkit.log.RedactFilter` on the package logger, left out of log
   lines, of ``repr`` and of the message of a transport error (other secrets,
   such as a client ID, are added with ``_register_secret``, and ``_mask``
-  masks them all in any text);
+  masks them all in any text); a transport error is raised without its
+  cause, or, with ``chain_transport_cause``, from a masked copy of its
+  causes (:class:`TransportCause`);
 * an optional on-disk cache of answers (of any method), off unless the
   caller passes a ``cache_dir``;
 * turning an error status into the wrapper's own error class (``_check``,
@@ -25,13 +28,15 @@ through ``_send``, which takes care of:
 
 Where a wrapper differs, it overrides a documented hook rather than
 ``_send``: ``_check``, ``_decode_json``, ``_cacheable``, ``_cache_key``,
-``_announce``, ``_repr_fields``, ``_rate_limit``, ``_throttle_key``,
-``_throttle_for``, ``_resolve_key``, ``_retry_policy``, ``_retry_answer``,
-``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts``,
-``_attempt_guard``, ``_transport_error``, ``_key_header_for`` and
-``_user_agent`` (see :class:`BaseClient`). It may call the
-helpers ``_mask`` and ``_register_secret``, and read (never assign) these
-attributes, which keep their names and types across minor releases:
+``_announce``, ``_repr_fields``, ``_rate_limit``, ``_rate_limits``,
+``_throttle_key``, ``_throttle_for``, ``_resolve_key``, ``_retry_policy``,
+``_retry_answer``, ``_retry_error``, ``_on_retry``, ``_on_give_up``,
+``_on_answer``, ``_describe_answer``, ``_no_attempts``, ``_attempt_guard``,
+``_transport_error``, ``_key_header_for``, ``_user_agent`` and
+``_adapter_throttle`` (see :class:`BaseClient`). It may call the helpers
+``_mask``, ``_register_secret`` and ``_endpoint_throttle``, and read (never
+assign) these attributes, which keep their names and types across minor
+releases:
 
 * ``_policy``: the :class:`~wrapkit.http.RetryPolicy` the client retries
   with (what ``_retry_policy`` returned, with the ``max_retries`` and
@@ -50,13 +55,23 @@ claim those names.
 without the classes.
 
 A subclass inherits the settings attributes, and Sphinx lists them on its API
-page. To leave them out, add this to the subclass's ``autoclass``::
+page. To leave them out, add this to the subclass's ``autoclass`` (the line
+is built from :data:`SETTINGS_ATTRIBUTES`, which ``python -m wrapkit.layout``
+checks the docs against)::
 
-    :exclude-members: distribution, project_url, default_base_url,
-        default_timeout, rate_limit, default_rate, throttle_key, retry_policy,
-        logger, error_class, key_env, key_params, key_header, key_required,
-        missing_key_message, response_encoding, default_cache_ttl,
-        force_user_agent, announce_each_attempt, default_connect_timeout
+    {exclude_members}
+
+Per-endpoint limits are declared in ``rate_limits``, a table of
+:class:`~wrapkit.http.EndpointLimit` (or bare
+:class:`~wrapkit.http.RateLimit`) by URL prefix, path or name; the default
+``_throttle_for`` picks the longest entry that matches a request, and
+``_send(throttle="name")`` picks one by name::
+
+    rate_limits = {
+        "https://files.example.org": RateLimit(per_minute=10),
+        "datasets/abc": EndpointLimit(RateLimit(per_minute=6), within=True),
+        "cube": EndpointLimit(RateLimit(requests_per_second=1), match=False),
+    }
 
 Example:
     >>> class ExampleClient(BaseClient):
@@ -82,21 +97,29 @@ import hashlib
 import io
 import json
 import os
+import textwrap
 from collections.abc import Mapping, Sequence
 from importlib import metadata
+from itertools import pairwise
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import requests
+from requests.adapters import Retry
 from requests.structures import CaseInsensitiveDict
 
 from wrapkit.cache import DiskCache, cache_key, resolve_cache_dir
 from wrapkit.http import (
     AsyncThrottle,
+    EndpointLimit,
     RetryPolicy,
     Throttle,
+    ThrottledRetry,
+    adapter_session,
     arequest_with_retries,
+    gate_session,
     request_with_retries,
     user_agent,
 )
@@ -108,14 +131,16 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from wrapkit.cache import CacheDir
-    from wrapkit.http import GiveUpEvent, RateLimit, RetryEvent
+    from wrapkit.http import AnswerRetry, GiveUpEvent, RateLimit, RetryEvent, RetryKind
 
 __all__ = [
+    "SETTINGS_ATTRIBUTES",
     "AsyncBaseClient",
     "AsyncClientOptions",
     "BaseClient",
     "ClientOptions",
     "Params",
+    "TransportCause",
     "error_text",
     "is_challenge",
 ]
@@ -123,8 +148,72 @@ __all__ = [
 #: Query parameters as a mapping or as (name, value) pairs.
 type Params = Mapping[str, Any] | Sequence[tuple[str, Any]]
 
-#: How a client retries: wrapkit's loop, or the session's own (one request).
-type RetryMode = Literal["wrapkit", "session"]
+#: How a client retries: wrapkit's loop, or the session's own (one request),
+#: or (``BaseClient`` only) a throttled urllib3 adapter the client mounts.
+type RetryMode = Literal["wrapkit", "session", "adapter"]
+
+#: The public settings attributes of :class:`BaseClient` and
+#: :class:`AsyncBaseClient`, in the order of the recommended
+#: ``:exclude-members:`` line in this module's docstring.
+SETTINGS_ATTRIBUTES: tuple[str, ...] = (
+    "distribution",
+    "project_url",
+    "default_base_url",
+    "default_timeout",
+    "rate_limit",
+    "default_rate",
+    "throttle_key",
+    "retry_policy",
+    "logger",
+    "error_class",
+    "key_env",
+    "key_params",
+    "key_header",
+    "key_required",
+    "missing_key_message",
+    "response_encoding",
+    "default_cache_ttl",
+    "force_user_agent",
+    "announce_each_attempt",
+    "default_connect_timeout",
+    "rate_limits",
+    "session_headers",
+    "adapter_retry_args",
+    "retry_methods",
+    "adapter_raise_on_status",
+    "retry_class",
+    "refused_statuses",
+    "throttle_redirects",
+    "caller_session",
+    "key_repr_name",
+    "chain_transport_cause",
+    "session_user_agent",
+    "live_retry_policy",
+    "give_up_on_last",
+    "announce_retry_kinds",
+)
+
+
+def _exclude_members_line() -> str:
+    """
+    Return the recommended ``:exclude-members:`` line, wrapped as in the docs.
+
+    Returns:
+        str: The option and every name of :data:`SETTINGS_ATTRIBUTES`, on
+        lines of at most 79 characters indented for a literal block.
+    """
+    return textwrap.fill(
+        ":exclude-members: " + ", ".join(SETTINGS_ATTRIBUTES),
+        width=79,
+        initial_indent="    ",
+        subsequent_indent="        ",
+        break_long_words=False,
+        break_on_hyphens=False,
+    ).lstrip()
+
+
+if __doc__:  # pragma: no branch - absent only under ``python -OO``
+    __doc__ = __doc__.replace("{exclude_members}", _exclude_members_line())
 
 #: Words that mark an HTML answer as a bot challenge rather than an error page.
 CHALLENGE_MARKERS = (
@@ -144,6 +233,9 @@ _CHALLENGE_SCAN = 20_000
 
 # Response headers never cached (lower case): a cookie belongs to one session.
 _UNCACHED_HEADERS = frozenset({"set-cookie", "set-cookie2"})
+
+# Causes of a transport error kept with chain_transport_cause.
+_CAUSE_DEPTH = 5
 
 
 def _squash(text: str, limit: int) -> str:
@@ -342,6 +434,35 @@ def _body_signature(body: object, hidden: Iterable[str]) -> list[str] | None:
     return ["json", text]
 
 
+def _is_stored_answer(payload: Mapping[str, Any]) -> bool:
+    """
+    Tell whether a cache entry is an answer as ``_accept`` stores one.
+
+    Args:
+        payload (Mapping[str, Any]): A JSON object read from the cache.
+
+    Returns:
+        bool: ``True`` when it has an integer ``status``, a ``headers``
+        object of strings, a ``url`` string and base64 ``content``; an entry
+        written in another format under the same key is not.
+    """
+    status, headers = payload.get("status"), payload.get("headers")
+    content, url = payload.get("content"), payload.get("url")
+    if type(status) is not int or not isinstance(url, str):
+        return False
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        return False
+    if not isinstance(content, str):
+        return False
+    try:
+        base64.b64decode(content, validate=True)
+    except ValueError:  # binascii.Error
+        return False
+    return True
+
+
 def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
     """
     Return the headers of an answer that may be cached.
@@ -374,6 +495,104 @@ def _without_params(url: str, names: Iterable[str]) -> str:
         return url
     kept = urlencode([(k, v) for k, v in pairs if k not in drop])
     return urlunsplit(parts._replace(query=kept))
+
+
+class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name] - names a cause, not an error of its own
+    """
+    A masked copy of one cause of a transport error.
+
+    With ``chain_transport_cause`` set, ``_send`` raises a transport error
+    from a chain of these, one per cause of the original error (urllib3's
+    ``MaxRetryError``, then its ``NewConnectionError``, say), so a traceback
+    still tells what went wrong. Each holds only the original's class name
+    and its message with the secrets masked: no reference to the original
+    error, its traceback, request or answer. It is never raised by itself.
+
+    Attributes:
+        type_name (str): The original's class, with its module unless it is
+            a built-in, such as ``urllib3.exceptions.NewConnectionError``.
+        message (str): The original's message, secrets masked.
+    """
+
+    def __init__(self, type_name: str, message: str) -> None:
+        """
+        Keep the class name and the masked message.
+
+        Args:
+            type_name (str): The original's class name.
+            message (str): The original's message, already masked.
+        """
+        super().__init__(f"{type_name}: {message}")
+        self.type_name = type_name
+        self.message = message
+
+    def __reduce__(self) -> tuple[type[TransportCause], tuple[str, str]]:
+        """
+        Pickle by the class name and the message.
+
+        Returns:
+            tuple[type[TransportCause], tuple[str, str]]: How to rebuild it.
+        """
+        return type(self), (self.type_name, self.message)
+
+
+def _next_cause(exc: BaseException) -> BaseException | None:
+    """
+    Return the error an error was raised from, as a traceback shows it.
+
+    Args:
+        exc (BaseException): An error.
+
+    Returns:
+        BaseException | None: Its ``__cause__``; else its ``__context__``
+        unless that is suppressed; else ``None``.
+    """
+    if exc.__cause__ is not None:
+        return exc.__cause__
+    return None if exc.__suppress_context__ else exc.__context__
+
+
+def _type_name(exc: BaseException) -> str:
+    """
+    Name an error's class as a traceback does.
+
+    Args:
+        exc (BaseException): An error.
+
+    Returns:
+        str: ``module.QualifiedName``, or the bare name of a built-in.
+    """
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _masked_causes(exc: BaseException, mask: Callable[[str], str]) -> TransportCause:
+    """
+    Copy the causes of a transport error as a chain of :class:`TransportCause`.
+
+    Args:
+        exc (BaseException): The error the HTTP library raised.
+        mask (Callable[[str], str]): Masks the secrets in a message.
+
+    Returns:
+        TransportCause: The first copy; each links to the next through
+        ``__cause__``. The causes of ``exc`` are followed (see
+        :func:`_next_cause`) at most ``_CAUSE_DEPTH`` deep; an error with
+        no cause is copied itself.
+    """
+    found: list[BaseException] = []
+    seen = {id(exc)}
+    err = _next_cause(exc)
+    while err is not None and id(err) not in seen and len(found) < _CAUSE_DEPTH:
+        seen.add(id(err))
+        found.append(err)
+        err = _next_cause(err)
+    chain = [TransportCause(_type_name(err), mask(str(err))) for err in found or [exc]]
+    for link, cause in pairwise(chain):
+        link.__cause__ = cause
+    return chain[0]
 
 
 class _CommonOptions(TypedDict, total=False):
@@ -430,6 +649,125 @@ class _Prepared:
     body: object = None
 
 
+@dataclasses.dataclass(frozen=True)
+class _Endpoint:
+    """
+    An entry of a client's ``rate_limits``, resolved at construction.
+
+    Attributes:
+        entry (EndpointLimit): The entry as declared.
+        key (str | None): The throttle key its budget is shared under.
+        prefix (str | None): The lower-case URL (or path) it matches, in the
+            form :func:`_match_form` gives; ``None`` when it is chosen by
+            name only.
+    """
+
+    entry: EndpointLimit
+    key: str | None
+    prefix: str | None
+
+
+def _is_absolute(path_or_url: str) -> bool:
+    """
+    Tell whether a path or URL is a full ``http`` or ``https`` URL.
+
+    Args:
+        path_or_url (str): A path or a URL.
+
+    Returns:
+        bool: ``True`` for a full URL, which ``_url`` keeps as it is; the
+        scheme may be in any case.
+    """
+    return path_or_url[:8].lower().startswith(("http://", "https://"))
+
+
+def _match_form(url: str) -> str:
+    """
+    Return a URL in the form ``rate_limits`` entries are compared in.
+
+    Args:
+        url (str): A URL (or a path, when the client has no base URL).
+
+    Returns:
+        str: The URL without its query and fragment, lower case, without
+        leading or trailing slashes.
+    """
+    parts = urlsplit(url)
+    bare = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return bare.lower().strip("/")
+
+
+def _limit_key(name: str, stem: str | None) -> str | None:
+    """
+    Derive the throttle key of a ``rate_limits`` entry from its name.
+
+    Args:
+        name (str): The entry's name: a full URL, or a path or free name.
+        stem (str | None): The client's default throttle key.
+
+    Returns:
+        str | None: For a full URL, its host, followed by ``/`` and its path
+        when it has one; otherwise ``"<stem>/<name>"``, or ``None`` (a
+        budget of this client alone) when the client has no throttle key.
+    """
+    if _is_absolute(name):
+        parts = urlsplit(name)
+        host = parts.hostname or ""
+        path = parts.path.strip("/").lower()
+        return f"{host}/{path}" if path else host
+    if stem is None:
+        return None
+    return f"{stem}/{name.strip('/').lower()}"
+
+
+class _Reannouncer:
+    """Logs the request line again before the retries of some kinds only."""
+
+    def __init__(
+        self,
+        kinds: frozenset[RetryKind],
+        report: Callable[[RetryEvent], None],
+        prepared: _Prepared,
+        announce: Callable[[_Prepared], None],
+    ) -> None:
+        """
+        Keep what to watch for and what to call.
+
+        Args:
+            kinds (frozenset[RetryKind]): Retries followed by a request line.
+            report (Callable[[RetryEvent], None]): The client's ``_on_retry``.
+            prepared (_Prepared): The request.
+            announce (Callable[[_Prepared], None]): Logs its request line.
+        """
+        self.kinds = kinds
+        self.report = report
+        self.prepared = prepared
+        self.announce = announce
+        self.due = False
+
+    def on_retry(self, event: RetryEvent) -> None:
+        """
+        Note whether the coming attempt is announced, then report the retry.
+
+        Args:
+            event (RetryEvent): The retry.
+        """
+        self.due = event.kind in self.kinds
+        self.report(event)
+
+    def before_attempt(self, attempt: int) -> None:
+        """
+        Log the request line if the retry that led here asks for it.
+
+        Args:
+            attempt (int): The attempt about to be sent.
+        """
+        del attempt  # the retry's kind decides, not the number
+        if self.due:
+            self.announce(self.prepared)
+        self.due = False
+
+
 class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     """
     What both client classes share: settings, the key, logging and the cache.
@@ -463,6 +801,19 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: Key shared by every throttle of the provider; the base URL's host when
     #: ``None``. Override ``_throttle_key`` to choose one per instance.
     throttle_key: ClassVar[str | None] = None
+    #: Limits of single endpoints, each with a budget of its own, by name: a
+    #: URL prefix (``"https://files.example.org/"``), a path below the base
+    #: URL (``"datasets/abc"``) or, for an
+    #: :class:`~wrapkit.http.EndpointLimit` with ``match=False``, any name
+    #: (chosen with ``_send(throttle="name")``). A bare ``RateLimit`` means
+    #: ``EndpointLimit(limit)``. Requests matching no entry wait on the
+    #: default throttle. With ``retries="session"`` (or ``"adapter"``) the
+    #: urllib3 retries wait on the one throttle given to the adapter, so the
+    #: entries pace first attempts only. Override ``_rate_limits`` to choose
+    #: them per instance.
+    rate_limits: ClassVar[Mapping[str, RateLimit | EndpointLimit]] = MappingProxyType(
+        {}
+    )
     #: Retry rules; the ``max_retries`` option overrides their count.
     #: Override ``_retry_policy`` to choose them per instance.
     retry_policy: ClassVar[RetryPolicy] = RetryPolicy()
@@ -495,6 +846,40 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: throttle wait, rather than once before the first; a cache hit is
     #: announced once, before it is returned. ``False``: once per ``_send``.
     announce_each_attempt: ClassVar[bool] = False
+    #: Retry kinds (:data:`~wrapkit.http.RetryKind`), such as
+    #: ``frozenset({"answer"})``, before whose retries the request line is
+    #: logged again, after the throttle wait; it is logged once before the
+    #: first attempt as usual. Unused when ``announce_each_attempt`` is set.
+    announce_retry_kinds: ClassVar[frozenset[RetryKind]] = frozenset()
+    #: Name under which ``repr`` shows whether a key is set, for a wrapper
+    #: whose public parameter has another name (``token``, say).
+    key_repr_name: ClassVar[str] = "api_key"
+    #: Raise a transport error from a masked copy of its causes (a chain of
+    #: :class:`TransportCause`) rather than ``from None``, to tell what went
+    #: wrong under it (a refused connection, a failed name lookup).
+    chain_transport_cause: ClassVar[bool] = False
+    #: Put the client's User-Agent in the headers of a session the client
+    #: creates, so code that uses ``session`` directly sends it too. A
+    #: caller's session is never changed.
+    session_user_agent: ClassVar[bool] = False
+    #: Build the retry rules for each request with ``_retry_policy`` (the
+    #: ``max_retries`` and ``retries`` options applied), so a change to the
+    #: attributes it reads applies to the next request; ``_policy`` keeps
+    #: the rules built at construction. A ``retry_policy`` given to
+    #: ``_send`` still wins.
+    live_retry_policy: ClassVar[bool] = False
+    #: Also call ``_on_give_up`` (with ``event.last`` set) for a
+    #: ``Retry-After`` too long to wait out on the last attempt, which is not
+    #: retried anyway, so a client that words the give-up in ``_check`` hears
+    #: of it there too. Off by default: a 0.8 override is called as before.
+    give_up_on_last: ClassVar[bool] = False
+    #: Headers set on a session the client creates (``Accept:
+    #: application/json``, say), whatever ``retries`` is; a session passed in
+    #: or assigned keeps its own.
+    session_headers: ClassVar[Mapping[str, str]] = MappingProxyType({})
+
+    # The values the ``retries`` option accepts.
+    _retry_modes: ClassVar[tuple[str, ...]] = ("wrapkit", "session")
 
     # Masks the key in logs and messages: one per logger and key parameters.
     _redact: ClassVar[RedactFilter] = _redact_filter(logger.name, key_params)
@@ -526,8 +911,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Raises:
             TypeError: If an option is unknown.
-            ValueError: If ``retries`` is neither ``"wrapkit"`` nor
-                ``"session"``.
+            ValueError: If ``retries`` is not one of the class's modes
+                (``"wrapkit"`` or ``"session"``, and on :class:`BaseClient`
+                ``"adapter"``).
         """
         unknown = sorted(set(options) - allowed)
         if unknown:
@@ -536,8 +922,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             )
             raise TypeError(msg)
         retries = options.get("retries", "wrapkit")
-        if retries not in {"wrapkit", "session"}:
-            msg = f"retries must be 'wrapkit' or 'session', got {retries!r}."
+        if retries not in self._retry_modes:
+            *first, last = (repr(mode) for mode in self._retry_modes)
+            msg = f"retries must be {', '.join(first)} or {last}, got {retries!r}."
             raise ValueError(msg)
         self.retries: RetryMode = retries
         self.base_url: str = options.get("base_url") or self.default_base_url
@@ -551,7 +938,14 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         self._redact.register(self._api_key)
         if self.key_required:
             self._require_key()
-        self._policy: RetryPolicy = self._retry_options(self._retry_policy())
+        # "adapter" mounts a urllib3 retry built from the policy as it is
+        # before its retries are zeroed for _send; "session" zeroes them as
+        # soon as _retry_options sees them, as in 0.8.
+        self._sends_once = retries == "session"
+        policy = self._retry_options(self._retry_policy())
+        self._adapter_policy: RetryPolicy = policy
+        self._sends_once = retries != "wrapkit"
+        self._policy: RetryPolicy = self._retry_options(policy)
         directory = resolve_cache_dir(options.get("cache_dir"), self.logger.name)
         self._cache = (
             DiskCache(
@@ -634,14 +1028,14 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Never return the key itself.
 
         Returns:
-            dict[str, object]: ``api_key`` (``"set"`` or ``"unset"``) when the
-            class declares a key (``key_env``, ``key_params`` or
-            ``key_header``), then ``timeout``, then ``connect_timeout`` when
-            it is set.
+            dict[str, object]: ``api_key`` (``"set"`` or ``"unset"``; named
+            ``key_repr_name``) when the class declares a key (``key_env``,
+            ``key_params`` or ``key_header``), then ``timeout``, then
+            ``connect_timeout`` when it is set.
         """
         fields: dict[str, object] = {}
         if self.key_env or self.key_params or self.key_header:
-            fields["api_key"] = "set" if self._api_key else "unset"
+            fields[self.key_repr_name] = "set" if self._api_key else "unset"
         fields["timeout"] = self.timeout
         if self.connect_timeout is not None:
             fields["connect_timeout"] = self.connect_timeout
@@ -673,11 +1067,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Returns:
             str: ``ClassName(name=value, ...)`` from :meth:`_repr_fields`,
-            each value as its ``repr`` except the ``api_key`` marker, for
-            example ``ExampleClient(api_key=set, timeout=30.0)``.
+            each value as its ``repr`` except the key marker (named
+            ``key_repr_name``), for example
+            ``ExampleClient(api_key=set, timeout=30.0)``.
         """
         shown = ", ".join(
-            f"{name}={value}" if name == "api_key" else f"{name}={value!r}"
+            f"{name}={value}" if name == self.key_repr_name else f"{name}={value!r}"
             for name, value in self._repr_fields().items()
         )
         return f"{type(self).__name__}({shown})"
@@ -692,7 +1087,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Returns:
             str: The URL to request.
         """
-        if path_or_url.startswith(("http://", "https://")) or not self.base_url:
+        if _is_absolute(path_or_url) or not self.base_url:
             return path_or_url
         if not path_or_url:
             return self.base_url
@@ -725,6 +1120,120 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         return self.throttle_key or urlsplit(self.base_url).hostname
 
+    def _rate_limits(self) -> Mapping[str, RateLimit | EndpointLimit]:
+        """
+        Return the limits of single endpoints, by name.
+
+        Called once by the constructor, after the key is resolved and the
+        default throttle is built. Override when the table depends on the
+        instance, such as higher limits for callers with a key
+        (``self._api_key`` is set) or a route given to the wrapper's
+        constructor (set the attribute before calling ``super().__init__``).
+
+        Returns:
+            Mapping[str, RateLimit | EndpointLimit]: ``rate_limits``.
+        """
+        return self.rate_limits
+
+    def _configure_rate_limits(self, options: Mapping[str, Any]) -> None:
+        """
+        Resolve the ``rate_limits`` entries; their throttles are built later.
+
+        Entry names that are URLs or paths are joined to the base URL here,
+        once. Nothing is built, and ``_throttle_key`` is not called again,
+        when there is no entry.
+
+        Args:
+            options (Mapping[str, Any]): The constructor's keyword options,
+                for the caller's ``requests_per_second``.
+
+        Raises:
+            ValueError: If two entries share a throttle key but state
+                different limits.
+        """
+        self._endpoint_rate: float | None = (
+            options.get("requests_per_second") or self.default_rate
+        )
+        self._endpoints: dict[str, _Endpoint] = {}
+        self._endpoint_order: list[tuple[str, str]] = []
+        self._endpoint_throttles: dict[str, Throttle] = {}
+        table = self._rate_limits()
+        if not table:
+            return
+        stem = self._throttle_key()
+        seen: dict[str, tuple[str, RateLimit]] = {}
+        for name, value in table.items():
+            entry = value if isinstance(value, EndpointLimit) else EndpointLimit(value)
+            key = entry.key if entry.key is not None else _limit_key(name, stem)
+            if key is not None:
+                other, limit = seen.setdefault(key, (name, entry.limit))
+                if dataclasses.replace(limit, source="") != dataclasses.replace(
+                    entry.limit, source=""
+                ):
+                    msg = (
+                        f"rate_limits entries {other!r} and {name!r} share the "
+                        f"throttle key {key!r} but state different limits."
+                    )
+                    raise ValueError(msg)
+            prefix = _match_form(self._url(name)) if entry.match else None
+            self._endpoints[name] = _Endpoint(entry, key, prefix)
+            if prefix is not None:
+                self._endpoint_order.append((prefix, name))
+        # Longest first; on a tie the entry declared first wins.
+        self._endpoint_order.sort(key=lambda item: -len(item[0]))
+
+    def _endpoint_for(self, path_or_url: str) -> str | None:
+        """
+        Return the ``rate_limits`` entry a request's URL falls under.
+
+        The URL is joined to the base URL and compared without its query
+        and fragment, case-insensitively. The longest entry that is a prefix
+        of it ending at a boundary (the end, ``/``, ``?`` or ``#``) wins, so
+        ``"price"`` does not match ``"prices"`` and ``"datasets/abc"``
+        matches ``"datasets/abc/stream"``.
+
+        Args:
+            path_or_url (str): The request's path or URL.
+
+        Returns:
+            str | None: The entry's name, or ``None`` when none matches.
+        """
+        if not self._endpoint_order:
+            return None
+        url = _match_form(self._url(path_or_url))
+        for prefix, name in self._endpoint_order:
+            if url.startswith(prefix) and (
+                len(url) == len(prefix) or url[len(prefix)] in "/?#"
+            ):
+                return name
+        return None
+
+    def _endpoint_spec(self, name: str) -> tuple[_Endpoint, float | None]:
+        """
+        Return a ``rate_limits`` entry and the rate its throttle keeps.
+
+        Args:
+            name (str): The entry's name.
+
+        Returns:
+            tuple[_Endpoint, float | None]: The entry, and the caller's
+            ``requests_per_second`` when it is no faster than the entry's
+            limit (``None``, the limit's own rate, otherwise).
+
+        Raises:
+            KeyError: If there is no entry of that name; the message lists
+                the names there are.
+        """
+        spec = self._endpoints.get(name)
+        if spec is None:
+            known = ", ".join(repr(n) for n in self._endpoints) or "none"
+            msg = f"No rate_limits entry named {name!r}; the entries are: {known}."
+            raise KeyError(msg)
+        rate = self._endpoint_rate
+        if rate and 1.0 / rate >= spec.entry.limit.interval - 1e-9:
+            return spec, rate
+        return spec, None
+
     def _retry_options(self, policy: RetryPolicy) -> RetryPolicy:
         """
         Apply the ``max_retries`` and ``retries`` options to a policy.
@@ -734,11 +1243,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Returns:
             RetryPolicy: ``policy`` with the ``max_retries`` option as its
-            count, and no retries at all with ``retries="session"``.
+            count, and no retries at all with ``retries="session"`` or
+            ``"adapter"``.
         """
         if self._max_retries_option is not None:
             policy = dataclasses.replace(policy, max_retries=self._max_retries_option)
-        if self.retries == "session":
+        if self._sends_once:
             policy = dataclasses.replace(policy, max_retries=0)
         return policy
 
@@ -746,8 +1256,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         Return the retry rules of this instance.
 
-        Called once by the constructor, after the key is resolved. Override
-        when the rules depend on the instance, such as a backoff given to the
+        Called once by the constructor, after the key is resolved (and
+        again for every request with ``live_retry_policy``). Override when
+        the rules depend on the instance, such as a backoff given to the
         wrapper's constructor (set the attribute before calling
         ``super().__init__``). The ``max_retries`` and ``retries`` options
         are applied to what it returns, so they still win.
@@ -758,26 +1269,51 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         return self._retry_options(self.retry_policy)
 
-    def _retry_answer(self, resp: RespT, attempt: int) -> float | None:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _retry_answer(self, resp: RespT, attempt: int) -> float | AnswerRetry | None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
         Tell whether to retry an answer the status rules would return.
 
         Called by the retry loop with each answer while a retry is still
         allowed, before the status rules, with ``response_encoding`` set.
         Override for an API that reports throttling inside a 200 answer, for
-        example. With ``stream=True`` it must not read the body of an answer
-        it lets through.
+        example. Return an :class:`~wrapkit.http.AnswerRetry` with
+        ``restart=True`` to carry on after the wait as if ``_send`` were
+        called again, and give the policy ``answer_retries`` to count these
+        retries apart from ``max_retries``. With ``stream=True`` it must not
+        read the body of an answer it lets through.
 
         Args:
             resp (RespT): The answer.
             attempt (int): The attempt that got it, starting at 1.
 
         Returns:
-            float | None: Seconds to wait before retrying, or ``None`` (the
+            float | AnswerRetry | None: Seconds to wait before retrying (or
+            an :class:`~wrapkit.http.AnswerRetry`), or ``None`` (the
             default) to leave the answer to the status rules.
         """
         del resp, attempt  # no answer is retried beyond the policy's statuses
         return None
+
+    def _retry_error(self, exc: BaseException, attempt: int) -> bool:  # ruff: ignore[no-self-use] - a hook subclasses override
+        """
+        Tell whether to retry a transport error the policy's types would retry.
+
+        Called by the retry loop once ``_policy``'s ``transport_errors`` and
+        ``transport_exclude`` say "retry" and a retry is left. Override to
+        decide by the error itself, or by the attempt. ``exc`` is the HTTP
+        library's error, whose message may quote the URL and the key: mask
+        it with :meth:`_mask` before logging it.
+
+        Args:
+            exc (BaseException): The transport error.
+            attempt (int): The attempt that raised it, starting at 1.
+
+        Returns:
+            bool: ``True`` (the default) to retry; ``False`` to raise it at
+            once (through ``_transport_error``).
+        """
+        del exc, attempt  # the policy's types decide by default
+        return True
 
     def _on_retry(self, event: RetryEvent) -> None:
         """
@@ -807,12 +1343,17 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Called instead of retrying when the server asks for a longer wait
         than ``_policy.max_retry_after``; the answer then goes to ``_check``.
-        Override to word the warning differently.
+        With ``give_up_on_last`` set, also called with ``event.last`` set when
+        such an answer comes on the last attempt (not retried anyway); the
+        default logs nothing then. Override to word the warning differently
+        (or to note the give-up for ``_check``).
 
         Args:
-            event (GiveUpEvent): The header, the seconds read from it and
-                the policy's limit.
+            event (GiveUpEvent): The header, the seconds read from it, the
+                policy's limit and whether it was the last attempt.
         """
+        if event.last:
+            return  # no retry was left: request_with_retries is silent too
         # The line request_with_retries logs when it has no on_give_up.
         self.logger.warning(
             "%s: server asks to retry after %ss, longer than the retry policy "
@@ -836,6 +1377,27 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             attempt (int): The attempt that got it, starting at 1.
         """
         del resp, attempt  # nothing to do by default
+
+    def _describe_answer(self, resp: RespT, label: str, seconds: float) -> str | None:  # ruff: ignore[no-self-use] - a hook subclasses override
+        """
+        Return the DEBUG line logged for an answer from the network.
+
+        Called by the retry loop with each answer, retried ones included,
+        before ``_on_answer``, with ``response_encoding`` set; not for a
+        cache hit or a transport error. Override to say more about the
+        answer (its size in bytes, say) or return ``None`` to log no line.
+        With ``stream=True`` it must not read the body.
+
+        Args:
+            resp (RespT): The answer.
+            label (str): Secret-free name of the request.
+            seconds (float): Seconds the attempt took.
+
+        Returns:
+            str | None: ``HTTP <status> for <label> in <seconds>s``, the
+            seconds to two decimals, by default.
+        """
+        return f"HTTP {resp.status_code} for {label} in {seconds:.2f}s"
 
     def _no_attempts(self, label: str) -> Exception | None:  # ruff: ignore[no-self-use] - a hook subclasses override
         """
@@ -864,7 +1426,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Args:
             retry_policy (RetryPolicy | None): The request's own rules, to
                 which the ``max_retries`` and ``retries`` options are
-                applied; ``_policy`` when ``None``.
+                applied; when ``None``, what ``_retry_policy`` returns now
+                if ``live_retry_policy`` is set, else ``_policy``.
             label (str): Secret-free name of the request.
 
         Returns:
@@ -874,9 +1437,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             Exception: The error ``_no_attempts`` returns, when the rules'
                 ``max_retries`` is negative.
         """  # ruff: ignore[docstring-extraneous-exception] - raises what the hook returns
-        policy = (
-            self._policy if retry_policy is None else self._retry_options(retry_policy)
-        )
+        if retry_policy is not None:
+            policy = self._retry_options(retry_policy)
+        elif self.live_retry_policy:
+            policy = self._retry_options(self._retry_policy())
+        else:
+            policy = self._policy
         if policy.max_retries < 0:
             refused = self._no_attempts(label)
             if refused is not None:
@@ -899,6 +1465,21 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             str: The masked text.
         """
         return self._redact.redact(text)
+
+    def _cause_chain(self, exc: BaseException) -> TransportCause | None:
+        """
+        Return what ``_send`` raises a transport error from.
+
+        Args:
+            exc (BaseException): The error the HTTP library raised.
+
+        Returns:
+            TransportCause | None: The masked copy of its causes when
+            ``chain_transport_cause`` is set, else ``None``.
+        """
+        if not self.chain_transport_cause:
+            return None
+        return _masked_causes(exc, self._mask)
 
     def _register_secret(self, value: str | None) -> None:
         """
@@ -1149,20 +1730,29 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         )
         return _Prepared(verb, url, name, pairs, key, log_name, body)
 
-    def _before_attempt(self, prepared: _Prepared) -> Callable[[int], None] | None:
+    def _attempt_callbacks(
+        self, prepared: _Prepared
+    ) -> tuple[Callable[[RetryEvent], None], Callable[[int], None] | None]:
         """
-        Return what the retry loop calls before each attempt.
+        Return what the retry loop calls before each retry and each attempt.
 
         Args:
             prepared (_Prepared): The request.
 
         Returns:
-            Callable[[int], None] | None: A call to ``_announce`` when
-            ``announce_each_attempt`` is set, else ``None``.
+            tuple[Callable[[RetryEvent], None], Callable[[int], None] | None]:
+            ``on_retry``, which is ``_on_retry``, and ``before_attempt``: a
+            call to ``_announce`` when ``announce_each_attempt`` is true,
+            one after the retries of the ``announce_retry_kinds``, else
+            ``None``.
         """
-        if not self.announce_each_attempt:
-            return None
-        return lambda _: self._announce_prepared(prepared)
+        if self.announce_each_attempt:
+            return self._on_retry, lambda _: self._announce_prepared(prepared)
+        kinds = self.announce_retry_kinds
+        if not kinds:
+            return self._on_retry, None
+        again = _Reannouncer(kinds, self._on_retry, prepared, self._announce_prepared)
+        return again.on_retry, again.before_attempt
 
     def _announce_prepared(self, prepared: _Prepared) -> None:
         """
@@ -1181,12 +1771,21 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             prepared (_Prepared): The request.
 
         Returns:
-            dict[str, Any] | None: The stored answer, or ``None``.
+            dict[str, Any] | None: The stored answer, or ``None``. An entry
+            that is not an answer as ``_accept`` stores it (one a wrapper
+            wrote in its own format under the same key, say) is a miss,
+            logged at DEBUG; the next answer stored replaces it.
         """
         if self._cache is None or prepared.key is None:
             return None
         hit, payload = self._cache.get(prepared.url, prepared.pairs, key=prepared.key)
         if not hit or not isinstance(payload, dict):
+            return None
+        if not _is_stored_answer(payload):
+            self.logger.debug(
+                "Cache entry for %s is not a stored answer; treated as a miss",
+                prepared.name,
+            )
             return None
         if self.announce_each_attempt:
             self._announce_prepared(prepared)
@@ -1281,13 +1880,30 @@ class BaseClient(_ClientCore[requests.Response]):
     Hooks a subclass may override, each documented where it is defined:
     ``_check`` and ``_decode_json`` (reading answers), ``_cacheable`` and
     ``_cache_key`` (the cache), ``_announce`` (the request log line),
-    ``_repr_fields`` (``repr``), ``_rate_limit``, ``_throttle_key`` and
-    ``_throttle_for`` (the throttle), ``_retry_policy``, ``_retry_answer``,
-    ``_on_retry``, ``_on_give_up``, ``_on_answer``, ``_no_attempts`` and
+    ``_repr_fields`` (``repr``), ``_rate_limit``, ``_rate_limits``,
+    ``_throttle_key`` and ``_throttle_for`` (the throttle), ``_retry_policy``,
+    ``_retry_answer``, ``_retry_error``, ``_on_retry``, ``_on_give_up``,
+    ``_on_answer``, ``_describe_answer``, ``_no_attempts`` and
     ``_attempt_guard`` (the retries), ``_transport_error`` (the error raised for a transport
-    failure), ``_resolve_key`` and ``_key_header_for`` (the key) and
-    ``_user_agent`` (the User-Agent). Helpers it may call: ``_mask`` (mask the secrets in a text)
-    and ``_register_secret`` (mask one more secret).
+    failure), ``_resolve_key`` and ``_key_header_for`` (the key),
+    ``_user_agent`` (the User-Agent) and ``_adapter_throttle`` (the throttle
+    of ``retries="adapter"``). Helpers it may call: ``_mask`` (mask the secrets in a text),
+    ``_register_secret`` (mask one more secret) and ``_endpoint_throttle``
+    (the throttle of a ``rate_limits`` entry).
+
+    With ``retries="adapter"`` the retries happen inside urllib3, as with
+    ``"session"``, but the client sets them up: each request is sent once
+    through ``_send``, and the constructor mounts an ``HTTPAdapter`` with a
+    ``retry_class`` (a :class:`~wrapkit.http.ThrottledRetry`) on ``https://``
+    and ``http://`` of **a session it creates**. That retry follows urllib3's
+    own rules from ``adapter_retry_args`` when they are set, else the retry
+    policy (``retry_methods``, ``adapter_raise_on_status``); either way every
+    retry waits on ``_adapter_throttle()``, ``refused_statuses`` are never
+    retried, and with ``throttle_redirects`` every redirect waits too. A
+    session passed in, or assigned later through :attr:`session`, keeps its
+    own adapters and retries untouched, unless ``caller_session`` is
+    ``"gate"``: its retries then keep their settings but wait on the
+    throttle (see :func:`~wrapkit.http.gate_session`).
 
     Attributes:
         distribution (str): Distribution name, for the version and the
@@ -1303,6 +1919,8 @@ class BaseClient(_ClientCore[requests.Response]):
             none.
         throttle_key (str | None): Key shared by every throttle of the
             provider; the base URL's host when ``None``.
+        rate_limits (Mapping[str, RateLimit | EndpointLimit]): Limits of
+            single endpoints, by URL prefix, path or name.
         retry_policy (RetryPolicy): Retry rules.
         logger (logging.Logger): The package logger.
         error_class (type[Exception]): Raised for error answers.
@@ -1322,6 +1940,39 @@ class BaseClient(_ClientCore[requests.Response]):
         announce_each_attempt (bool): Log the request line (``_announce``)
             before every attempt, retries included, rather than once per
             ``_send``.
+        announce_retry_kinds (frozenset[RetryKind]): Log the request line
+            again only before retries of these kinds.
+        key_repr_name (str): Name of the key's ``set``/``unset`` field in
+            ``repr``.
+        chain_transport_cause (bool): Raise a transport error from a masked
+            copy of its causes (:class:`TransportCause`) rather than
+            ``from None``.
+        session_user_agent (bool): Set the User-Agent in the headers of a
+            session the client creates.
+        live_retry_policy (bool): Build the retry rules with
+            ``_retry_policy`` for each request rather than once.
+        give_up_on_last (bool): Also call ``_on_give_up`` for a long
+            ``Retry-After`` on the last attempt.
+        session_headers (Mapping[str, str]): Headers set on a session the
+            client creates.
+        adapter_retry_args (Mapping[str, Any] | None): With
+            ``retries="adapter"``, urllib3 ``Retry`` arguments the adapter's
+            retry is built from (urllib3's own rules); ``None`` builds it
+            from the retry policy.
+        retry_methods (frozenset[str]): With ``retries="adapter"`` and no
+            ``adapter_retry_args``, the methods retried.
+        adapter_raise_on_status (bool): With ``retries="adapter"`` and no
+            ``adapter_retry_args``, raise ``RetryError`` rather than return
+            the last answer when retries run out.
+        retry_class (type[ThrottledRetry]): With ``retries="adapter"``, the
+            retry class mounted (or swapped in by ``caller_session``).
+        refused_statuses (frozenset[int]): With ``retries="adapter"``,
+            statuses never retried, even with a ``Retry-After``.
+        throttle_redirects (bool): With ``retries="adapter"``, wait on the
+            throttle before following each redirect.
+        caller_session (Literal["leave", "gate"]): With
+            ``retries="adapter"``, what happens to a session passed in or
+            assigned: ``"leave"`` it as it is, or ``"gate"`` its retries.
         _policy (RetryPolicy): The retry rules in use. Stable: subclasses
             may read it, never assign it.
         _throttle (Throttle): The client's default throttle. Stable:
@@ -1331,6 +1982,37 @@ class BaseClient(_ClientCore[requests.Response]):
     """
 
     _stock_agent: ClassVar[str] = "python-requests/"
+    _retry_modes: ClassVar[tuple[str, ...]] = ("wrapkit", "session", "adapter")
+
+    #: With ``retries="adapter"``: urllib3 ``Retry`` keyword arguments
+    #: (``total``, ``backoff_factor``, ``status_forcelist``, ...) the
+    #: adapter's retry is built from, with urllib3's own rules
+    #: (:meth:`~wrapkit.http.ThrottledRetry.from_args`); the ``max_retries``
+    #: option replaces their ``total``. ``None`` builds it from the retry
+    #: policy (:meth:`~wrapkit.http.ThrottledRetry.from_policy`).
+    adapter_retry_args: ClassVar[Mapping[str, Any] | None] = None
+    #: With ``retries="adapter"`` and no ``adapter_retry_args``: the methods
+    #: retried (urllib3's idempotent ones by default).
+    retry_methods: ClassVar[frozenset[str]] = Retry.DEFAULT_ALLOWED_METHODS
+    #: With ``retries="adapter"`` and no ``adapter_retry_args``: raise
+    #: ``requests``' ``RetryError`` once retries run out, rather than return
+    #: the last answer.
+    adapter_raise_on_status: ClassVar[bool] = False
+    #: With ``retries="adapter"``: the retry class mounted on the client's
+    #: session (and swapped into a caller's with ``caller_session="gate"``).
+    retry_class: ClassVar[type[ThrottledRetry]] = ThrottledRetry
+    #: With ``retries="adapter"``: statuses never retried, even with a
+    #: ``Retry-After``.
+    refused_statuses: ClassVar[frozenset[int]] = frozenset()
+    #: With ``retries="adapter"``: wait on the throttle before following each
+    #: redirect (:class:`~wrapkit.http.RedirectGate`).
+    throttle_redirects: ClassVar[bool] = False
+    #: With ``retries="adapter"``: what happens to a session passed in or
+    #: assigned through :attr:`session`. ``"leave"`` leaves it as it is;
+    #: ``"gate"`` keeps its retry settings but makes its retries (and, with
+    #: ``throttle_redirects``, its redirects) wait on the throttle and never
+    #: retry ``refused_statuses`` (:func:`~wrapkit.http.gate_session`).
+    caller_session: ClassVar[Literal["leave", "gate"]] = "leave"
 
     def __init__(self, **options: Unpack[ClientOptions]) -> None:
         """
@@ -1355,7 +2037,9 @@ class BaseClient(_ClientCore[requests.Response]):
                 retries with :func:`~wrapkit.http.request_with_retries`;
                 ``"session"`` sends each request once, for a session that
                 retries by itself, such as
-                :func:`~wrapkit.http.adapter_session`).
+                :func:`~wrapkit.http.adapter_session`; ``"adapter"`` sends
+                each request once too, and mounts a throttled urllib3 retry
+                on a session the client creates, see the class docstring).
 
         Raises:
             TypeError: If an option is unknown.
@@ -1369,6 +2053,10 @@ class BaseClient(_ClientCore[requests.Response]):
         self._session: requests.Session = (
             requests.Session() if session is None else session
         )
+        if session is None and self.session_headers:
+            self._session.headers.update(self.session_headers)
+        if self._owns_session and self.session_user_agent:
+            self._session.headers["User-Agent"] = self.user_agent
         throttle = options.get("throttle")
         self._throttle: Throttle = (
             Throttle(
@@ -1380,6 +2068,60 @@ class BaseClient(_ClientCore[requests.Response]):
             if throttle is None
             else throttle
         )
+        self._configure_rate_limits(options)
+        if self.retries == "adapter":
+            if self._owns_session:
+                self._mount_adapter()
+            else:
+                self._gate_caller_session(self._session)
+
+    def _adapter_throttle(self) -> Throttle:
+        """
+        Return the throttle urllib3's retries wait on with ``retries="adapter"``.
+
+        Called by the constructor, after ``_throttle`` is built, and when a
+        session is assigned with ``caller_session="gate"``. Override to give
+        the retries another throttle. It must not rely on what a subclass
+        sets after ``super().__init__`` returns, which is why it does not
+        call ``_throttle_for``.
+
+        Returns:
+            Throttle: ``_throttle``.
+        """
+        return self._throttle
+
+    def _mount_adapter(self) -> None:
+        """Mount the throttled urllib3 retry of ``retries="adapter"`` on the session."""
+        retry_args = self.adapter_retry_args
+        if retry_args is not None and self._max_retries_option is not None:
+            retry_args = {**retry_args, "total": self._max_retries_option}
+        adapter_session(
+            self._adapter_throttle(),
+            self._adapter_policy,
+            session=self._session,
+            allowed_methods=self.retry_methods,
+            retry_class=self.retry_class,
+            retry_args=retry_args,
+            refused=self.refused_statuses,
+            raise_on_status=self.adapter_raise_on_status,
+            throttle_redirects=self.throttle_redirects,
+        )
+
+    def _gate_caller_session(self, session: requests.Session) -> None:
+        """
+        Gate a caller's session with ``caller_session="gate"``; else leave it.
+
+        Args:
+            session (requests.Session): A session passed in or assigned.
+        """
+        if self.caller_session == "gate":
+            gate_session(
+                session,
+                self._adapter_throttle(),
+                refused=self.refused_statuses,
+                retry_class=self.retry_class,
+                throttle_redirects=self.throttle_redirects,
+            )
 
     @property
     def session(self) -> requests.Session:
@@ -1390,7 +2132,9 @@ class BaseClient(_ClientCore[requests.Response]):
         A session the client created is closed when replaced; one that was
         passed in or assigned is the caller's and is never closed by the
         client. Its own User-Agent is kept unless ``force_user_agent`` is
-        set, as for a session passed to the constructor.
+        set, as for a session passed to the constructor. With
+        ``retries="adapter"`` its adapters are left as they are, unless
+        ``caller_session`` is ``"gate"``.
 
         Returns:
             requests.Session: The session.
@@ -1411,6 +2155,8 @@ class BaseClient(_ClientCore[requests.Response]):
             self._session.close()
         self._session = session
         self._owns_session = False
+        if self.retries == "adapter":
+            self._gate_caller_session(session)
 
     def close(self) -> None:
         """Close the session if the client created it."""
@@ -1462,18 +2208,52 @@ class BaseClient(_ClientCore[requests.Response]):
         """
         Return the throttle a request waits on.
 
-        Override for per-endpoint limits; a ``throttle`` passed to
-        :meth:`_send` wins over it.
+        Picks the ``rate_limits`` entry the URL falls under (the longest
+        matching prefix, see ``rate_limits``). Override for limits a table
+        cannot express, such as paths to normalise first; call
+        :meth:`_endpoint_throttle` for a declared entry's throttle. A
+        ``throttle`` passed to :meth:`_send` wins over it.
 
         Args:
             path_or_url (str): The request's path or URL; a subclass with
                 per-endpoint limits picks its throttle by it.
 
         Returns:
-            Throttle: The client's throttle.
+            Throttle: The matching entry's throttle, else the client's.
         """
-        del path_or_url  # one throttle serves every endpoint
-        return self._throttle
+        name = self._endpoint_for(path_or_url)
+        return self._throttle if name is None else self._endpoint_throttle(name)
+
+    def _endpoint_throttle(self, name: str) -> Throttle:
+        """
+        Return the throttle of a ``rate_limits`` entry, built on first use.
+
+        The throttle keeps the entry's limit under its key, at the caller's
+        ``requests_per_second`` when that is slower than the limit (the
+        limit's own rate otherwise), and waits ``within`` the client's
+        default throttle when the entry says so. It is built once per
+        client.
+
+        Args:
+            name (str): The entry's name, as in ``rate_limits``.
+
+        Returns:
+            Throttle: The entry's throttle.
+
+        Raises:
+            KeyError: If there is no entry of that name.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        throttle = self._endpoint_throttles.get(name)
+        if throttle is None:
+            spec, rate = self._endpoint_spec(name)
+            throttle = self._endpoint_throttles[name] = Throttle(
+                rate,
+                self.logger,
+                limit=spec.entry.limit,
+                key=spec.key,
+                within=self._throttle if spec.entry.within else None,
+            )
+        return throttle
 
     def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
         self,
@@ -1487,7 +2267,7 @@ class BaseClient(_ClientCore[requests.Response]):
         label: str | None = None,
         cache: bool = False,
         stream: bool = False,
-        throttle: Throttle | None = None,
+        throttle: Throttle | str | None = None,
         log_label: str | None = None,
         allow_redirects: bool | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -1515,8 +2295,9 @@ class BaseClient(_ClientCore[requests.Response]):
                 body is read when the caller reads it (``iter_content``).
                 Close the answer when done. Cannot be combined with
                 ``cache``.
-            throttle (Throttle | None): The throttle this request waits on,
-                instead of ``_throttle_for``'s.
+            throttle (Throttle | str | None): The throttle this request waits
+                on, instead of ``_throttle_for``'s, or the name of the
+                ``rate_limits`` entry whose throttle it waits on.
             log_label (str | None): Secret-free name for the request log
                 line; ``label`` when ``None``.
             allow_redirects (bool | None): Passed to ``requests`` as
@@ -1538,19 +2319,24 @@ class BaseClient(_ClientCore[requests.Response]):
         Raises:
             ValueError: If ``stream`` and ``cache`` are both true, or a body
                 to cache is not bytes, str or JSON-serialisable.
+            KeyError: If ``throttle`` names no ``rate_limits`` entry.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
             requests.RequestException: A transport error, of the same type
                 as the one ``requests`` raised, with the key masked in its
                 message and raised ``from None``: the original error (whose
-                message quotes the URL, key included) is not chained, so it
-                never reaches a traceback. A subclass may raise another
-                error instead (``_transport_error``).
+                message quotes the URL, key included) is neither its cause
+                nor its context, so it never reaches a traceback. With ``chain_transport_cause`` it
+                is raised from a masked copy of the original's causes
+                instead (:class:`TransportCause`). A subclass may raise
+                another error instead (``_transport_error``).
         """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
         if stream and cache:
             msg = "stream=True cannot be combined with cache=True."
             raise ValueError(msg)
+        if isinstance(throttle, str):
+            throttle = self._endpoint_throttle(throttle)
         policy = self._policy_for(retry_policy, path_or_url if label is None else label)
         prepared = self._prepare(
             method,
@@ -1576,6 +2362,7 @@ class BaseClient(_ClientCore[requests.Response]):
             kwargs["stream"] = True
         if allow_redirects is not None:
             kwargs["allow_redirects"] = allow_redirects
+        on_retry, before_attempt = self._attempt_callbacks(prepared)
         try:
             resp = request_with_retries(
                 self._session,
@@ -1590,18 +2377,28 @@ class BaseClient(_ClientCore[requests.Response]):
                 logger=self.logger,
                 label=prepared.name,
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
-                on_retry=self._on_retry,
+                on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
                 on_give_up=self._on_give_up,
-                before_attempt=self._before_attempt(prepared),
+                give_up_on_last=self.give_up_on_last,
+                before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
+                describe_answer=lambda r, name, s: self._describe_answer(
+                    self._encoded(r), name, s
+                ),
+                retry_error=self._retry_error,
                 timeout=self._request_timeout(timeout),
                 **kwargs,
             )
         except requests.RequestException as exc:
-            raise self._transport_error(exc, prepared.name) from None
-        self._accept(prepared, self._encoded(resp))
-        return resp
+            error = self._transport_error(exc, prepared.name)
+            cause = self._cause_chain(exc)
+        else:
+            self._accept(prepared, self._encoded(resp))
+            return resp
+        # Raised once the handler is left, so the original (whose message
+        # may quote the key) is not kept as the error's __context__ either.
+        raise error from cause
 
     def _encoded(self, resp: requests.Response) -> requests.Response:
         """
@@ -1624,7 +2421,8 @@ class BaseClient(_ClientCore[requests.Response]):
         Called once retries are used up (or at once for an error not worth
         retrying), with the error ``requests`` raised, whose message may
         quote the URL and the key. ``_send`` raises what it returns
-        ``from None``, so the original never reaches a traceback. Override
+        ``from None``, so the original never reaches a traceback (or, with
+        ``chain_transport_cause``, from a masked copy of its causes). Override
         to raise the wrapper's own error instead, building its message with
         :meth:`_mask`.
 
@@ -1647,21 +2445,45 @@ class BaseClient(_ClientCore[requests.Response]):
         """
         Copy a transport error with the key masked in its message.
 
+        The copy's ``request`` holds only the method and the masked URL (the
+        original's headers and body may carry the key), and it has no
+        ``response``, whose ``request`` would carry them too.
+
         Args:
             exc (requests.RequestException): The error.
 
         Returns:
             requests.RequestException: An error of the same type (or a plain
             ``RequestException`` when the type cannot be rebuilt from a
-            message), keeping its request and response.
+            message).
         """
         text = self._masked_text(exc)
+        request = self._masked_request(exc.request)
         try:
-            return type(exc)(text, request=exc.request, response=exc.response)
+            return type(exc)(text, request=request)
         except TypeError:
-            return requests.RequestException(
-                text, request=exc.request, response=exc.response
-            )
+            return requests.RequestException(text, request=request)
+
+    def _masked_request(
+        self, request: requests.PreparedRequest | requests.Request | None
+    ) -> requests.PreparedRequest | None:
+        """
+        Copy a request's method and URL, with the key masked in the URL.
+
+        Args:
+            request (requests.PreparedRequest | requests.Request | None): The
+                request of a transport error.
+
+        Returns:
+            requests.PreparedRequest | None: A request with no headers and no
+            body, or ``None`` when there was none.
+        """
+        if request is None:
+            return None
+        copy = requests.PreparedRequest()
+        copy.method = request.method
+        copy.url = self._mask(str(request.url or ""))
+        return copy
 
 
 def _requests_response(stored: Mapping[str, Any]) -> requests.Response:
@@ -1719,8 +2541,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
         Raises:
             TypeError: If an option is unknown.
-            ValueError: If ``retries`` is invalid, or
-                ``requests_per_second`` exceeds the limit.
+            ValueError: If ``retries`` is invalid (``"adapter"`` included:
+                it needs a ``requests`` session), or ``requests_per_second``
+                exceeds the limit.
         """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
         self._configure(options, AsyncClientOptions.__optional_keys__)
         session = options.get("session")
@@ -1728,6 +2551,10 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         self._session: httpx.AsyncClient = (
             httpx.AsyncClient(follow_redirects=True) if session is None else session
         )
+        if session is None and self.session_headers:
+            self._session.headers.update(self.session_headers)
+        if self._owns_session and self.session_user_agent:
+            self._session.headers["User-Agent"] = self.user_agent
         throttle = options.get("throttle")
         self._throttle: AsyncThrottle = (
             AsyncThrottle(
@@ -1739,6 +2566,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             if throttle is None
             else throttle
         )
+        self._configure_rate_limits(options)
 
     @property
     def session(self) -> httpx.AsyncClient:
@@ -1828,17 +2656,46 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         """
         Return the throttle a request waits on.
 
-        Override for per-endpoint limits; a ``throttle`` passed to
+        As for :meth:`BaseClient._throttle_for`: the matching ``rate_limits``
+        entry's throttle, else the client's; a ``throttle`` passed to
         :meth:`_send` wins over it.
 
         Args:
             path_or_url (str): The request's path or URL.
 
         Returns:
-            AsyncThrottle: The client's throttle.
+            AsyncThrottle: The matching entry's throttle, else the client's.
         """
-        del path_or_url  # one throttle serves every endpoint
-        return self._throttle
+        name = self._endpoint_for(path_or_url)
+        return self._throttle if name is None else self._endpoint_throttle(name)
+
+    def _endpoint_throttle(self, name: str) -> AsyncThrottle:
+        """
+        Return the throttle of a ``rate_limits`` entry, built on first use.
+
+        As for :meth:`BaseClient._endpoint_throttle`, an
+        :class:`~wrapkit.http.AsyncThrottle`.
+
+        Args:
+            name (str): The entry's name, as in ``rate_limits``.
+
+        Returns:
+            AsyncThrottle: The entry's throttle.
+
+        Raises:
+            KeyError: If there is no entry of that name.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        throttle = self._endpoint_throttles.get(name)
+        if not isinstance(throttle, AsyncThrottle):  # not built yet
+            spec, rate = self._endpoint_spec(name)
+            throttle = self._endpoint_throttles[name] = AsyncThrottle(
+                rate,
+                self.logger,
+                limit=spec.entry.limit,
+                key=spec.key,
+                within=self._throttle if spec.entry.within else None,
+            )
+        return throttle
 
     async def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
         self,
@@ -1851,7 +2708,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         headers: Mapping[str, str] | None = None,
         label: str | None = None,
         cache: bool = False,
-        throttle: AsyncThrottle | None = None,
+        throttle: AsyncThrottle | str | None = None,
         log_label: str | None = None,
         allow_redirects: bool | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -1870,8 +2727,9 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             label (str | None): Secret-free name of the request;
                 ``path_or_url`` when ``None``.
             cache (bool): Use the on-disk cache, if any (any method).
-            throttle (AsyncThrottle | None): The throttle this request waits
-                on, instead of ``_throttle_for``'s.
+            throttle (AsyncThrottle | str | None): The throttle this request
+                waits on, instead of ``_throttle_for``'s, or the name of the
+                ``rate_limits`` entry whose throttle it waits on.
             log_label (str | None): Secret-free name for the request log
                 line; ``label`` when ``None``.
             allow_redirects (bool | None): Passed to ``httpx`` as
@@ -1893,15 +2751,19 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         Raises:
             ValueError: If a body to cache is not bytes, str or
                 JSON-serialisable.
+            KeyError: If ``throttle`` names no ``rate_limits`` entry.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
             httpx.HTTPError: A transport error, of the same type as the one
                 ``httpx`` raised, with the key masked in its message and
-                raised ``from None``, so the original never reaches a
-                traceback. A subclass may raise another error instead
+                raised ``from None``, so the original (neither its cause nor
+                its context) never reaches a traceback (with ``chain_transport_cause``, from a masked copy
+                of its causes). A subclass may raise another error instead
                 (``_transport_error``).
         """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
+        if isinstance(throttle, str):
+            throttle = self._endpoint_throttle(throttle)
         policy = self._policy_for(retry_policy, path_or_url if label is None else label)
         prepared = self._prepare(
             method,
@@ -1925,6 +2787,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         )
         if allow_redirects is not None:
             kwargs["follow_redirects"] = allow_redirects
+        on_retry, before_attempt = self._attempt_callbacks(prepared)
         try:
             resp = await arequest_with_retries(
                 self._session,
@@ -1939,18 +2802,28 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 logger=self.logger,
                 label=prepared.name,
                 retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
-                on_retry=self._on_retry,
+                on_retry=on_retry,
                 on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
                 on_give_up=self._on_give_up,
-                before_attempt=self._before_attempt(prepared),
+                give_up_on_last=self.give_up_on_last,
+                before_attempt=before_attempt,
                 attempt_guard=self._attempt_guard,
+                describe_answer=lambda r, name, s: self._describe_answer(
+                    self._encoded(r), name, s
+                ),
+                retry_error=self._retry_error,
                 timeout=self._httpx_timeout(timeout),
                 **kwargs,
             )
         except httpx.HTTPError as exc:
-            raise self._transport_error(exc, prepared.name) from None
-        self._accept(prepared, self._encoded(resp))
-        return resp
+            error = self._transport_error(exc, prepared.name)
+            cause = self._cause_chain(exc)
+        else:
+            self._accept(prepared, self._encoded(resp))
+            return resp
+        # Raised once the handler is left, so the original (whose message
+        # may quote the key) is not kept as the error's __context__ either.
+        raise error from cause
 
     def _httpx_timeout(
         self, timeout: float | tuple[float, float] | None = None

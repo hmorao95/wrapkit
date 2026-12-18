@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import gc
 import io
 import json
 import logging
 import math
+import pickle  # ruff: ignore[suspicious-pickle-import] - round-trips an object the test built
+import re
 import threading
 import time
+import traceback
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast, override
 
 import httpx
 import pytest
 import requests
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from wrapkit import client as wk
 from wrapkit import http
@@ -23,6 +30,7 @@ from wrapkit.cache import DEFAULT_CACHE_DIR, DiskCache
 from wrapkit.log import package_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 KEY = "sekret-key-123456"
@@ -270,6 +278,8 @@ def test_url_joining() -> None:
     assert client._url("series") == "https://h.example/api/series"
     assert client._url("") == "https://h.example/api/"
     assert client._url("https://other.example/x") == "https://other.example/x"
+    assert client._url("HTTPS://Other.example/x") == "HTTPS://Other.example/x"
+    assert client._url("Http://other.example/x") == "Http://other.example/x"
 
     class NoBase(Example):
         """Has no base URL."""
@@ -416,6 +426,34 @@ def test_transport_error_masks_the_key() -> None:
     assert caught.value.__suppress_context__
 
 
+def test_transport_error_keeps_no_secret_in_its_request() -> None:
+    """The copy's request has the masked URL only; its response is dropped."""
+    sent = requests.Request(
+        "GET", f"https://example.org/x?api_key={KEY}", headers={"X-ClientId": KEY}
+    ).prepare()
+    answer = requests.Response()
+    answer.request = sent
+    error = requests.ConnectionError("refused", request=sent, response=answer)
+    client = Example(session=_session(error), api_key=KEY, max_retries=0)
+    with pytest.raises(requests.ConnectionError) as caught:
+        client._send("GET", "x", params=[("api_key", KEY)])
+    request = caught.value.request
+    assert isinstance(request, requests.PreparedRequest)
+    assert request.method == "GET"
+    assert request.url == "https://example.org/x?api_key=***"
+    assert not request.headers
+    assert request.body is None
+    assert caught.value.response is None
+
+
+def test_transport_error_without_a_request() -> None:
+    """An error raised before a request was built keeps no request."""
+    client = Example(session=_session(requests.ConnectionError("down")), max_retries=0)
+    with pytest.raises(requests.ConnectionError) as caught:
+        client._send("GET", "x")
+    assert caught.value.request is None
+
+
 def test_transport_error_of_an_odd_type() -> None:
     """An error type that cannot be rebuilt from a message becomes RequestException."""
 
@@ -523,6 +561,45 @@ def test_cache_ignores_foreign_entries(tmp_path: Path) -> None:
     assert client._cache is not None
     client._cache.put("https://api.example.org/v1/x", [], ["not", "an", "answer"])
     assert client._send("GET", "x", cache=True).text == "net"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"rows": [1, 2]},
+        {"status": "200", "headers": {}, "content": "", "url": "u"},
+        {"status": True, "headers": {}, "content": "", "url": "u"},
+        {"status": 200, "headers": [], "content": "", "url": "u"},
+        {"status": 200, "headers": {"A": 1}, "content": "", "url": "u"},
+        {"status": 200, "headers": {}, "content": 5, "url": "u"},
+        {"status": 200, "headers": {}, "content": "not base64!", "url": "u"},
+        {"status": 200, "headers": {}, "content": "", "url": None},
+    ],
+)
+def test_cache_entry_in_another_format_is_a_miss(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, entry: dict[str, Any]
+) -> None:
+    """An object without wrapkit's fields is a miss, logged, then overwritten."""
+    client = Example(
+        session=_session(_resp(200, "net"), _resp(200, "x")), cache_dir=tmp_path
+    )
+    assert client._cache is not None
+    client._cache.put("https://api.example.org/v1/x", [], entry)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert client._send("GET", "x", cache=True, label="X").text == "net"
+    assert "Cache entry for X is not a stored answer; treated as a miss" in caplog.text
+    assert client._send("GET", "x", cache=True).text == "net"  # stored over it
+
+
+def test_async_cache_entry_in_another_format_is_a_miss(tmp_path: Path) -> None:
+    """The async client treats such an entry as a miss too."""
+    session, seen = _transport(httpx.Response(200, content=b"net"))
+    client = AsyncExample(session=session, cache_dir=tmp_path)
+    assert client._cache is not None
+    client._cache.put("https://api.example.org/v1/x", [], {"rows": []})
+    assert asyncio.run(client._send("GET", "x", cache=True)).text == "net"
+    assert asyncio.run(client._send("GET", "x", cache=True)).text == "net"
+    assert len(seen) == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -880,6 +957,33 @@ def test_repr_with_and_without_a_key() -> None:
     assert repr(Lang()) == "Lang(timeout=30.0, lang='pt')"
 
 
+class Tokened(HeaderKey):
+    """Calls its key ``token``, as its public parameter does."""
+
+    key_repr_name = "token"
+
+
+class AsyncTokened(AsyncHeaderKey):
+    """The async twin of :class:`Tokened`."""
+
+    key_repr_name = "app_token"
+
+
+def test_key_repr_name() -> None:
+    """key_repr_name renames the key's field; a keyless client still has none."""
+    assert repr(Tokened(api_key=KEY)) == "Tokened(token=set, timeout=30.0)"
+    assert repr(AsyncTokened()) == "AsyncTokened(app_token=unset, timeout=30.0)"
+    assert KEY not in repr(Tokened(api_key=KEY))
+
+    class Plain(Keyless):
+        """Names a key it does not declare."""
+
+        key_repr_name = "token"
+
+    assert repr(Plain()) == "Plain(timeout=30.0)"
+    assert wk.BaseClient.key_repr_name == "api_key"
+
+
 def test_force_user_agent() -> None:
     """force_user_agent replaces a session's own agent; caller headers still win."""
 
@@ -897,6 +1001,35 @@ def test_force_user_agent() -> None:
     plain = _session(_resp(), agent="mine/1")
     Example(session=plain)._send("GET", "x")
     assert "headers" not in plain.calls[0][2]
+
+
+class Branded(Example):
+    """Puts its User-Agent on the session it creates."""
+
+    session_user_agent = True
+
+
+class AsyncBranded(AsyncExample):
+    """The async twin of :class:`Branded`."""
+
+    session_user_agent = True
+
+
+def test_session_user_agent() -> None:
+    """Only a session the client creates gets the User-Agent in its headers."""
+    owned = Branded()
+    assert owned.session.headers["User-Agent"] == owned.user_agent
+    mine = requests.Session()
+    mine.headers["User-Agent"] = "mine/1"
+    assert Branded(session=mine).session.headers["User-Agent"] == "mine/1"
+    plain = Example()
+    assert str(plain.session.headers["User-Agent"]).startswith("python-requests/")
+    async_owned = AsyncBranded()
+    assert async_owned.session.headers["User-Agent"] == async_owned.user_agent
+    theirs = httpx.AsyncClient(headers={"User-Agent": "theirs/1"})
+    assert AsyncBranded(session=theirs).session.headers["User-Agent"] == "theirs/1"
+    assert AsyncExample().session.headers["User-Agent"].startswith("python-httpx/")
+    assert not wk.BaseClient.session_user_agent
 
 
 def test_typed_sync_subclass(tmp_path: Path) -> None:
@@ -1448,6 +1581,69 @@ def test_async_retry_answer_hook(fresh: list[float]) -> None:
     assert resp.text == "é"
 
 
+class Picky(Example):
+    """Retries a transport error once only, whatever the policy allows."""
+
+    @override
+    def _retry_error(self, exc: BaseException, attempt: int) -> bool:
+        """
+        Allow the first retry only.
+
+        Args:
+            exc (BaseException): The error.
+            attempt (int): The attempt that raised it.
+
+        Returns:
+            bool: Whether to retry.
+        """
+        return attempt == 1 and KEY not in str(exc)
+
+
+class AsyncPicky(AsyncExample):
+    """The async twin of :class:`Picky`."""
+
+    @override
+    def _retry_error(self, exc: BaseException, attempt: int) -> bool:
+        """
+        Allow the first retry only.
+
+        Args:
+            exc (BaseException): The error.
+            attempt (int): The attempt that raised it.
+
+        Returns:
+            bool: Whether to retry.
+        """
+        return attempt == 1
+
+
+def test_retry_error_hook(fresh: list[float]) -> None:
+    """_retry_error may refuse a retry the policy allows; the default allows it."""
+    error = requests.ConnectionError("down")
+    session = _session(error, error, _resp(200))
+    with pytest.raises(requests.ConnectionError):
+        Picky(session=session)._send("GET", "x")
+    assert len(session.calls) == 2
+    assert len(fresh) == 1
+    keyed = _session(requests.ConnectionError(f"down ?api_key={KEY}"), _resp(200))
+    with pytest.raises(requests.ConnectionError, match=r"api_key=\*\*\*"):
+        Picky(session=keyed, api_key=KEY)._send("GET", "x")
+    again = _session(error, error, _resp(200))
+    assert Example(session=again)._send("GET", "x").status_code == 200
+    assert Example()._retry_error(error, 1)
+
+
+def test_async_retry_error_hook(fresh: list[float]) -> None:
+    """The async client asks _retry_error too."""
+    session, seen = _transport(
+        httpx.ConnectError("x"), httpx.ConnectError("x"), httpx.Response(200)
+    )
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(AsyncPicky(session=session)._send("GET", "x"))
+    assert len(seen) == 2
+    assert len(fresh) == 1
+
+
 class Worded(Example):
     """Logs retries in its own words, and records the events."""
 
@@ -1575,6 +1771,94 @@ def test_async_on_answer_hook() -> None:
     session, _ = _transport(httpx.Response(429), httpx.Response(200))
     asyncio.run(AsyncMetered(session=session)._send("GET", "x"))
     assert AsyncMetered.answers == [(429, 1), (200, 2)]
+
+
+class Sized(Example):
+    """Logs each answer's size on the answer line; none for a 204."""
+
+    @override
+    def _describe_answer(
+        self, resp: requests.Response, label: str, seconds: float
+    ) -> str | None:
+        """
+        Word the answer line with the size of the body.
+
+        Args:
+            resp (requests.Response): The answer.
+            label (str): Name of the request.
+            seconds (float): Seconds the attempt took.
+
+        Returns:
+            str | None: The line, or ``None`` for a 204.
+        """
+        if resp.status_code == 204:
+            return None
+        return f"HTTP {resp.status_code} for {label}: {len(resp.content)} bytes"
+
+
+class AsyncSized(AsyncExample):
+    """The async twin of :class:`Sized`."""
+
+    @override
+    def _describe_answer(
+        self, resp: httpx.Response, label: str, seconds: float
+    ) -> str | None:
+        """
+        Word the answer line with the size of the body.
+
+        Args:
+            resp (httpx.Response): The answer.
+            label (str): Name of the request.
+            seconds (float): Seconds the attempt took.
+
+        Returns:
+            str | None: The line, or ``None`` for a 204.
+        """
+        if resp.status_code == 204:
+            return None
+        return f"HTTP {resp.status_code} for {label}: {len(resp.content)} bytes"
+
+
+def _answer_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """
+    Return the DEBUG answer lines logged so far.
+
+    Args:
+        caplog (pytest.LogCaptureFixture): The captured records.
+
+    Returns:
+        list[str]: The lines starting with ``HTTP``.
+    """
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.DEBUG and r.getMessage().startswith("HTTP ")
+    ]
+
+
+def test_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
+    """The default answer line is 0.8's; an override words it or drops it."""
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        Example(session=_session(_resp(200)))._send("GET", "x", label="series X")
+        Sized(session=_session(_resp(503, "busy"), _resp(200, "é")))._send("GET", "y")
+        Sized(session=_session(_resp(204)))._send("GET", "z")
+    lines = _answer_lines(caplog)
+    assert len(lines) == 3
+    assert re.fullmatch(r"HTTP 200 for series X in \d+\.\d\ds", lines[0])
+    assert lines[1:] == ["HTTP 503 for y: 4 bytes", "HTTP 200 for y: 2 bytes"]
+    assert Example()._describe_answer(_resp(404), "x", 1.234) == (
+        "HTTP 404 for x in 1.23s"
+    )
+
+
+def test_async_describe_answer_hook(caplog: pytest.LogCaptureFixture) -> None:
+    """The async client words its answer lines through the hook too."""
+    session, _ = _transport(httpx.Response(200, content=b"abc"), httpx.Response(204))
+    client = AsyncSized(session=session)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        asyncio.run(client._send("GET", "a"))
+        asyncio.run(client._send("GET", "b"))
+    assert _answer_lines(caplog) == ["HTTP 200 for a: 3 bytes"]
 
 
 class Refusing(Example):
@@ -1999,6 +2283,109 @@ def test_on_give_up_hook(caplog: pytest.LogCaptureFixture) -> None:
     ]
 
 
+def test_on_give_up_hook_on_the_last_attempt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On the last attempt the hook gets last=True; the default stays silent."""
+    long_wait = {"Retry-After": "300"}
+    seen: list[http.GiveUpEvent] = []
+
+    class Noting(Example):
+        """Notes a give-up, as a client that words it in _check would."""
+
+        give_up_on_last = True
+
+        @override
+        def _on_give_up(self, event: http.GiveUpEvent) -> None:
+            """
+            Keep the event.
+
+            Args:
+                event (http.GiveUpEvent): The give-up.
+            """
+            seen.append(event)
+
+    class Older(Example):
+        """A 0.8 override that warns: not called on the last attempt by default."""
+
+        @override
+        def _on_give_up(self, event: http.GiveUpEvent) -> None:
+            """
+            Warn, as a 0.8 override did, without looking at ``event.last``.
+
+            Args:
+                event (http.GiveUpEvent): The give-up.
+            """
+            self.logger.warning("gave up on %s", event.label)
+
+    client = Example(session=_session(_resp(429, headers=long_wait)), max_retries=0)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        with pytest.raises(ExampleError):
+            client._send("GET", "x")
+        session, _ = _transport(httpx.Response(503, headers=long_wait))
+        with pytest.raises(ExampleError):
+            asyncio.run(AsyncExample(session=session, max_retries=0)._send("GET", "z"))
+        noting = Noting(session=_session(_resp(429, headers=long_wait)), max_retries=0)
+        with pytest.raises(ExampleError):
+            noting._send("GET", "y")
+        old_style = Older(
+            session=_session(_resp(429, headers=long_wait)), max_retries=0
+        )
+        with pytest.raises(ExampleError):
+            old_style._send("GET", "w")
+    assert caplog.messages == []
+    assert seen == [http.GiveUpEvent("y", "300", 300.0, 120.0, last=True)]
+
+
+class _Headerless:
+    """A test double of an answer with a status and nothing else, as wrappers write them."""
+
+    status_code = 503
+    encoding = "utf-8"
+
+
+def test_last_answer_headers_are_not_read_without_a_hook() -> None:
+    """As in 0.8, a last retryable answer's headers are read only for an overriding hook."""
+
+    class Lenient(Example):
+        """Hands every answer back."""
+
+        @override
+        def _check(self, resp: requests.Response, label: str) -> None:
+            """
+            Accept the answer.
+
+            Args:
+                resp (requests.Response): The answer.
+                label (str): Its name.
+            """
+
+    double = _Headerless()
+    once = Lenient(session=_session(double), max_retries=0)
+    assert cast("object", once._send("GET", "x")) is double
+    by_session = Lenient(session=_session(double), retries="session")
+    assert cast("object", by_session._send("GET", "x")) is double
+    plain = http.get_with_retries(
+        _session(double), "u", policy=http.RetryPolicy(max_retries=0)
+    )
+    assert cast("object", plain) is double
+
+
+def test_default_on_give_up_warns_unless_last(caplog: pytest.LogCaptureFixture) -> None:
+    """An override that calls the default gets its warning, and silence when last."""
+    client = Example()
+    event = http.GiveUpEvent("x", "300", 300.0, 120.0)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        client._on_give_up(dataclasses.replace(event, last=True))
+        client._on_give_up(event)
+    assert caplog.messages == [
+        (
+            "x: server asks to retry after 300s, longer than the retry policy "
+            "allows; not retrying"
+        )
+    ]
+
+
 class EachAttempt(Example):
     """Logs the request line before every attempt."""
 
@@ -2022,6 +2409,34 @@ def _request_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
         list[str]: The request lines (those starting with a method).
     """
     return [m for m in caplog.messages if m.startswith(("GET ", "POST "))]
+
+
+class _AnnouncingMixin:
+    """A wrapper mixin that annotates the setting as 0.8 typed it."""
+
+    announce_each_attempt: ClassVar[bool] = True
+
+
+class MixedEachAttempt(_AnnouncingMixin, Example):
+    """Type-checks only while the setting keeps its 0.8 type (mypy runs on tests)."""
+
+
+class EachAttemptAndKinds(Example):
+    """Sets both: logging before every attempt wins."""
+
+    announce_each_attempt = True
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
+
+
+def test_announce_each_attempt_wins_over_retry_kinds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With both set, and through a mixin, every attempt is announced."""
+    for cls in (EachAttemptAndKinds, MixedEachAttempt):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            cls(session=_session(_resp(503), _resp(200)))._send("GET", "x")
+        assert len(_request_lines(caplog)) == 2
 
 
 def test_announce_each_attempt(
@@ -2066,6 +2481,160 @@ def test_async_announce_each_attempt(caplog: pytest.LogCaptureFixture) -> None:
     assert _request_lines(caplog) == ["GET lbl ", "GET lbl "]
 
 
+class Blocked(Example):
+    """
+    Waits out a 60-second block after a 429, as if the request were new.
+
+    5xx answers and transport errors are retried within ``max_retries``; a
+    429 restarts that count, within an answer budget of the same size, and
+    is followed by a fresh request line.
+    """
+
+    retry_policy = http.RetryPolicy(
+        statuses=frozenset({500, 502, 503, 504}), jitter=False
+    )
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
+
+    @override
+    def _retry_policy(self) -> http.RetryPolicy:
+        """
+        Give the 429 retries a budget of their own.
+
+        Returns:
+            http.RetryPolicy: The policy, ``answer_retries`` as ``max_retries``.
+        """
+        policy = super()._retry_policy()
+        return dataclasses.replace(policy, answer_retries=policy.max_retries)
+
+    @override
+    def _retry_answer(
+        self, resp: requests.Response, attempt: int
+    ) -> http.AnswerRetry | None:
+        """
+        Retry a 429 after the block, as a fresh request.
+
+        Args:
+            resp (requests.Response): The answer.
+            attempt (int): The attempt that got it.
+
+        Returns:
+            http.AnswerRetry | None: The retry for a 429, else ``None``.
+        """
+        if resp.status_code != 429:
+            return None
+        return http.AnswerRetry(60.0, restart=True)
+
+    @override
+    def _on_retry(self, event: http.RetryEvent) -> None:
+        """
+        Word the 429 retries in the wrapper's own line.
+
+        Args:
+            event (http.RetryEvent): The retry.
+        """
+        if event.kind != "answer":
+            super()._on_retry(event)
+            return
+        self.logger.warning(
+            "%s blocked; retrying in %.0fs (attempt %d/%d)",
+            event.label,
+            event.wait,
+            event.attempt,
+            event.attempts,
+        )
+
+
+class AsyncBlocked(AsyncExample):
+    """The async twin of :class:`Blocked`, without its own retry line."""
+
+    retry_policy = http.RetryPolicy(
+        statuses=frozenset({500, 502, 503, 504}), jitter=False, answer_retries=2
+    )
+    announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset({"answer"})
+
+    @override
+    def _retry_answer(
+        self, resp: httpx.Response, attempt: int
+    ) -> http.AnswerRetry | None:
+        """
+        Retry a 429 after the block, as a fresh request.
+
+        Args:
+            resp (httpx.Response): The answer.
+            attempt (int): The attempt that got it.
+
+        Returns:
+            http.AnswerRetry | None: The retry for a 429, else ``None``.
+        """
+        if resp.status_code != 429:
+            return None
+        return http.AnswerRetry(60.0, restart=True)
+
+
+def test_answer_retries_restart_and_announce(
+    fresh: list[float], caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """A 429 starts the 5xx count afresh, with a new request line; 5xx do not."""
+    session = _session(_resp(503), _resp(429), _resp(503), _resp(503), _resp(200))
+    client = Blocked(session=session, max_retries=2, cache_dir=tmp_path)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert client._send("GET", "x", params={"q": 1}).status_code == 200
+    assert fresh == [1.0, 60.0, 1.0, 2.0]
+    assert _request_lines(caplog) == ["GET x q=1", "GET x q=1"]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "Retrying GET x in 1.0s (attempt 2/3): HTTP 503",
+        "x blocked; retrying in 60s (attempt 2/3)",
+        "Retrying GET x in 1.0s (attempt 2/3): HTTP 503",
+        "Retrying GET x in 2.0s (attempt 3/3): HTTP 503",
+    ]
+    caplog.clear()
+    used_up = _session(_resp(429), _resp(429), _resp(200, "{}"), _resp(200))
+    client = Blocked(session=used_up, max_retries=1, cache_dir=tmp_path)
+    with pytest.raises(ExampleError, match="HTTP 429 for x"):
+        client._send("GET", "x")
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        client._send("GET", "y", cache=True)
+        client._send("GET", "y", cache=True)  # a hit: announced once
+    assert _request_lines(caplog) == ["GET y ", "GET y "]
+    assert len(used_up.calls) == 3
+
+
+def test_announce_each_attempt_with_no_kinds(caplog: pytest.LogCaptureFixture) -> None:
+    """An empty frozenset announces once per _send, as False does."""
+
+    class Once(Example):
+        """Names no retry kind."""
+
+        announce_retry_kinds: ClassVar[frozenset[http.RetryKind]] = frozenset()
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        Once(session=_session(_resp(503), _resp(200)))._send("GET", "x")
+    assert _request_lines(caplog) == ["GET x "]
+
+
+def test_async_answer_retries_restart_and_announce(
+    fresh: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The async client restarts and announces after an answer retry too."""
+    session, seen = _transport(
+        httpx.Response(500),
+        httpx.Response(429),
+        httpx.Response(500),
+        httpx.Response(429),
+        httpx.Response(429),
+    )
+    client = AsyncBlocked(session=session, max_retries=1)
+    with (
+        caplog.at_level(logging.DEBUG, logger=LOGGER),
+        pytest.raises(ExampleError, match="HTTP 429 for x"),
+    ):
+        asyncio.run(client._send("GET", "x"))
+    assert len(seen) == 5
+    assert fresh == [1.0, 60.0, 1.0, 60.0]
+    assert _request_lines(caplog) == ["GET x "] * 3
+    assert "(attempt 2/3): HTTP 429" in caplog.text
+
+
 def test_retry_policy_for_one_request(fresh: list[float]) -> None:
     """A retry_policy passed to _send replaces _policy for that request only."""
     one_shot = http.RetryPolicy(max_retries=1, backoff=5.0, jitter=False)
@@ -2107,6 +2676,70 @@ def test_async_retry_policy_for_one_request(fresh: list[float]) -> None:
     with pytest.raises(ExampleError):
         asyncio.run(capped._send("GET", "x", retry_policy=policy))
     assert len(seen) == 3
+
+
+class Live(Backoff):
+    """Reads its backoff base for every request."""
+
+    live_retry_policy = True
+
+
+class AsyncLive(AsyncExample):
+    """Reads its retry count for every request."""
+
+    live_retry_policy = True
+    tries: ClassVar[int] = 2
+
+    @override
+    def _retry_policy(self) -> http.RetryPolicy:
+        """
+        Build the policy from the class's count.
+
+        Returns:
+            http.RetryPolicy: Exact waits, ``tries`` retries.
+        """
+        return http.RetryPolicy(max_retries=self.tries, jitter=False)
+
+
+def test_live_retry_policy(fresh: list[float]) -> None:
+    """A changed attribute applies to the next request; retry_policy still wins."""
+    script = [_resp(500), _resp(500), _resp(200)]
+    Live(backoff_base=3.0, session=_session(*script))._send("GET", "x")
+    assert fresh == [1.0, 3.0]
+    live = Live(backoff_base=3.0, session=_session(*script))
+    live.backoff_base = 5.0
+    fresh.clear()
+    live._send("GET", "x")
+    assert fresh == [1.0, 5.0]
+    assert live._policy.growth == 3.0  # the rules built at construction
+    capped = Live(session=_session(_resp(500), _resp(500)), max_retries=1)
+    with pytest.raises(ExampleError):
+        capped._send("GET", "x")  # the max_retries option still applies
+    one_shot = http.RetryPolicy(max_retries=0)
+    with pytest.raises(ExampleError):
+        Live(session=_session(_resp(500)))._send("GET", "x", retry_policy=one_shot)
+    stale = Backoff(backoff_base=3.0, session=_session(*script))
+    stale.backoff_base = 5.0
+    fresh.clear()
+    stale._send("GET", "x")
+    assert fresh == [1.0, 3.0]  # off by default: the policy of construction
+
+
+def test_async_live_retry_policy(fresh: list[float]) -> None:
+    """The async client rebuilds the policy per request too."""
+    session, seen = _transport(*[httpx.Response(500)] * 5)
+    client = AsyncLive(session=session)
+    with pytest.raises(ExampleError):
+        asyncio.run(client._send("GET", "x"))
+    assert len(seen) == 3
+    AsyncLive.tries = 1
+    try:
+        with pytest.raises(ExampleError):
+            asyncio.run(client._send("GET", "x"))
+    finally:
+        AsyncLive.tries = 2
+    assert len(seen) == 5
+    assert client._policy.max_retries == 2
 
 
 class Wrapping(Example):
@@ -2178,6 +2811,197 @@ def test_async_transport_error_hook() -> None:
     other = default._transport_error(OSError(f"o {KEY}"), "x")
     assert type(other) is httpx.HTTPError
     assert str(other) == "o ***"
+
+
+class Chained(Example):
+    """Keeps a masked copy of a transport error's causes."""
+
+    chain_transport_cause = True
+
+
+class AsyncChained(AsyncExample):
+    """The async twin of :class:`Chained`."""
+
+    chain_transport_cause = True
+
+
+class ChainedWrapping(Wrapping):
+    """Raises its own error, from the masked causes."""
+
+    chain_transport_cause = True
+
+
+def _connection_failure() -> tuple[requests.ConnectionError, list[BaseException]]:
+    """
+    Build the chain ``requests`` raises for a refused connection.
+
+    ``requests`` raises its ``ConnectionError`` while handling urllib3's
+    ``MaxRetryError`` (its context), which is raised from the
+    ``NewConnectionError``, itself raised from the socket's error. Each
+    level quotes the key.
+
+    Returns:
+        tuple[requests.ConnectionError, list[BaseException]]: The error and
+        every level of its chain, outermost first.
+    """
+    url = f"/v1/x?api_key={KEY}"
+    refused = ConnectionRefusedError(111, f"refused {KEY}")
+    new = NewConnectionError(cast("Any", None), f"no connection for {url}")
+    new.__cause__ = refused
+    exhausted = MaxRetryError(cast("Any", None), url, new)
+    exhausted.__cause__ = new
+    error = requests.ConnectionError(exhausted)
+    error.__context__ = exhausted
+    return error, [error, exhausted, new, refused]
+
+
+def _causes(error: BaseException) -> list[wk.TransportCause]:
+    """
+    Follow an error's ``__cause__`` chain.
+
+    Args:
+        error (BaseException): The error raised.
+
+    Returns:
+        list[wk.TransportCause]: Its causes, nearest first.
+    """
+    found: list[wk.TransportCause] = []
+    link = error.__cause__
+    while link is not None:
+        assert isinstance(link, wk.TransportCause)
+        found.append(link)
+        link = link.__cause__
+    return found
+
+
+def test_transport_cause_chain_is_masked() -> None:
+    """Every level of a nested chain is copied with the key masked, and only copied."""
+    error, levels = _connection_failure()
+    client = Chained(session=_session(error), api_key=KEY, max_retries=0)
+    with pytest.raises(requests.ConnectionError) as caught:
+        client._send("GET", "x", params=[("api_key", KEY)])
+    raised = caught.value
+    chain = _causes(raised)
+    assert [c.type_name for c in chain] == [
+        "urllib3.exceptions.MaxRetryError",
+        "urllib3.exceptions.NewConnectionError",
+        "ConnectionRefusedError",
+    ]
+    assert str(chain[2]) == "ConnectionRefusedError: [Errno 111] refused ***"
+    assert "api_key=***" in chain[0].message
+    for link in chain:
+        assert KEY not in str(link)
+        assert str(link) == f"{link.type_name}: {link.message}"
+        assert link.__traceback__ is None
+        assert link.__context__ is None
+        assert all(isinstance(v, str) for v in vars(link).values())
+        assert link.args == (str(link),)
+        referents = gc.get_referents(link)
+        assert not any(ref is level for ref in referents for level in levels)
+    copy = pickle.loads(pickle.dumps(chain[1]))  # ruff: ignore[suspicious-pickle-usage] - our own object
+    assert (copy.type_name, copy.message) == (chain[1].type_name, chain[1].message)
+    assert KEY not in str(raised)
+    text = "".join(traceback.format_exception(raised))
+    assert KEY not in text
+    assert "NewConnectionError: None: no connection for /v1/x?api_key=***" in text
+
+
+def test_transport_cause_depth_loops_and_default() -> None:
+    """At most five causes; loops end; an error without one is copied itself."""
+    deep: BaseException = OSError("level 0")
+    for level in range(1, 9):
+        outer = OSError(f"level {level}")
+        outer.__cause__ = deep
+        deep = outer
+    top = requests.ConnectionError("top")
+    top.__cause__ = deep
+    with pytest.raises(requests.ConnectionError) as caught:
+        Chained(session=_session(top), max_retries=0)._send("GET", "x")
+    assert [c.message for c in _causes(caught.value)] == [
+        f"level {n}" for n in range(8, 3, -1)
+    ]
+    first, second = OSError("a"), OSError("b")
+    first.__cause__, second.__cause__ = second, first
+    looped = requests.ConnectionError("looped")
+    looped.__cause__ = first
+    back = requests.ConnectionError("back")
+    back.__context__ = second
+    second.__context__ = back
+    with pytest.raises(requests.ConnectionError) as caught:
+        Chained(session=_session(looped), max_retries=0)._send("GET", "x")
+    assert [c.message for c in _causes(caught.value)] == ["a", "b"]
+    plain = requests.Timeout(f"slow ?api_key={KEY}")
+    hidden = requests.ConnectionError("hidden context")
+    hidden.__context__ = OSError(KEY)
+    hidden.__suppress_context__ = True
+    client = Chained(session=_session(plain, hidden), api_key=KEY, max_retries=0)
+    with pytest.raises(requests.Timeout) as slow:
+        client._send("GET", "x")
+    assert [str(c) for c in _causes(slow.value)] == [
+        "requests.exceptions.Timeout: slow ?api_key=***"
+    ]
+    with pytest.raises(requests.ConnectionError) as caught:
+        client._send("GET", "x")
+    assert [str(c) for c in _causes(caught.value)] == [
+        "requests.exceptions.ConnectionError: hidden context"
+    ]
+    error, _ = _connection_failure()
+    with pytest.raises(requests.ConnectionError) as caught:
+        Example(session=_session(error), max_retries=0)._send("GET", "x")
+    assert caught.value.__cause__ is None  # off by default: 0.8's "from None"
+    assert caught.value.__suppress_context__
+    assert not wk.BaseClient.chain_transport_cause
+
+
+def test_transport_cause_under_the_wrappers_error() -> None:
+    """An error from _transport_error is raised from the masked causes too."""
+    error, _ = _connection_failure()
+    client = ChainedWrapping(session=_session(error), api_key=KEY, max_retries=0)
+    with pytest.raises(ExampleError) as caught:
+        client._send("GET", "x")
+    assert len(_causes(caught.value)) == 3
+    assert KEY not in "".join(traceback.format_exception(caught.value))
+
+
+def test_transport_error_keeps_no_context() -> None:
+    """The original is neither the cause nor the context of the error raised."""
+    error, _ = _connection_failure()
+    with pytest.raises(requests.ConnectionError) as plain:
+        Example(session=_session(error), api_key=KEY, max_retries=0)._send("GET", "x")
+    assert plain.value.__cause__ is None
+    assert plain.value.__context__ is None
+    error, _ = _connection_failure()
+    with pytest.raises(requests.ConnectionError) as chained:
+        Chained(session=_session(error), api_key=KEY, max_retries=0)._send("GET", "x")
+    assert isinstance(chained.value.__cause__, wk.TransportCause)
+    assert chained.value.__context__ is None
+    session, _ = _transport(httpx.ConnectError(f"refused ?api_key={KEY}"))
+    with pytest.raises(httpx.ConnectError) as async_plain:
+        asyncio.run(AsyncExample(session=session, max_retries=0)._send("GET", "x"))
+    assert async_plain.value.__cause__ is None
+    assert async_plain.value.__context__ is None
+    session, _ = _transport(httpx.ConnectError("refused"))
+    with pytest.raises(httpx.ConnectError) as async_chained:
+        asyncio.run(AsyncChained(session=session, max_retries=0)._send("GET", "x"))
+    assert async_chained.value.__context__ is None
+
+
+def test_async_transport_cause_chain() -> None:
+    """The async client chains masked copies of httpx's causes."""
+    inner = OSError(f"connect to ?api_key={KEY} failed")
+    error = httpx.ConnectError(f"refused ?api_key={KEY}")
+    error.__cause__ = inner
+    session, _ = _transport(error, httpx.ReadTimeout("slow"))
+    client = AsyncChained(session=session, api_key=KEY, max_retries=0)
+    with pytest.raises(httpx.ConnectError) as caught:
+        asyncio.run(client._send("GET", "x"))
+    assert [(c.type_name, c.message) for c in _causes(caught.value)] == [
+        ("OSError", "connect to ?api_key=*** failed")
+    ]
+    assert KEY not in "".join(traceback.format_exception(caught.value))
+    with pytest.raises(httpx.ReadTimeout) as timeout:
+        asyncio.run(client._send("GET", "x"))
+    assert [str(c) for c in _causes(timeout.value)] == ["httpx.ReadTimeout: slow"]
 
 
 class Routed(HeaderKey):
@@ -2359,3 +3183,347 @@ def test_timeout_for_one_request() -> None:
         (2.0, 600.0),
         (1.0, 900.0),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# 0.9: rate limits per endpoint
+# --------------------------------------------------------------------------- #
+
+FILES = "https://files.example.org"
+PER_2_MIN = http.RateLimit(per_minute=2, source="https://api.example.org/limits")
+
+
+class Mapped(Example):
+    """Declares limits for a path, a host, a longer URL and a named call."""
+
+    rate_limit = http.RateLimit(requests_per_second=2.0)
+    rate_limits: ClassVar[Mapping[str, http.RateLimit | http.EndpointLimit]] = {
+        "price": PER_2_MIN,
+        FILES: http.RateLimit(requests_per_second=1.0),
+        f"{FILES}/bulk/Special/": http.RateLimit(per_minute=1),
+        "datasets/ABC": http.EndpointLimit(http.RateLimit(per_minute=6), within=True),
+        "cube": http.EndpointLimit(
+            http.RateLimit(requests_per_second=0.5), key="cubes", match=False
+        ),
+    }
+
+
+class AsyncMapped(AsyncExample):
+    """The async twin of :class:`Mapped`."""
+
+    rate_limit = Mapped.rate_limit
+    rate_limits = Mapped.rate_limits
+
+
+def _entry(client: wk.BaseClient | wk.AsyncBaseClient, path: str) -> str | None:
+    """
+    Name the ``rate_limits`` entry a request waits on.
+
+    Args:
+        client (wk.BaseClient | wk.AsyncBaseClient): The client.
+        path (str): The request's path or URL.
+
+    Returns:
+        str | None: The entry's name, or ``None`` for the default throttle.
+    """
+    chosen = client._throttle_for(path)
+    if chosen is client._throttle:
+        return None
+    names = [n for n, t in client._endpoint_throttles.items() if t is chosen]
+    assert len(names) == 1
+    return names[0]
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_longest_prefix_at_a_boundary(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient],
+) -> None:
+    """The longest entry ending at a boundary wins, in any case, query ignored."""
+    client = cls()
+    special = f"{FILES}/bulk/Special/"
+    expected = {
+        "price": "price",
+        "/price/": "price",
+        "price/v2": "price",
+        "PRICE?series=1": "price",
+        "price#top": "price",
+        "https://API.example.org/v1/Price": "price",
+        "prices": None,
+        "pricey/price": None,
+        "https://api.example.org/v2/price": None,
+        f"{FILES}/a.csv": FILES,
+        "https://FILES.example.org": FILES,
+        "HTTPS://Files.Example.org/a.csv": FILES,
+        "HTTPS://API.example.org/v1/price": "price",
+        f"{FILES}/bulk/special": special,
+        f"{FILES}/BULK/special/2024.zip?x=1": special,
+        f"{FILES}/bulk/specials": FILES,
+        "https://files.example.org.evil/x": None,
+        "datasets/abc/stream": "datasets/ABC",
+        "datasets/abcd": None,
+        "cube": None,  # chosen by name only
+        "series": None,
+    }
+    assert {path: _entry(client, path) for path in expected} == expected
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_keys(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
+    """Keys come from the stem and path, the host, host and path, or the entry."""
+    client = cls()
+    keys = {name: spec.key for name, spec in client._endpoints.items()}
+    assert keys == {
+        "price": "api.example.org/price",
+        FILES: "files.example.org",
+        f"{FILES}/bulk/Special/": "files.example.org/bulk/special",
+        "datasets/ABC": "api.example.org/datasets/abc",
+        "cube": "cubes",
+    }
+    for name, key in keys.items():
+        assert client._endpoint_throttle(name)._state is http._SHARED[str(key)]
+    # Two clients of one class draw on one budget per entry.
+    assert cls()._throttle_for("price")._state is client._throttle_for("price")._state
+
+
+class TieredMap(Tiered):
+    """Has a key-dependent throttle key and a key-dependent table."""
+
+    def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
+        """
+        Allow more to callers with a key.
+
+        Returns:
+            Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
+        """
+        return {"price": http.RateLimit(per_minute=30 if self._api_key else 2)}
+
+
+def test_rate_limits_follow_the_key() -> None:
+    """A table may depend on the key; the key-dependent stem carries over."""
+    keyed = TieredMap(api_key=KEY)._throttle_for("price")
+    anonymous = TieredMap()._throttle_for("price")
+    assert (keyed.interval, anonymous.interval) == (2.0, 30.0)
+    assert keyed._state is http._SHARED["tiered-key/price"]
+    assert anonymous._state is http._SHARED["tiered-anon/price"]
+
+
+class Routed09(Example):
+    """Reads its table from an attribute set before ``super().__init__``."""
+
+    def __init__(self, route: str, **options: Unpack[wk.ClientOptions]) -> None:
+        """
+        Keep the route, then set the client up.
+
+        Args:
+            route (str): The path with a limit of its own.
+            **options (Unpack[wk.ClientOptions]): As for the base class.
+        """
+        self.route = route
+        super().__init__(**options)
+
+    def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
+        """
+        Limit the route given to the constructor.
+
+        Returns:
+            Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
+        """
+        return {self.route: PER_2_MIN}
+
+
+def test_rate_limits_hook_sees_the_instance() -> None:
+    """_rate_limits runs after attributes set before super().__init__."""
+    client = Routed09("reports")
+    assert _entry(client, "reports/1") == "reports"
+    assert _entry(client, "price") is None
+
+
+def test_rate_limits_without_a_throttle_key() -> None:
+    """Without a base URL or throttle key a path entry keeps a private budget."""
+
+    class Bare(Example):
+        """Has no base URL."""
+
+        default_base_url = ""
+        rate_limits = MappingProxyType({"data": PER_2_MIN})
+
+    client = Bare()
+    assert client._endpoints["data"].key is None
+    assert _entry(client, "data/1") == "data"
+    assert _entry(client, "/data") == "data"
+    assert client._throttle_for("data")._state not in http._SHARED.values()
+
+
+def test_rate_limits_conflicting_keys() -> None:
+    """Two entries of one key must state one limit; the source may differ."""
+
+    class Clash(Example):
+        """Gives two entries one key and two limits."""
+
+        rate_limits = MappingProxyType(
+            {
+                "a": http.EndpointLimit(PER_2_MIN, key="shared"),
+                "b": http.EndpointLimit(http.RateLimit(per_minute=3), key="shared"),
+            }
+        )
+
+    with pytest.raises(ValueError, match="'a' and 'b' share the throttle key 'shared'"):
+        Clash()
+
+    class Agree(Example):
+        """Gives two entries one key and one limit, from two sources."""
+
+        rate_limits = MappingProxyType(
+            {
+                "a": http.EndpointLimit(PER_2_MIN, key="shared"),
+                "b": http.EndpointLimit(
+                    dataclasses.replace(PER_2_MIN, source="elsewhere"), key="shared"
+                ),
+            }
+        )
+
+    client = Agree()
+    assert client._throttle_for("a")._state is client._throttle_for("b")._state
+
+
+def test_rate_limits_clamp_the_callers_rate() -> None:
+    """A slower caller's rate applies to an entry; a faster one gives way."""
+    assert Mapped()._throttle_for("price").interval == 30.0
+    assert Mapped(requests_per_second=1.0)._throttle_for("price").interval == 30.0
+    slow = Mapped(requests_per_second=0.01)
+    assert slow._throttle.interval == 100.0
+    assert slow._throttle_for("price").interval == 100.0
+    assert Mapped(requests_per_second=2.0)._throttle_for(FILES).interval == 1.0
+    with pytest.raises(http.RateLimitError):
+        Mapped(requests_per_second=4.0)  # still checked against the default
+    with pytest.raises(http.RateLimitError):
+        AsyncMapped(requests_per_second=4.0)
+
+    class Slow(Mapped):
+        """Has a default rate slower than every limit."""
+
+        default_rate = 0.001
+
+    assert Slow()._throttle_for("price").interval == 1000.0
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_build_lazily_once(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient],
+) -> None:
+    """Nothing is built at construction; each entry is built once, on first use."""
+    client = cls()
+    assert client._endpoint_throttles == {}
+    assert set(http._SHARED) == {"api.example.org"}
+    first = client._throttle_for("price")
+    assert client._throttle_for("price/2") is first
+    assert client._endpoint_throttle("price") is first
+    assert isinstance(first, http.AsyncThrottle) is (cls is AsyncMapped)
+    assert list(client._endpoint_throttles) == ["price"]
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_within(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
+    """A within entry chains on the default throttle, even a prebuilt one."""
+    client = cls()
+    assert client._throttle_for("datasets/ABC").within is client._throttle
+    assert client._throttle_for("price").within is None
+    own = http.AsyncThrottle(None)
+    prebuilt = cls(throttle=own)
+    assert prebuilt._throttle is own
+    assert prebuilt._throttle_for("datasets/ABC").within is own
+    assert prebuilt._throttle_for("price").interval == 30.0
+
+
+def test_send_with_a_named_entry(fresh: list[float]) -> None:
+    """_send(throttle="name") waits on that entry; an unknown name raises."""
+    session = _session(_resp(), _resp(), _resp())
+    client = Mapped(session=session)
+    client._send("GET", "query", throttle="cube")
+    client._send("GET", "query", throttle="cube")
+    assert len(fresh) == 1
+    assert fresh[0] == pytest.approx(2.0, abs=0.1)
+    assert list(client._endpoint_throttles) == ["cube"]
+    with pytest.raises(KeyError, match=r"named 'cubes'; the entries are: 'price'"):
+        client._send("GET", "query", throttle="cubes")
+    assert len(session.calls) == 2
+    own = _CountingThrottle()
+    client._send("GET", "price", throttle=own)  # an instance still wins
+    assert own.turns == 1
+    assert list(client._endpoint_throttles) == ["cube"]
+
+
+def test_async_send_with_a_named_entry(fresh: list[float]) -> None:
+    """The async _send takes an entry's name too."""
+    transport, seen = _transport(httpx.Response(200), httpx.Response(200))
+    client = AsyncMapped(session=transport)
+
+    async def _run() -> None:
+        await client._send("GET", "query", throttle="cube")
+        await client._send("GET", "datasets/ABC/1")
+        with pytest.raises(KeyError, match="No rate_limits entry named 'nope'"):
+            await client._send("GET", "query", throttle="nope")
+
+    asyncio.run(_run())
+    assert len(seen) == 2
+    assert sorted(client._endpoint_throttles) == ["cube", "datasets/ABC"]
+    assert client._throttle._state.last is not None  # the within entry's outer
+    assert fresh == []
+
+
+def test_no_entries_keep_0_8_behaviour() -> None:
+    """Without entries nothing new is built, keyed or called."""
+
+    class Counted(Example):
+        """Counts the calls of _throttle_key."""
+
+        calls = 0
+
+        def _throttle_key(self) -> str | None:
+            """
+            Count the call.
+
+            Returns:
+                str | None: The default key.
+            """
+            type(self).calls += 1
+            return super()._throttle_key()
+
+    session = _session(_resp())
+    client = Counted(session=session)
+    assert Counted.calls == 1
+    assert isinstance(Example.rate_limits, MappingProxyType)
+    assert not Example.rate_limits
+    assert client._throttle_for("https://files.example.org/x") is client._throttle
+    client._send("GET", "price")
+    assert client._endpoint_throttles == {}
+    assert set(http._SHARED) == {"api.example.org"}
+    with pytest.raises(KeyError, match="the entries are: none"):
+        client._endpoint_throttle("price")
+
+
+class Normalised(Mapped):
+    """Normalises paths before using the declared entries."""
+
+    def _throttle_for(self, path_or_url: str) -> http.Throttle:
+        """
+        Treat a ``v2/`` path as its v1 twin.
+
+        Args:
+            path_or_url (str): The request's path.
+
+        Returns:
+            http.Throttle: The entry's throttle, else the default one.
+        """
+        bucket = path_or_url.strip("/").removeprefix("v2/")
+        if bucket in self._endpoints:
+            return self._endpoint_throttle(bucket)
+        return self._throttle
+
+
+def test_endpoint_throttle_from_an_overridden_throttle_for() -> None:
+    """A subclass that overrides _throttle_for still gets the declared entries."""
+    client = Normalised()
+    assert client._throttle_for("v2/price") is client._throttle_for("price")
+    assert client._throttle_for("v2/price").interval == 30.0
+    assert client._throttle_for("v2/other") is client._throttle

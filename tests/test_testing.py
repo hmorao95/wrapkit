@@ -10,7 +10,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import] - runs this Pyth
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 import pytest
@@ -21,9 +21,13 @@ from wrapkit import http
 from wrapkit.testing import (
     FakeResponse,
     FakeSession,
+    ScriptedServer,
     reset_cli_logger,
     reset_throttles,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 pytest_plugins = ["wrapkit.testing", "pytester"]
 
@@ -353,3 +357,107 @@ def test_fake_session_send_headers_mount_close() -> None:
         pass
     assert session.closed
     assert isinstance(session, requests.Session)
+
+
+# --------------------------------------------------------------------------- #
+# urllib3's retries on the fake clock, and the scripted HTTP server
+# --------------------------------------------------------------------------- #
+
+
+def test_sleeps_cover_urllib3_retries(wrapkit_sleeps: list[float]) -> None:
+    """urllib3's backoff and Retry-After waits land on the same fake clock."""
+    import email.utils
+    import io
+
+    from requests.adapters import Retry
+    from urllib3.response import HTTPResponse
+
+    def _answer(status: int, retry_after: str | None = None) -> HTTPResponse:
+        headers = {"Retry-After": retry_after} if retry_after else {}
+        return HTTPResponse(io.BytesIO(b""), headers, status, preload_content=False)
+
+    retry = Retry(total=5, backoff_factor=1.0, status_forcelist=(503,))
+    retry = retry.increment("GET", "/", response=_answer(503))
+    retry.sleep()  # urllib3 skips its first wait of 0
+    retry = retry.increment("GET", "/", response=_answer(503))
+    retry.sleep()
+    retry.sleep(_answer(503, "7"))
+    assert wrapkit_sleeps == [2.0, 7.0]
+    now = _patched_time().time()
+    when = email.utils.formatdate(now + 30, usegmt=True)
+    retry.sleep(_answer(503, when))
+    assert 29.0 < wrapkit_sleeps[-1] <= 30.0
+    # The throttle's clock moved by every one of them.
+    assert _patched_time().time() == now + wrapkit_sleeps[-1]
+
+
+def test_adapter_retry_example(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """The module docstring's example: exact waits of an adapter-mode client."""
+    from wrapkit.client import BaseClient
+
+    server = wrapkit_http_server
+    for status in (503, 503, 503, 200):
+        server.reply(status)
+
+    class Client(BaseClient):
+        """An adapter-mode client of the local server."""
+
+        default_base_url = server.url
+        adapter_retry_args: ClassVar[Mapping[str, Any] | None] = {
+            "total": 3,
+            "backoff_factor": 1.0,
+            "status_forcelist": (503,),
+        }
+
+    with Client(retries="adapter") as client:
+        assert client._send("GET", "data").status_code == 200
+    assert wrapkit_sleeps == [2.0, 4.0]
+    assert len(server.requests) == 4
+
+
+def test_http_server_answers_from_its_script(
+    wrapkit_http_server: ScriptedServer,
+) -> None:
+    """Any method, answers in order, the last one repeats; requests recorded."""
+    server = wrapkit_http_server
+    assert server.url.startswith("http://127.0.0.1:")
+    with requests.Session() as session:
+        first = session.get(f"{server.url}/before")
+        assert (first.status_code, first.content) == (200, b"")
+        server.reply(201, b"made", {"X-Id": "7"})
+        server.reply(
+            202, "accepted", {"Content-Type": "text/plain", "Content-Length": "8"}
+        )
+        made = session.post(f"{server.url}/items?a=1&b=2", json={"n": 1})
+        assert (made.status_code, made.text, made.headers["X-Id"]) == (201, "made", "7")
+        for method in ("PATCH", "PURGE", "DELETE"):
+            resp = session.request(method, f"{server.url}/items/1")
+            assert (resp.status_code, resp.text) == (202, "accepted")
+        head = session.head(f"{server.url}/items/1")
+        assert head.status_code == 202
+        assert head.content == b""
+        assert head.headers["Content-Length"] == "8"
+    methods = [r.method for r in server.requests]
+    assert methods == ["GET", "POST", "PATCH", "PURGE", "DELETE", "HEAD"]
+    posted = server.requests[1]
+    assert (posted.path, posted.query) == ("/items", "a=1&b=2")
+    assert posted.body == b'{"n": 1}'
+    assert posted.headers["content-type"] == "application/json"
+    assert not server.requests[0].query
+    assert server.requests[0].body == b""
+
+
+def test_http_server_closes() -> None:
+    """close() stops the server; its handler knows only do_* methods."""
+    server = ScriptedServer()
+    server.reply(204)
+    assert requests.get(f"{server.url}/", timeout=5).status_code == 204
+    server.close()
+    with pytest.raises(requests.ConnectionError):
+        requests.get(f"{server.url}/", timeout=0.5)
+    handler_class: Any = server._server.RequestHandlerClass
+    handler: Any = object.__new__(handler_class)
+    with pytest.raises(AttributeError, match="nothing"):
+        _ = handler.nothing

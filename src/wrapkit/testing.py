@@ -20,6 +20,30 @@ No fixture is autouse; a conftest turns on the ones every test needs::
         wrapkit_fresh_throttles: None, wrapkit_sleeps: list[float]
     ) -> None: ...
 
+``wrapkit_http_server`` serves scripted answers from a local HTTP server, for
+tests that need a real transport, such as a client that retries inside a
+urllib3 adapter (``retries="adapter"``). With ``wrapkit_sleeps`` too, urllib3's
+own retry waits are recorded on the same fake clock as wrapkit's, so such a
+test asserts exact waits::
+
+    def test_retries(wrapkit_http_server, wrapkit_sleeps):
+        server = wrapkit_http_server
+        for status in (503, 503, 503, 200):
+            server.reply(status)
+
+        class Client(BaseClient):
+            default_base_url = server.url
+            adapter_retry_args = {
+                "total": 3,
+                "backoff_factor": 1.0,
+                "status_forcelist": (503,),
+            }
+
+        with Client(retries="adapter") as client:
+            assert client._send("GET", "data").status_code == 200
+        assert wrapkit_sleeps == [2.0, 4.0]  # urllib3 waits 0, 2 and 4 s
+        assert len(server.requests) == 4
+
 The module docstring carries ``PYTEST_DONT_REWRITE`` (it holds no ``assert``),
 so a conftest may import names from this module before ``pytest_plugins``
 loads it without pytest warning that the module cannot be rewritten.
@@ -28,15 +52,20 @@ loads it without pytest warning that the module cannot be rewritten.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import http as _http_status
 import json as _json
 import logging
+import sys
+import threading
 import time
 import types
-from typing import TYPE_CHECKING, Any
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any, ClassVar, override
 
 import pytest
 import requests
+from requests.adapters import Retry
 from requests.structures import CaseInsensitiveDict
 
 from wrapkit import http
@@ -49,11 +78,14 @@ if TYPE_CHECKING:
 __all__ = [
     "FakeResponse",
     "FakeSession",
+    "ReceivedRequest",
+    "ScriptedServer",
     "cli_logger_fixture",
     "isolated_home",
     "reset_cli_logger",
     "reset_throttles",
     "wrapkit_fresh_throttles",
+    "wrapkit_http_server",
     "wrapkit_sleeps",
 ]
 
@@ -222,7 +254,12 @@ def wrapkit_sleeps(
     monotonic and wall clocks stand still except that each sleep moves them on
     by its length, so a throttle sees exactly the time it waited pass and its
     waits come out exact. Retry jitter is removed, so backoff waits are exact
-    too (1, 2, 4, ... with the default policy). Tests marked ``live`` are left
+    too (1, 2, 4, ... with the default policy). urllib3's ``Retry`` (the
+    retries of an adapter session, :class:`~wrapkit.http.ThrottledRetry`
+    included) sleeps and reads the wall clock (for an HTTP-date
+    ``Retry-After``) on the same fake clock, so its waits land in the same
+    list, in order with the throttle's; urllib3 skips a wait of 0, so its
+    first backoff wait leaves no entry. Tests marked ``live`` are left
     alone: they really sleep, which keeps them within the provider's limit,
     and the list stays empty. Use it in ``conftest.py``::
 
@@ -253,7 +290,195 @@ def wrapkit_sleeps(
     )
     monkeypatch.setattr(http, "asyncio", _module_proxy(asyncio, sleep=clock.asleep))
     monkeypatch.setattr(http, "_jitter", lambda: 1.0)
+    # urllib3's retry module, reached through requests (urllib3 is requests'
+    # dependency, not wrapkit's): Retry.sleep and Retry-After dates use it.
+    monkeypatch.setattr(
+        sys.modules[Retry.__module__],
+        "time",
+        _module_proxy(time, sleep=clock.sleep, time=clock.time),
+    )
     return clock.sleeps
+
+
+@dataclasses.dataclass(frozen=True)
+class ReceivedRequest:
+    """
+    A request :class:`ScriptedServer` received.
+
+    Attributes:
+        method (str): The HTTP method, as sent.
+        path (str): The path, without the query string.
+        query (str): The raw query string, ``""`` when there is none.
+        headers (Mapping[str, str]): The request headers, looked up in any
+            case.
+        body (bytes): The body (read by its ``Content-Length``).
+    """
+
+    method: str
+    path: str
+    query: str
+    headers: Mapping[str, str]
+    body: bytes
+
+
+class _ScriptedHandler(BaseHTTPRequestHandler):
+    """Answers every request, whatever its method, from a server's script."""
+
+    protocol_version = "HTTP/1.1"  # keep-alive, as urllib3 expects
+    server_version = "wrapkit-test"
+    timeout = 10  # a kept-alive connection left idle is closed after this
+    script: ClassVar[ScriptedServer]
+
+    def __getattr__(self, name: str) -> Callable[[], None]:
+        """
+        Answer any method: ``do_GET``, ``do_PATCH``, ``do_PURGE``, ...
+
+        Args:
+            name (str): The attribute looked up.
+
+        Returns:
+            Callable[[], None]: The answering method, for ``do_*`` names.
+
+        Raises:
+            AttributeError: For any other name.
+        """
+        if name.startswith("do_"):
+            return self._answer
+        raise AttributeError(name)
+
+    def _answer(self) -> None:
+        """Record the request, then send the next scripted answer."""
+        length = int(self.headers.get("Content-Length") or 0)
+        path, _, query = self.path.partition("?")
+        received = ReceivedRequest(
+            self.command,
+            path,
+            query,
+            CaseInsensitiveDict(self.headers.items()),
+            self.rfile.read(length) if length else b"",
+        )
+        status, body, headers = self.script._take(received)  # ruff: ignore[private-member-access] - the server's own handler
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        if not any(name.lower() == "content-length" for name in headers):
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    @override
+    def log_message(self, format: str, *args: Any) -> None:
+        """
+        Keep the server quiet: no access line on stderr.
+
+        Args:
+            format (str): The message format.
+            *args (Any): Its arguments.
+        """
+        del format, args
+
+
+class ScriptedServer:
+    """
+    A threaded HTTP server on ``127.0.0.1`` that answers from a script.
+
+    Queue answers with :meth:`reply`; they are served in order, whatever the
+    method, and the last one repeats once the queue runs out (before any is
+    queued, every request gets a 200 with an empty body). Every request is
+    recorded in :attr:`requests`. It binds a free port on the loopback
+    interface only. The ``wrapkit_http_server`` fixture builds one and shuts
+    it down after the test; outside it, call :meth:`close`.
+
+    Attributes:
+        url (str): The base URL, ``http://127.0.0.1:<port>``.
+        requests (list[ReceivedRequest]): The requests received, in order.
+    """
+
+    def __init__(self) -> None:
+        """Start serving on a free loopback port, in a background thread."""
+        self._lock = threading.Lock()
+        self._answers: list[tuple[int, bytes, dict[str, str]]] = []
+        self._last: tuple[int, bytes, dict[str, str]] = (200, b"", {})
+        self.requests: list[ReceivedRequest] = []
+        handler = type("_Handler", (_ScriptedHandler,), {"script": self})
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name="wrapkit-http-server",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def reply(
+        self,
+        status: int,
+        body: bytes | str = b"",
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """
+        Queue an answer.
+
+        Args:
+            status (int): The HTTP status.
+            body (bytes | str): The body; a str is sent as UTF-8. Not sent
+                to a HEAD request.
+            headers (Mapping[str, str] | None): Answer headers;
+                ``Content-Length`` is added unless given.
+        """
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        with self._lock:
+            self._answers.append((status, data, dict(headers or {})))
+
+    def _take(self, received: ReceivedRequest) -> tuple[int, bytes, dict[str, str]]:
+        """
+        Record a request and return its answer.
+
+        Args:
+            received (ReceivedRequest): The request.
+
+        Returns:
+            tuple[int, bytes, dict[str, str]]: The status, body and headers.
+        """
+        with self._lock:
+            self.requests.append(received)
+            if self._answers:
+                self._last = self._answers.pop(0)
+            return self._last
+
+    def close(self) -> None:
+        """Stop serving and free the port."""
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join()
+
+
+@pytest.fixture
+def wrapkit_http_server() -> Iterator[ScriptedServer]:
+    """
+    Serve scripted HTTP answers from ``127.0.0.1`` for the test.
+
+    A :class:`ScriptedServer` on a free loopback port, shut down after the
+    test. Queue answers with ``reply`` and read what arrived from
+    ``requests``::
+
+        def test_retry(wrapkit_http_server):
+            wrapkit_http_server.reply(503)
+            wrapkit_http_server.reply(200, b'{"ok": true}')
+            url = f"{wrapkit_http_server.url}/data?q=1"
+            ...
+            assert wrapkit_http_server.requests[0].query == "q=1"
+
+    Yields:
+        ScriptedServer: The running server.
+    """
+    server = ScriptedServer()
+    try:
+        yield server
+    finally:
+        server.close()
 
 
 def reset_cli_logger(
