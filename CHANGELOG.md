@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 Some wrappers could not move onto `BaseClient` without changing behaviour
 their users or their own tests rely on: their backoff, their retry and
 give-up log lines, throttling reported inside a 200 answer, a separate
@@ -600,7 +602,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/hmorao95/wrapkit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hmorao95/wrapkit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hmorao95/wrapkit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hmorao95/wrapkit/compare/v0.4.1...v0.5.0
