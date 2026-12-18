@@ -6,6 +6,105 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Some wrappers could not move onto `BaseClient` without changing behaviour
+their users or their own tests rely on: their backoff, their retry and
+give-up log lines, throttling reported inside a 200 answer, a separate
+connect timeout, a second credential to mask, a replaceable session. These
+additions let a wrapper keep that behaviour by declaring it. With default
+settings nothing changes: a 0.7 subclass, or a caller of the retry
+functions, gets the same waits, log lines, exceptions, retries and cache
+keys as before.
+
+### Added
+
+- `wrapkit.http.RetryPolicy` fields, all off by default:
+  - `growth` (default `2.0`): the backoff after failed attempt `n` is
+    `backoff * growth ** (n - 1)`, then jitter, then the `max_wait` cap.
+    `growth=3.0, jitter=False, max_wait=math.inf` waits 1, 3, 9, ...
+  - `retry_after_floor`: treat `Retry-After` (or `default_retry_after`) as
+    the shortest wait, so the wait is the larger of it and the backoff.
+    A `Retry-After` above `max_retry_after` still ends the retries.
+  - `transport_errors`: the transport errors retried; `None` keeps
+    `RETRY_ERRORS` / `ASYNC_RETRY_ERRORS`, `()` retries none.
+  - `retry_certificate_errors`: retry a failed certificate check like any
+    other transport error instead of raising it at once.
+- `RetryPolicy.wait` and `RetryPolicy.retry_after` are documented as
+  overridable in a subclass, for backoff shapes `growth` cannot give (a
+  linear `backoff * attempt`, say); the retry functions and
+  `ThrottledRetry` take every wait from them.
+- Keyword arguments of `request_with_retries`, `get_with_retries`,
+  `arequest_with_retries` and `aget_with_retries`, all `None` by default:
+  - `retry_answer(resp, attempt)`: decide from an answer whether to retry
+    it, and after how long, before the status rules (for throttling
+    reported inside a 200 answer). Asked only while a retry is left.
+  - `on_answer(resp, attempt)`: see every answer, retried ones included.
+  - `before_attempt(attempt)`: called right before each attempt, after the
+    throttle wait.
+  - `attempt_guard()`: a context manager (an async one for the async
+    functions) entered right around each attempt's send and exited before
+    any retry wait, so a lock that caps requests in flight is not held
+    through back-offs.
+  - `on_retry(event)`: replaces the WARNING line before a retry; it gets a
+    `RetryEvent` (method, label, wait, attempt, attempts, reason, status,
+    error).
+  - `on_give_up(event)`: replaces the warning for a `Retry-After` longer
+    than `max_retry_after`; it gets a `GiveUpEvent` (label, header,
+    seconds, `max_retry_after`).
+- `RetryEvent` and `GiveUpEvent`, frozen dataclasses exported from
+  `wrapkit.http`.
+- `BaseClient` / `AsyncBaseClient` hooks:
+  - `_retry_policy`: the `RetryPolicy` of the instance, built after the key
+    is resolved, so it can use attributes the subclass set before calling
+    `super().__init__`. The `max_retries` and `retries="session"` options
+    still apply to what it returns.
+  - `_retry_answer`, `_on_answer`, `_on_retry` and `_on_give_up`, passed to
+    the retry functions by `_send`. The defaults retry nothing more, do
+    nothing, and log the same two warnings as 0.7.
+  - `_no_attempts(label)`: the error to raise, without sending anything,
+    when the policy has a negative `max_retries`. By default it returns
+    `None` and the request is sent once, as before.
+  - `_user_agent`: the User-Agent string, stored as `self.user_agent`.
+  - `_attempt_guard`: the context manager `_send` holds around each
+    attempt's send; a no-op `contextlib.nullcontext()` by default.
+  - `_transport_error(exc, label)`: the error `_send` raises, `from None`,
+    for a transport failure. By default the same masked copy as 0.7; a
+    wrapper can return its own error, building the message with `_mask`.
+  - `_key_header_for(path_or_url)`: the header that carries the key on a
+    route (`key_header` by default; `None` sends no key), for APIs that
+    want the key on some routes only, or under different names.
+- `BaseClient` / `AsyncBaseClient` helpers: `_mask(text)` masks the key and
+  every registered secret in any text; `_register_secret(value)` adds a
+  second credential (a client ID, say) to what logs and errors mask.
+- `announce_each_attempt` client setting: log the request line before every
+  attempt, retries included, instead of once per `_send`.
+- `_send` options `retry_policy` (a policy for one request, with the
+  `max_retries` and `retries` options applied), `timeout` (a timeout for
+  one request, such as a long download: seconds, or a `(connect, read)`
+  pair) and `allow_redirects` (`allow_redirects` for requests,
+  `follow_redirects` for httpx).
+- A `connect_timeout` option, its class default `default_connect_timeout`
+  and `self.connect_timeout`, all `None` by default. When set, `BaseClient`
+  sends `(connect_timeout, timeout)` to requests and `AsyncBaseClient`
+  sends `httpx.Timeout(timeout, connect=connect_timeout)`, and `repr`
+  shows it. `timeout`, `default_timeout` and `self.timeout` keep their 0.7
+  type, `float`.
+- A `session` setter on both clients. The client never closes a session it
+  was given or that was assigned. `BaseClient` closes a session it created
+  when it is replaced; `AsyncBaseClient` raises `RuntimeError` rather than
+  drop an `httpx` client it created that is still open (await `aclose()`
+  first).
+- `_policy`, `_throttle` and `_cache` are documented as stable for
+  subclasses to read (never to assign), so a wrapper can offer its own
+  read-only `retry`, `throttle` or `cache` properties.
+
+### Changed
+
+- `rate_limit` is an instance attribute with a class default rather than a
+  `ClassVar`, so a subclass can set `self.rate_limit` before calling
+  `super().__init__`. Setting it on the class works as before.
+- `RetryPolicy` rejects a `growth` below 1 and a negative `backoff` with
+  `ValueError`.
+
 ## [0.7.0] - 2026-12-16
 
 Moving three wrappers onto `BaseClient` (a JSON-RPC client with no key, a POST
