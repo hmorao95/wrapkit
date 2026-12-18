@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import json
 import logging
 import math
 import threading
 import time
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast, override
 
 import httpx
@@ -23,6 +25,7 @@ from wrapkit.cache import DEFAULT_CACHE_DIR, DiskCache
 from wrapkit.log import package_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 KEY = "sekret-key-123456"
@@ -2359,3 +2362,345 @@ def test_timeout_for_one_request() -> None:
         (2.0, 600.0),
         (1.0, 900.0),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# 0.9: rate limits per endpoint
+# --------------------------------------------------------------------------- #
+
+FILES = "https://files.example.org"
+PER_2_MIN = http.RateLimit(per_minute=2, source="https://api.example.org/limits")
+
+
+class Mapped(Example):
+    """Declares limits for a path, a host, a longer URL and a named call."""
+
+    rate_limit = http.RateLimit(requests_per_second=2.0)
+    rate_limits: ClassVar[Mapping[str, http.RateLimit | http.EndpointLimit]] = {
+        "price": PER_2_MIN,
+        FILES: http.RateLimit(requests_per_second=1.0),
+        f"{FILES}/bulk/Special/": http.RateLimit(per_minute=1),
+        "datasets/ABC": http.EndpointLimit(http.RateLimit(per_minute=6), within=True),
+        "cube": http.EndpointLimit(
+            http.RateLimit(requests_per_second=0.5), key="cubes", match=False
+        ),
+    }
+
+
+class AsyncMapped(AsyncExample):
+    """The async twin of :class:`Mapped`."""
+
+    rate_limit = Mapped.rate_limit
+    rate_limits = Mapped.rate_limits
+
+
+def _entry(client: wk.BaseClient | wk.AsyncBaseClient, path: str) -> str | None:
+    """
+    Name the ``rate_limits`` entry a request waits on.
+
+    Args:
+        client (wk.BaseClient | wk.AsyncBaseClient): The client.
+        path (str): The request's path or URL.
+
+    Returns:
+        str | None: The entry's name, or ``None`` for the default throttle.
+    """
+    chosen = client._throttle_for(path)
+    if chosen is client._throttle:
+        return None
+    names = [n for n, t in client._endpoint_throttles.items() if t is chosen]
+    assert len(names) == 1
+    return names[0]
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_longest_prefix_at_a_boundary(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient],
+) -> None:
+    """The longest entry ending at a boundary wins, in any case, query ignored."""
+    client = cls()
+    special = f"{FILES}/bulk/Special/"
+    expected = {
+        "price": "price",
+        "/price/": "price",
+        "price/v2": "price",
+        "PRICE?series=1": "price",
+        "price#top": "price",
+        "https://API.example.org/v1/Price": "price",
+        "prices": None,
+        "pricey/price": None,
+        "https://api.example.org/v2/price": None,
+        f"{FILES}/a.csv": FILES,
+        "https://FILES.example.org": FILES,
+        f"{FILES}/bulk/special": special,
+        f"{FILES}/BULK/special/2024.zip?x=1": special,
+        f"{FILES}/bulk/specials": FILES,
+        "https://files.example.org.evil/x": None,
+        "datasets/abc/stream": "datasets/ABC",
+        "datasets/abcd": None,
+        "cube": None,  # chosen by name only
+        "series": None,
+    }
+    assert {path: _entry(client, path) for path in expected} == expected
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_keys(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
+    """Keys come from the stem and path, the host, host and path, or the entry."""
+    client = cls()
+    keys = {name: spec.key for name, spec in client._endpoints.items()}
+    assert keys == {
+        "price": "api.example.org/price",
+        FILES: "files.example.org",
+        f"{FILES}/bulk/Special/": "files.example.org/bulk/special",
+        "datasets/ABC": "api.example.org/datasets/abc",
+        "cube": "cubes",
+    }
+    for name, key in keys.items():
+        assert client._endpoint_throttle(name)._state is http._SHARED[str(key)]
+    # Two clients of one class draw on one budget per entry.
+    assert cls()._throttle_for("price")._state is client._throttle_for("price")._state
+
+
+class TieredMap(Tiered):
+    """Has a key-dependent throttle key and a key-dependent table."""
+
+    def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
+        """
+        Allow more to callers with a key.
+
+        Returns:
+            Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
+        """
+        return {"price": http.RateLimit(per_minute=30 if self._api_key else 2)}
+
+
+def test_rate_limits_follow_the_key() -> None:
+    """A table may depend on the key; the key-dependent stem carries over."""
+    keyed = TieredMap(api_key=KEY)._throttle_for("price")
+    anonymous = TieredMap()._throttle_for("price")
+    assert (keyed.interval, anonymous.interval) == (2.0, 30.0)
+    assert keyed._state is http._SHARED["tiered-key/price"]
+    assert anonymous._state is http._SHARED["tiered-anon/price"]
+
+
+class Routed09(Example):
+    """Reads its table from an attribute set before ``super().__init__``."""
+
+    def __init__(self, route: str, **options: Unpack[wk.ClientOptions]) -> None:
+        """
+        Keep the route, then set the client up.
+
+        Args:
+            route (str): The path with a limit of its own.
+            **options (Unpack[wk.ClientOptions]): As for the base class.
+        """
+        self.route = route
+        super().__init__(**options)
+
+    def _rate_limits(self) -> Mapping[str, http.RateLimit | http.EndpointLimit]:
+        """
+        Limit the route given to the constructor.
+
+        Returns:
+            Mapping[str, http.RateLimit | http.EndpointLimit]: The table.
+        """
+        return {self.route: PER_2_MIN}
+
+
+def test_rate_limits_hook_sees_the_instance() -> None:
+    """_rate_limits runs after attributes set before super().__init__."""
+    client = Routed09("reports")
+    assert _entry(client, "reports/1") == "reports"
+    assert _entry(client, "price") is None
+
+
+def test_rate_limits_without_a_throttle_key() -> None:
+    """Without a base URL or throttle key a path entry keeps a private budget."""
+
+    class Bare(Example):
+        """Has no base URL."""
+
+        default_base_url = ""
+        rate_limits = MappingProxyType({"data": PER_2_MIN})
+
+    client = Bare()
+    assert client._endpoints["data"].key is None
+    assert _entry(client, "data/1") == "data"
+    assert _entry(client, "/data") == "data"
+    assert client._throttle_for("data")._state not in http._SHARED.values()
+
+
+def test_rate_limits_conflicting_keys() -> None:
+    """Two entries of one key must state one limit; the source may differ."""
+
+    class Clash(Example):
+        """Gives two entries one key and two limits."""
+
+        rate_limits = MappingProxyType(
+            {
+                "a": http.EndpointLimit(PER_2_MIN, key="shared"),
+                "b": http.EndpointLimit(http.RateLimit(per_minute=3), key="shared"),
+            }
+        )
+
+    with pytest.raises(ValueError, match="'a' and 'b' share the throttle key 'shared'"):
+        Clash()
+
+    class Agree(Example):
+        """Gives two entries one key and one limit, from two sources."""
+
+        rate_limits = MappingProxyType(
+            {
+                "a": http.EndpointLimit(PER_2_MIN, key="shared"),
+                "b": http.EndpointLimit(
+                    dataclasses.replace(PER_2_MIN, source="elsewhere"), key="shared"
+                ),
+            }
+        )
+
+    client = Agree()
+    assert client._throttle_for("a")._state is client._throttle_for("b")._state
+
+
+def test_rate_limits_clamp_the_callers_rate() -> None:
+    """A slower caller's rate applies to an entry; a faster one gives way."""
+    assert Mapped()._throttle_for("price").interval == 30.0
+    assert Mapped(requests_per_second=1.0)._throttle_for("price").interval == 30.0
+    slow = Mapped(requests_per_second=0.01)
+    assert slow._throttle.interval == 100.0
+    assert slow._throttle_for("price").interval == 100.0
+    assert Mapped(requests_per_second=2.0)._throttle_for(FILES).interval == 1.0
+    with pytest.raises(http.RateLimitError):
+        Mapped(requests_per_second=4.0)  # still checked against the default
+    with pytest.raises(http.RateLimitError):
+        AsyncMapped(requests_per_second=4.0)
+
+    class Slow(Mapped):
+        """Has a default rate slower than every limit."""
+
+        default_rate = 0.001
+
+    assert Slow()._throttle_for("price").interval == 1000.0
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_build_lazily_once(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient],
+) -> None:
+    """Nothing is built at construction; each entry is built once, on first use."""
+    client = cls()
+    assert client._endpoint_throttles == {}
+    assert set(http._SHARED) == {"api.example.org"}
+    first = client._throttle_for("price")
+    assert client._throttle_for("price/2") is first
+    assert client._endpoint_throttle("price") is first
+    assert isinstance(first, http.AsyncThrottle) is (cls is AsyncMapped)
+    assert list(client._endpoint_throttles) == ["price"]
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_rate_limits_within(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
+    """A within entry chains on the default throttle, even a prebuilt one."""
+    client = cls()
+    assert client._throttle_for("datasets/ABC").within is client._throttle
+    assert client._throttle_for("price").within is None
+    own = http.AsyncThrottle(None)
+    prebuilt = cls(throttle=own)
+    assert prebuilt._throttle is own
+    assert prebuilt._throttle_for("datasets/ABC").within is own
+    assert prebuilt._throttle_for("price").interval == 30.0
+
+
+def test_send_with_a_named_entry(fresh: list[float]) -> None:
+    """_send(throttle="name") waits on that entry; an unknown name raises."""
+    session = _session(_resp(), _resp(), _resp())
+    client = Mapped(session=session)
+    client._send("GET", "query", throttle="cube")
+    client._send("GET", "query", throttle="cube")
+    assert len(fresh) == 1
+    assert fresh[0] == pytest.approx(2.0, abs=0.1)
+    assert list(client._endpoint_throttles) == ["cube"]
+    with pytest.raises(KeyError, match=r"named 'cubes'; the entries are: 'price'"):
+        client._send("GET", "query", throttle="cubes")
+    assert len(session.calls) == 2
+    own = _CountingThrottle()
+    client._send("GET", "price", throttle=own)  # an instance still wins
+    assert own.turns == 1
+    assert list(client._endpoint_throttles) == ["cube"]
+
+
+def test_async_send_with_a_named_entry(fresh: list[float]) -> None:
+    """The async _send takes an entry's name too."""
+    transport, seen = _transport(httpx.Response(200), httpx.Response(200))
+    client = AsyncMapped(session=transport)
+
+    async def _run() -> None:
+        await client._send("GET", "query", throttle="cube")
+        await client._send("GET", "datasets/ABC/1")
+        with pytest.raises(KeyError, match="No rate_limits entry named 'nope'"):
+            await client._send("GET", "query", throttle="nope")
+
+    asyncio.run(_run())
+    assert len(seen) == 2
+    assert sorted(client._endpoint_throttles) == ["cube", "datasets/ABC"]
+    assert client._throttle._state.last is not None  # the within entry's outer
+    assert fresh == []
+
+
+def test_no_entries_keep_0_8_behaviour() -> None:
+    """Without entries nothing new is built, keyed or called."""
+
+    class Counted(Example):
+        """Counts the calls of _throttle_key."""
+
+        calls = 0
+
+        def _throttle_key(self) -> str | None:
+            """
+            Count the call.
+
+            Returns:
+                str | None: The default key.
+            """
+            type(self).calls += 1
+            return super()._throttle_key()
+
+    session = _session(_resp())
+    client = Counted(session=session)
+    assert Counted.calls == 1
+    assert isinstance(Example.rate_limits, MappingProxyType)
+    assert not Example.rate_limits
+    assert client._throttle_for("https://files.example.org/x") is client._throttle
+    client._send("GET", "price")
+    assert client._endpoint_throttles == {}
+    assert set(http._SHARED) == {"api.example.org"}
+    with pytest.raises(KeyError, match="the entries are: none"):
+        client._endpoint_throttle("price")
+
+
+class Normalised(Mapped):
+    """Normalises paths before using the declared entries."""
+
+    def _throttle_for(self, path_or_url: str) -> http.Throttle:
+        """
+        Treat a ``v2/`` path as its v1 twin.
+
+        Args:
+            path_or_url (str): The request's path.
+
+        Returns:
+            http.Throttle: The entry's throttle, else the default one.
+        """
+        bucket = path_or_url.strip("/").removeprefix("v2/")
+        if bucket in self._endpoints:
+            return self._endpoint_throttle(bucket)
+        return self._throttle
+
+
+def test_endpoint_throttle_from_an_overridden_throttle_for() -> None:
+    """A subclass that overrides _throttle_for still gets the declared entries."""
+    client = Normalised()
+    assert client._throttle_for("v2/price") is client._throttle_for("price")
+    assert client._throttle_for("v2/price").interval == 30.0
+    assert client._throttle_for("v2/other") is client._throttle

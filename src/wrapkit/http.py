@@ -31,6 +31,11 @@ out in its own words (``on_give_up``, which receives a :class:`GiveUpEvent`).
 Sessions that retry inside urllib3 (an ``HTTPAdapter`` with a ``Retry``) get
 the same rules from :class:`ThrottledRetry`, which also makes every retry wait
 on a :class:`Throttle`; :func:`adapter_session` builds such a session.
+
+A :class:`Throttle` keeps requests within a :class:`RateLimit`, sharing its
+budget with every throttle of the same key; one built ``within`` another also
+counts against the outer budget (an endpoint inside an API's). The client
+classes declare such limits per endpoint with :class:`EndpointLimit`.
 """
 
 from __future__ import annotations
@@ -70,6 +75,7 @@ __all__ = [
     "ASYNC_RETRY_ERRORS",
     "RETRY_ERRORS",
     "AsyncThrottle",
+    "EndpointLimit",
     "GiveUpEvent",
     "QuotaExhausted",
     "RateLimit",
@@ -443,6 +449,40 @@ class RateLimit:
         return f"{text} ({self.source})" if self.source else text
 
 
+@dataclass(frozen=True)
+class EndpointLimit:
+    """
+    The limit of one endpoint, declared in a client's ``rate_limits``.
+
+    :class:`~wrapkit.client.BaseClient` and
+    :class:`~wrapkit.client.AsyncBaseClient` build a :class:`Throttle` for
+    each entry of their ``rate_limits`` table, on first use, and pick it by
+    the request's URL (or by name, ``_send(throttle="name")``). A bare
+    :class:`RateLimit` in the table means ``EndpointLimit(limit)``.
+
+    Attributes:
+        limit (RateLimit): The endpoint's published limit.
+        key (str | None): The throttle key its budget is shared under.
+            ``None`` derives one from the entry's name: the client's throttle
+            key and the path for a path below the base URL
+            (``"api.example.org/datasets/abc"``), the host for a scheme and
+            host (``"files.example.org"``), the host and the path for a
+            longer URL. Two entries with one key are one budget, so they
+            must state the same limit.
+        within (bool): Requests to the endpoint also count against the
+            client's default throttle: they wait on the endpoint's budget
+            first, then on the client's.
+        match (bool): Chosen by the request's URL. ``False``: never chosen
+            by URL, only by name (``_send(throttle="name")``), so the name
+            may be any word (a JSON-RPC method's, say).
+    """
+
+    limit: RateLimit
+    key: str | None = None
+    within: bool = False
+    match: bool = True
+
+
 class _SharedState:
     """Request history shared by every throttle with the same key."""
 
@@ -597,6 +637,10 @@ class Throttle:
     ``None`` or ``0`` means "as fast as the limit allows", and asking for more
     raises :class:`RateLimitError`. Throttles built with the same ``key`` share
     one request history in this process, across instances and threads.
+
+    A throttle built ``within`` another (an endpoint's budget inside the
+    API's) waits on its own budget first, then on the outer one, so the outer
+    slot is taken closest to the send.
     """
 
     def __init__(
@@ -607,6 +651,7 @@ class Throttle:
         limit: RateLimit | None = None,
         key: str | None = None,
         ledger_dir: Path | None = None,
+        within: Throttle | None = None,
     ) -> None:
         """
         Set the rate.
@@ -619,6 +664,8 @@ class Throttle:
             key (str | None): Shares the request history (and the daily
                 ledger) with every throttle of the same key.
             ledger_dir (Path | None): Where daily ledgers are kept.
+            within (Throttle | None): An outer throttle every request also
+                waits on, after this one.
 
         Raises:
             RateLimitError: If ``requests_per_second`` is faster than
@@ -634,6 +681,7 @@ class Throttle:
         self.limit = limit
         self.interval = max(asked, limit.interval if limit else 0.0)
         self.logger = logger
+        self.within = within
         self._state = _shared_state(key)
         self._ledger = (
             self._shared_ledger(limit.per_day, _ledger_path(key, ledger_dir))
@@ -691,23 +739,44 @@ class Throttle:
             self._ledger.record()
         self._state.last = time.monotonic()
 
+    def _check_quota(self) -> None:
+        """
+        Raise when this throttle's daily quota, or an outer one's, is used up.
+
+        Records nothing. An inner throttle calls it on its ``within`` before
+        taking its own slot, so a used-up outer quota costs no inner slot.
+
+        Raises:
+            QuotaExhausted: If a daily quota on the chain is used up.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by the ledger
+        if self._ledger is not None:
+            with self._state.lock:
+                self._ledger.check()
+        if self.within is not None:
+            self.within._check_quota()  # ruff: ignore[private-member-access] - another Throttle
+
     def wait(self) -> None:
         """
         Sleep just enough to respect the rate, then record the request.
 
         When a daily quota is used up, :class:`QuotaExhausted` propagates from
-        the ledger and nothing is recorded or sent.
+        the ledger and nothing is recorded or sent. With ``within``, the outer
+        throttle is waited on after this one; a used-up quota of this
+        throttle takes no outer slot or daily count.
         """
-        if not self.interval and self._ledger is None:
-            return
-        with self._state.lock:
-            if self._ledger is not None:
-                self._ledger.check()
-            wait = self._shortfall()
-            if wait > 0:
-                self._log(wait)
-                time.sleep(wait)
-            self._admit()
+        if self.within is not None:
+            self.within._check_quota()  # ruff: ignore[private-member-access] - another Throttle
+        if self.interval or self._ledger is not None:
+            with self._state.lock:
+                if self._ledger is not None:
+                    self._ledger.check()
+                wait = self._shortfall()
+                if wait > 0:
+                    self._log(wait)
+                    time.sleep(wait)
+                self._admit()
+        if self.within is not None:
+            self.within.wait()
 
 
 class AsyncThrottle(Throttle):
@@ -727,6 +796,7 @@ class AsyncThrottle(Throttle):
         limit: RateLimit | None = None,
         key: str | None = None,
         ledger_dir: Path | None = None,
+        within: AsyncThrottle | None = None,
     ) -> None:
         """
         Set the rate.
@@ -738,9 +808,16 @@ class AsyncThrottle(Throttle):
             key (str | None): Shares the request history with every throttle
                 of the same key.
             ledger_dir (Path | None): Where daily ledgers are kept.
+            within (AsyncThrottle | None): An outer throttle every request
+                also waits on, after this one.
         """
         super().__init__(
-            requests_per_second, logger, limit=limit, key=key, ledger_dir=ledger_dir
+            requests_per_second,
+            logger,
+            limit=limit,
+            key=key,
+            ledger_dir=ledger_dir,
+            within=within,
         )
 
     async def await_turn(self) -> None:
@@ -748,20 +825,25 @@ class AsyncThrottle(Throttle):
         Sleep just enough to respect the rate; concurrent callers queue up.
 
         When a daily quota is used up, :class:`QuotaExhausted` propagates from
-        the ledger and nothing is recorded or sent.
+        the ledger and nothing is recorded or sent. With ``within``, the outer
+        throttle is waited on after this one, as in :meth:`Throttle.wait`.
         """
-        if not self.interval and self._ledger is None:
-            return
-        # The key's lock for this loop: every AsyncThrottle of the key queues
-        # on it. A lock that once had a waiter belongs to that loop for good.
-        async with self._state.async_lock(asyncio.get_running_loop()):
-            if self._ledger is not None:
-                self._ledger.check()
-            wait = self._shortfall()
-            if wait > 0:
-                self._log(wait)
-                await asyncio.sleep(wait)
-            self._admit()
+        if self.within is not None:
+            self.within._check_quota()  # ruff: ignore[private-member-access] - another Throttle
+        if self.interval or self._ledger is not None:
+            # The key's lock for this loop: every AsyncThrottle of the key
+            # queues on it. A lock that once had a waiter belongs to that loop
+            # for good.
+            async with self._state.async_lock(asyncio.get_running_loop()):
+                if self._ledger is not None:
+                    self._ledger.check()
+                wait = self._shortfall()
+                if wait > 0:
+                    self._log(wait)
+                    await asyncio.sleep(wait)
+                self._admit()
+        if self.within is not None:
+            await cast("AsyncThrottle", self.within).await_turn()
 
 
 @dataclass(frozen=True)
