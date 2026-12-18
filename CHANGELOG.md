@@ -6,6 +6,250 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Wrappers that still kept their own retry loops, throttle tables or urllib3
+setup can now declare them: a urllib3 adapter mode for `BaseClient`, rate limits
+per endpoint, a separate budget for retries a client asks for after reading an
+answer, and small hooks for the answer line, the key's name in `repr` and
+transport retries. Shared CI and docs workflows and a layout checker
+(`python -m wrapkit.layout`) keep the wrappers' repositories alike. With default
+settings a 0.8 subclass behaves as before, except where "Changed" says so.
+
+### Added
+
+- Two reusable GitHub Actions workflows in the repository (not the
+  package) for the wrappers to call, pinned to a commit
+  (`uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.9.0`),
+  so their steps and the Actions they pin are kept, and updated, in one
+  place. A private repository may call them. See "Shared workflows" in the
+  README.
+  - `wrapper-ci.yml`: the wrappers' quality gate (`uv sync --locked`, ruff
+    check, ruff format, codespell, deptry, interrogate, mypy, ty, pytest),
+    each check its own step, with `contents: read` and no secrets. Inputs:
+    `python-versions` (a JSON list, default `'["3.12"]'`; one job per
+    version with `UV_PYTHON` set to it), `codespell-paths` (default
+    `"src tests docs README.md CHANGELOG.md"`; paths that don't exist are
+    left out), `ty` and `interrogate` (default `true`), `layout-check`
+    (default `false`; runs `python -m wrapkit.layout check`) and `extras`
+    (default `false`; adds `--all-extras`).
+  - `wrapper-docs.yml`: builds the Sphinx site with `-W --keep-going`;
+    with `deploy` (default `false`) a push to the default branch of a
+    public repository also publishes it to GitHub Pages, from a separate
+    job that alone has the `pages` and `id-token` permissions.
+    `python-version` (default `"3.12"`) picks the interpreter. It never
+    switches Pages on.
+- A `retries="adapter"` mode on `BaseClient`, for wrappers whose session
+  retries inside urllib3 and which used to mount that retry by hand. As with
+  `"session"`, `_send` sends each request once; in addition the constructor
+  mounts a throttled urllib3 retry on `https://` and `http://` of a session
+  it creates. A session passed in, or assigned later, is left as it is unless
+  `caller_session = "gate"`. `AsyncBaseClient` raises `ValueError` for
+  `"adapter"`. Settings, all inert in the other modes:
+  - `adapter_retry_args`: urllib3 `Retry` keyword arguments; the retry then
+    follows urllib3's own rules (no wait before the first retry, then
+    `backoff_factor * 2 ** (n - 1)`; `Retry-After` in whole seconds or as an
+    HTTP date on any retried answer; `RetryError` when retries run out). The
+    `max_retries` option replaces their `total`. `None` (the default) builds
+    the retry from the retry policy instead, with `retry_methods` (default
+    urllib3's idempotent methods) and `adapter_raise_on_status` (default
+    `False`).
+  - `retry_class` (default `ThrottledRetry`), `refused_statuses` (statuses
+    never retried, even with a `Retry-After`), `throttle_redirects` (wait on
+    the throttle before following a redirect).
+  - `caller_session`: `"leave"` (default) or `"gate"`, which runs
+    `gate_session` on a session passed in or assigned.
+  - Hook `_adapter_throttle()`: the throttle urllib3's retries wait on;
+    `self._throttle` by default. It does not call `_throttle_for`, which
+    wrappers override to return an attribute they set after
+    `super().__init__`.
+- `session_headers` client setting (`BaseClient` and `AsyncBaseClient`):
+  headers set on a session the client creates, such as
+  `Accept: application/json`, in any retry mode.
+- `wrapkit.http.ThrottledRetry`:
+  - `refused` keyword and attribute: statuses never retried, checked before
+    anything else in `is_retry` and carried by `new()`.
+  - `from_args(throttle, /, *, refused=frozenset(), **retry_kwargs)`: urllib3's
+    own rules from `Retry` arguments, plus the throttle.
+  - `from_policy` gains `raise_on_status` (default `False`) and `refused`.
+  - Its docstring now says what a retry built without a policy does: it
+    follows urllib3's rules, waits on the throttle, and raises a failed
+    certificate check at once (it is not quite a plain `Retry`).
+- `wrapkit.http.RedirectGate(throttle)`: a `requests` response hook that waits
+  on the throttle before a redirect is followed.
+- `wrapkit.http.gate_session(session, throttle, *, refused, retry_class,
+  throttle_redirects=True)`: make the urllib3 retries of a session someone
+  else built wait on a throttle, keeping their settings and counts, and
+  replace any earlier `RedirectGate` with a new one.
+- `wrapkit.http.adapter_session` gains `retry_args`, `headers`, `refused`,
+  `raise_on_status` and `throttle_redirects`, so a wrapper's public
+  `build_session()` is one call.
+- `wrapkit.testing`:
+  - `wrapkit_sleeps` also records the waits of urllib3's `Retry` (and so of
+    `ThrottledRetry`) on its fake clock, and urllib3 reads an HTTP-date
+    `Retry-After` against that clock, so an adapter-mode test asserts exact
+    waits. What it records for the other paths is unchanged.
+  - `wrapkit_http_server` fixture: a `ScriptedServer` on `127.0.0.1` (a free
+    port) that answers any method from a script queued with
+    `reply(status, body=b"", headers=None)`, repeating the last answer, and
+    records each request as a `ReceivedRequest` (method, path, query,
+    headers, body) in `requests`. It is shut down after the test.
+- Rate limits declared per endpoint, for APIs that publish different limits
+  for different hosts, paths or named calls:
+  - `wrapkit.http.EndpointLimit(limit, key=None, within=False, match=True)`,
+    a frozen dataclass: one endpoint's `RateLimit`, the throttle key its
+    budget is shared under (derived from its name when `None`), whether its
+    requests also count against the client's default throttle (`within`),
+    and whether it is chosen by URL (`match=False`: by name only).
+  - `rate_limits` client setting (empty by default): a mapping from an
+    absolute URL prefix (`"https://files.example.org/"`), a path below the
+    base URL (`"datasets/abc"`) or, with `match=False`, any name, to a
+    `RateLimit` or an `EndpointLimit`. The default `_throttle_for` picks the
+    longest entry that is a prefix of the request's URL ending at a boundary
+    (end, `/`, `?` or `#`), case-insensitively, without the query; requests
+    matching no entry wait on the default throttle as before. A path entry's
+    key is `<throttle key>/<path>`, a host entry's the host, a longer URL's
+    the host and path; two entries of one key must state one limit
+    (`ValueError` at construction). Each entry's throttle is built on first
+    use and kept for the client's life; the caller's `requests_per_second`
+    still has to respect the default limit, and applies to an entry only
+    when it is slower than the entry's limit. With `retries="session"` the
+    urllib3 retries wait on the adapter's one throttle, so entries pace
+    first attempts only.
+  - `_rate_limits()` client hook (returns `rate_limits`), called once at
+    construction after the key is resolved, for tables that depend on the
+    key or on the instance.
+  - `_send(throttle="name")` waits on the named entry's throttle (how
+    `match=False` entries are used); an unknown name raises `KeyError`
+    listing the entries. A `Throttle` instance still wins over everything.
+  - `_endpoint_throttle(name)` client helper: an entry's throttle, for a
+    subclass that overrides `_throttle_for` (to normalise paths, say) and
+    still wants the declared entries.
+- `Throttle` and `AsyncThrottle` take `within=`, an outer throttle every
+  request also waits on, after its own: the outer slot is taken closest to
+  the send, a used-up inner quota takes no outer slot or daily count, and a
+  used-up outer quota is raised before the inner one counts a request.
+- `wrapkit.http.AnswerRetry(wait, restart=False)`, a frozen dataclass that
+  `retry_answer` (and the client hook `_retry_answer`) may return instead of
+  a number of seconds. `AnswerRetry(s)` means what `s` does; with
+  `restart=True` the request carries on after the wait as if it were sent
+  anew: the attempt number given to the callbacks, the backoff and the
+  "attempt n/N" count are back at 1, and the whole of `max_retries` is left
+  for status and transport retries. The retries `retry_answer` asks for are
+  still counted over the whole request, so a request cannot start over
+  without end.
+- `RetryPolicy.answer_retries` (default `None`): a budget of its own for
+  the retries `retry_answer` asks for. They then no longer use up
+  `max_retries` (nor move its backoff or numbering on), and once the budget
+  is used `retry_answer` is no longer asked: the answer goes through the
+  status rules, then `_check`. `None` keeps the shared budget.
+- `RetryEvent.kind` (`"status"`, `"transport"` or `"answer"`, defaulted,
+  left out of `==`) and the type alias `wrapkit.http.RetryKind`. A retry
+  counted in `answer_retries` is numbered in that budget
+  (`attempt`/`attempts`).
+- `announce_each_attempt` also takes a frozenset of retry kinds, such as
+  `frozenset({"answer"})`: the request line is logged once before the
+  first attempt and again, after the throttle wait, only before retries of
+  those kinds. `True` and `False` mean what they did.
+- `RetryPolicy.transport_exclude` (default `()`): transport errors never
+  retried, checked before `transport_errors`, for a subclass of a type that
+  is retried (`requests.exceptions.SSLError` under
+  `requests.ConnectionError`, say).
+- Keyword arguments of `request_with_retries`, `get_with_retries`,
+  `arequest_with_retries` and `aget_with_retries`, `None` by default:
+  - `describe_answer(resp, label, seconds)`: the text of the DEBUG line
+    logged for each answer instead of `HTTP <status> for <label> in
+    <seconds>s` (same logger, same level); `None` from it logs no line.
+  - `retry_error(exc, attempt)`: asked once the policy's types would retry a
+    transport error and a retry is left; `False` raises the error at once.
+- `GiveUpEvent.last` (default `False`): `on_give_up` is now also called for
+  a `Retry-After` above `max_retry_after` on the last attempt, with
+  `last=True`, so a client that words that error need not recompute
+  `gives_up()` in `_check`. The default warning is not logged for it, so
+  the log output is unchanged.
+- `BaseClient` / `AsyncBaseClient` hooks:
+  - `_describe_answer(resp, label, seconds)`, passed to the retry functions
+    by `_send`; the default returns the same text as before.
+  - `_retry_error(exc, attempt)`, passed by `_send`; `True` by default.
+- `BaseClient` / `AsyncBaseClient` settings, all off by default:
+  - `chain_transport_cause`: `_send` raises a transport error (or what
+    `_transport_error` returns) from a chain of `wrapkit.client.TransportCause`
+    objects, masked copies of the original's causes (urllib3's
+    `MaxRetryError`, then its `NewConnectionError`, say, at most five deep),
+    instead of `from None`. Each holds only the class name and the message
+    with the secrets masked, no reference to the original error, its
+    traceback, request or answer.
+  - `key_repr_name` (default `"api_key"`): the name of the key's
+    `set`/`unset` field in `repr`, for a wrapper whose public parameter is
+    named otherwise (`token`, say).
+  - `session_user_agent`: put the client's User-Agent in the headers of a
+    session the client creates (the `httpx` client's default headers for
+    `AsyncBaseClient`), so code that uses `session` directly sends it too.
+    A caller's session is never changed.
+  - `live_retry_policy`: `_send` builds the retry rules with `_retry_policy`
+    for each request (the `max_retries` and `retries` options applied), so
+    a wrapper whose `max_retries` or `backoff` attributes can be changed
+    after construction need not pass `retry_policy=self._retry_policy()` to
+    every `_send`. A `retry_policy` given to `_send` still wins; `_policy`
+    keeps the rules built at construction.
+- `wrapkit.layout`, a checker for the layout the wrappers share, run as
+  `python -m wrapkit.layout check [PATH]`. It reads the files `git ls-files`
+  lists (`--no-git` walks the tree instead), uses the standard library only
+  and never imports the checked package. Its rules (`RULES`, listed with
+  `--list-rules` and on the docs' layout page) cover the files every
+  repository has, the package modules, the README layout section and its file
+  tree, the wrapkit range in `pyproject.toml`, `uv.lock` and the docs, the
+  versions in `pyproject.toml`, `__version__`, `CITATION.cff` and the
+  CHANGELOG, CHANGELOG headings and compare links, README badges against
+  `STANDARD_BADGES`, the client's `:exclude-members:` line, pyproject
+  settings, CI, workflows and pre-commit hooks. Options: `--select` /
+  `--ignore` (rule IDs or group letters), `--strict`, `--release [VERSION]`,
+  `--format text|json|github`, `--explain RULE`. Exit codes: 0 without
+  errors, 1 with errors (or warnings under `--strict`), 2 for a usage or
+  configuration problem. A repository sets `ignore`, `kind = "tool"`,
+  `wrapkit = false`, `pypi = false`, `coverage-floor` and per-path
+  exceptions (each with a `reason`; one that matches nothing is reported) in
+  `[tool.wrapkit.layout]`. `check()` runs it from Python.
+- `wrapkit.client.SETTINGS_ATTRIBUTES`: the names of the settings attributes
+  of `BaseClient` and `AsyncBaseClient`, in the order of the
+  `:exclude-members:` line the module docstring recommends. The docstring's
+  line is now built from it.
+
+### Changed
+
+- `BaseClient`'s `ValueError` for an unknown `retries` value now lists
+  `'adapter'` among the accepted values, since it is one; the type is the
+  same and `AsyncBaseClient`'s message is unchanged.
+- `RetryPolicy` accepts a `growth` between 0 and 1, for a backoff that
+  shrinks (`0.5` halves each wait); it still rejects a `growth` of 0 or
+  less, NaN and a negative `backoff`. Some clients' backoff bases are below
+  1, and 0.8 refused them.
+- A `_on_give_up` override (or an `on_give_up` callback) is now also called for
+  a long `Retry-After` on the last attempt, with `event.last` set. One that logs
+  a warning should return early when `event.last` is true to keep its 0.8
+  output; the default handler does. The clients pass `_on_give_up` to the retry
+  functions only when a subclass overrides it, and the functions read a last
+  answer's headers only for such a hook, so test doubles without `headers` work
+  as in 0.8.
+
+### Security
+
+- `_send` raises a transport error after leaving its `except` block, so the
+  original error, whose message can quote the URL and the key, is no longer
+  kept as the raised error's `__context__` (it was hidden from tracebacks by
+  `from None`, but reachable). With `chain_transport_cause` the context is
+  empty too and the cause is the masked chain.
+- A transport error raised by `BaseClient` no longer carries the original
+  request (whose URL, headers or body may hold the key) or the response: its
+  `request` now holds only the method and the masked URL, and its `response` is
+  `None`. `AsyncBaseClient` already kept neither.
+
+### Fixed
+
+- A cache entry that is not an answer as `BaseClient` / `AsyncBaseClient`
+  store one (a JSON object a wrapper wrote in its own format under the same
+  folder and key, or one with fields of the wrong type) is a miss, logged at
+  DEBUG, and the next answer stored replaces it. It used to fail with
+  `KeyError('status')` while the answer was rebuilt.
+
 ## [0.8.0] - 2026-12-18
 
 Some wrappers could not move onto `BaseClient` without changing behaviour

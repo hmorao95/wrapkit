@@ -55,17 +55,11 @@ claim those names.
 without the classes.
 
 A subclass inherits the settings attributes, and Sphinx lists them on its API
-page. To leave them out, add this to the subclass's ``autoclass``::
+page. To leave them out, add this to the subclass's ``autoclass`` (the line
+is built from :data:`SETTINGS_ATTRIBUTES`, which ``python -m wrapkit.layout``
+checks the docs against)::
 
-    :exclude-members: distribution, project_url, default_base_url,
-        default_timeout, rate_limit, default_rate, throttle_key, retry_policy,
-        logger, error_class, key_env, key_params, key_header, key_required,
-        missing_key_message, response_encoding, default_cache_ttl,
-        force_user_agent, announce_each_attempt, default_connect_timeout,
-        rate_limits, session_headers, adapter_retry_args, retry_methods,
-        adapter_raise_on_status, retry_class, refused_statuses,
-        throttle_redirects, caller_session, key_repr_name,
-        chain_transport_cause, session_user_agent, live_retry_policy
+    {exclude_members}
 
 Per-endpoint limits are declared in ``rate_limits``, a table of
 :class:`~wrapkit.http.EndpointLimit` (or bare
@@ -103,6 +97,7 @@ import hashlib
 import io
 import json
 import os
+import textwrap
 from collections.abc import Mapping, Sequence
 from importlib import metadata
 from itertools import pairwise
@@ -139,6 +134,7 @@ if TYPE_CHECKING:
     from wrapkit.http import AnswerRetry, GiveUpEvent, RateLimit, RetryEvent, RetryKind
 
 __all__ = [
+    "SETTINGS_ATTRIBUTES",
     "AsyncBaseClient",
     "AsyncClientOptions",
     "BaseClient",
@@ -155,6 +151,67 @@ type Params = Mapping[str, Any] | Sequence[tuple[str, Any]]
 #: How a client retries: wrapkit's loop, or the session's own (one request),
 #: or (``BaseClient`` only) a throttled urllib3 adapter the client mounts.
 type RetryMode = Literal["wrapkit", "session", "adapter"]
+
+#: The public settings attributes of :class:`BaseClient` and
+#: :class:`AsyncBaseClient`, in the order of the recommended
+#: ``:exclude-members:`` line in this module's docstring.
+SETTINGS_ATTRIBUTES: tuple[str, ...] = (
+    "distribution",
+    "project_url",
+    "default_base_url",
+    "default_timeout",
+    "rate_limit",
+    "default_rate",
+    "throttle_key",
+    "retry_policy",
+    "logger",
+    "error_class",
+    "key_env",
+    "key_params",
+    "key_header",
+    "key_required",
+    "missing_key_message",
+    "response_encoding",
+    "default_cache_ttl",
+    "force_user_agent",
+    "announce_each_attempt",
+    "default_connect_timeout",
+    "rate_limits",
+    "session_headers",
+    "adapter_retry_args",
+    "retry_methods",
+    "adapter_raise_on_status",
+    "retry_class",
+    "refused_statuses",
+    "throttle_redirects",
+    "caller_session",
+    "key_repr_name",
+    "chain_transport_cause",
+    "session_user_agent",
+    "live_retry_policy",
+)
+
+
+def _exclude_members_line() -> str:
+    """
+    Return the recommended ``:exclude-members:`` line, wrapped as in the docs.
+
+    Returns:
+        str: The option and every name of :data:`SETTINGS_ATTRIBUTES`, on
+        lines of at most 79 characters indented for a literal block.
+    """
+    return textwrap.fill(
+        ":exclude-members: " + ", ".join(SETTINGS_ATTRIBUTES),
+        width=79,
+        initial_indent="    ",
+        subsequent_indent="        ",
+        break_long_words=False,
+        break_on_hyphens=False,
+    ).lstrip()
+
+
+if __doc__:  # pragma: no branch - absent only under ``python -OO``
+    __doc__ = __doc__.replace("{exclude_members}", _exclude_members_line())
 
 #: Words that mark an HTML answer as a bot challenge rather than an error page.
 CHALLENGE_MARKERS = (
