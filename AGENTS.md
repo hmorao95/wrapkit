@@ -10,7 +10,7 @@ tidy frames, incremental updates, file output, provenance records and
 snapshots for reproducible data builds, python-fire helpers, SDMX
 parsing, and request building and parsing for the .Stat Suite, OData, CKAN
 and Opendatasoft platforms). The wrappers depend on its PyPI release by minor
-range (`wrapkit>=0.9,<0.10`). The repository is public: it must only hold
+range (`wrapkit>=0.10,<0.11`). The repository is public: it must only hold
 generic code, never a key, token, endpoint secret or anything specific to one
 data source.
 
