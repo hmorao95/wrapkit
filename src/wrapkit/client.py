@@ -23,6 +23,13 @@ through ``_send``, which takes care of:
   causes (:class:`TransportCause`);
 * an optional on-disk cache of answers (of any method), off unless the
   caller passes a ``cache_dir``;
+* a provenance record of every answer (:mod:`wrapkit.provenance`), kept in
+  the client's ``recorder`` and in the process-wide
+  :func:`~wrapkit.provenance.session_recorder`;
+* a snapshot (:mod:`wrapkit.snapshot`, chosen with the ``snapshot`` option
+  or the ``WRAPKIT_SNAPSHOT`` and ``WRAPKIT_SNAPSHOT_DIR`` environment
+  variables) that archives every answer, or replays them all without the
+  network or an API key;
 * turning an error status into the wrapper's own error class (``_check``,
   which a subclass overrides for its API's quirks).
 
@@ -92,6 +99,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import base64  # For storing cached answer bodies as text
 import contextlib  # For the no-op guard held around each attempt
 import dataclasses  # For the frozen records and copies of a retry policy
+import datetime as dt  # For the time of a cache entry written before 0.10
 import functools  # For caching version and redaction-filter lookups
 import hashlib  # For the SHA-256 digests in cache keys
 import io  # For the raw stream of an answer rebuilt from the cache
@@ -145,6 +153,13 @@ from wrapkit.log import (
     loggable,  # For logging request parameters without the key
     package_logger,  # For the default logger of the package
 )
+from wrapkit.provenance import (
+    Recorder,  # For the client's own log of answers
+    retrieval,  # For the provenance record of an answer
+    session_recorder,  # For the process-wide log every client also writes to
+    utc_now,  # For the time an answer arrived
+)
+from wrapkit.snapshot import Snapshot  # For recording and replaying answers
 
 if TYPE_CHECKING:
     import logging  # For the logger type hints
@@ -159,8 +174,14 @@ if TYPE_CHECKING:
         RetryEvent,  # For the retry hook's event type
         RetryKind,  # For the retry kinds a retry is announced for
     )
+    from wrapkit.provenance import (
+        Retrieval,  # For the provenance record type
+        Source,  # For where an answer came from
+    )
+    from wrapkit.snapshot import StoredAnswer  # For an answer replayed from a snapshot
 
 __all__ = [
+    "REPLAY_KEY",
     "SETTINGS_ATTRIBUTES",
     "AsyncBaseClient",
     "AsyncClientOptions",
@@ -174,6 +195,10 @@ __all__ = [
 
 #: Query parameters as a mapping or as (name, value) pairs.
 type Params = Mapping[str, Any] | Sequence[tuple[str, Any]]
+
+#: What ``_require_key`` returns to a client replaying a snapshot without a
+#: key. Replayed requests reach no server, so it is never sent.
+REPLAY_KEY = "wrapkit-replay-no-key"
 
 #: How a client retries: wrapkit's loop, or the session's own (one request),
 #: or (``BaseClient`` only) a throttled urllib3 adapter the client mounts.
@@ -634,6 +659,8 @@ class _CommonOptions(TypedDict, total=False):
     cache_dir: CacheDir
     cache_ttl: float
     retries: RetryMode
+    recorder: Recorder | None
+    snapshot: Snapshot | None
 
 
 class ClientOptions(_CommonOptions, total=False):
@@ -962,6 +989,15 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             self.default_connect_timeout if connect is None else connect
         )
         self._max_retries_option: int | None = options.get("max_retries")
+        # Absent means "from the environment" (WRAPKIT_SNAPSHOT and
+        # WRAPKIT_SNAPSHOT_DIR); None turns snapshots off. Resolved before the
+        # key, because a replaying client needs none.
+        self._snapshot: Snapshot | None = (
+            options["snapshot"] if "snapshot" in options else Snapshot.from_env()
+        )
+        self._recorder: Recorder | None = (
+            options["recorder"] if "recorder" in options else Recorder()
+        )
         self._api_key = self._resolve_key(options.get("api_key"))
         self._redact.register(self._api_key)
         if self.key_required:
@@ -1034,18 +1070,63 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         This method returns the API key, or raises the error class when there is none.
 
+        A client replaying a snapshot needs no key: without one it gets
+        :data:`REPLAY_KEY`, which is never sent anywhere (replayed requests
+        reach no server) and is left out of the snapshot key like any key.
+
         Returns:
             str: The key.
 
         Raises:
             Exception: ``error_class``, with ``missing_key_message``.
         """  # ruff: ignore[docstring-extraneous-exception] - raises the class's own `error_class`
+        if self._api_key is None and self._replaying:
+            return REPLAY_KEY
         if self._api_key is None:
             names = (self.key_env,) if isinstance(self.key_env, str) else self.key_env
             hint = f" or set {' or '.join(names)}" if names else ""
             msg = self.missing_key_message or f"No API key: pass api_key=...{hint}."
             raise self.error_class(msg)
         return self._api_key
+
+    @property
+    def recorder(self) -> Recorder | None:
+        """
+        This property is the log of the answers this client received.
+
+        Every answer that passed ``_check`` (from the network, the cache or a
+        snapshot) is logged here as a :class:`~wrapkit.provenance.Retrieval`,
+        and also in :func:`~wrapkit.provenance.session_recorder`. A streamed
+        answer is logged only when a snapshot records it, because only then
+        is its body read. Set with the ``recorder`` option, which may be
+        shared between clients; ``None`` keeps no client log.
+
+        Returns:
+            Recorder | None: The client's recorder.
+        """
+        return self._recorder
+
+    @property
+    def snapshot(self) -> Snapshot | None:
+        """
+        This property is the snapshot the client records answers to or replays them from.
+
+        Returns:
+            Snapshot | None: The ``snapshot`` option, or the one the
+            ``WRAPKIT_SNAPSHOT`` and ``WRAPKIT_SNAPSHOT_DIR`` environment
+            variables named when the client was built, or ``None``.
+        """
+        return self._snapshot
+
+    @property
+    def _replaying(self) -> bool:
+        """
+        This property tells whether every answer comes from a snapshot.
+
+        Returns:
+            bool: ``True`` when the snapshot is in replay mode.
+        """
+        return self._snapshot is not None and self._snapshot.replaying
 
     def _repr_fields(self) -> dict[str, object]:
         """
@@ -1807,6 +1888,10 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         if self._cache is None or prepared.key is None:
             return None
+        if self._snapshot is not None and self._snapshot.recording:
+            # A recorded snapshot holds answers fetched in this run, with the
+            # time they were fetched, not older cached ones.
+            return None
         hit, payload = self._cache.get(prepared.url, prepared.pairs, key=prepared.key)
         if not hit or not isinstance(payload, dict):
             return None
@@ -1820,15 +1905,38 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             self._announce_prepared(prepared)
         return payload
 
-    def _accept(self, prepared: _Prepared, resp: RespT) -> None:
+    def _accept(
+        self, prepared: _Prepared, resp: RespT, *, streamed: bool = False
+    ) -> None:
         """
-        This method checks an answer from the network, then caches it if it may be.
+        This method archives, checks, records and caches an answer from the network.
+
+        A recording snapshot stores the answer before ``_check``, so a replay
+        meets the same error answers and raises the same errors.
 
         Args:
             prepared (_Prepared): The request.
             resp (RespT): The answer, with ``response_encoding`` set.
+            streamed (bool): The body is still unread (``stream=True``). It is
+                read only to archive it; otherwise such an answer is not
+                recorded.
         """
+        retrieved_at = utc_now()
+        archived = self._snapshot is not None and self._snapshot.recording
+        if archived:
+            url = _without_params(str(resp.url), self.key_params)
+            self._archive(prepared, resp, url, retrieved_at)
         self._check(resp, prepared.name)
+        if archived or not streamed:
+            parts = _answer_parts(resp)
+            if parts is None:
+                # A wrapper's test double may carry a status and nothing
+                # else; it is answered as before, only not recorded.
+                self.logger.debug("Answer for %s not recorded: no body", prepared.name)
+            else:
+                self._record(
+                    prepared, resp.status_code, *parts, "network", retrieved_at
+                )
         if self._cache is None or prepared.key is None or not self._cacheable(resp):
             return
         payload = {
@@ -1837,8 +1945,254 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             "content": base64.b64encode(resp.content).decode("ascii"),
             # The answer's URL can carry the key as a query parameter.
             "url": _without_params(str(resp.url), self.key_params),
+            "retrieved_at": retrieved_at,
         }
         self._cache.put(prepared.url, prepared.pairs, payload, key=prepared.key)
+
+    def _snapshot_key(self, prepared: _Prepared) -> str:
+        """
+        This method returns the key a request is archived under in a snapshot.
+
+        Args:
+            prepared (_Prepared): The request.
+
+        Returns:
+            str: The cache key, from ``_cache_key`` (without the API key), so
+            a request is archived under the name it is cached under.
+        """
+        if prepared.key is not None:
+            return prepared.key
+        return self._cache_key(
+            prepared.verb, prepared.url, prepared.pairs, prepared.body
+        )
+
+    def _archive(
+        self, prepared: _Prepared, resp: RespT, url: str, retrieved_at: str
+    ) -> None:
+        """
+        This method stores an answer in the recording snapshot.
+
+        Args:
+            prepared (_Prepared): The request.
+            resp (RespT): The answer; its body is read.
+            url (str): The answer's URL without the key parameters.
+            retrieved_at (str): When it arrived.
+        """
+        assert self._snapshot is not None  # ruff: ignore[assert] - only called while recording
+        request = self._retrieval(
+            prepared,
+            resp.status_code,
+            resp.headers.items(),
+            resp.content,
+            "network",
+            retrieved_at,
+        )
+        self._snapshot.put(
+            self.distribution,
+            self._snapshot_key(prepared),
+            status=resp.status_code,
+            headers=_kept_headers(resp.headers.items()),
+            url=self._mask(url),
+            content=resp.content,
+            retrieved_at=retrieved_at,
+            request={
+                "method": request.method,
+                "url": request.url,
+                "params": [list(pair) for pair in request.params],
+                "body_sha256": request.body_sha256,
+                "label": self._mask(prepared.name),
+            },
+        )
+
+    def _replayed(self, prepared: _Prepared) -> dict[str, Any] | None:
+        """
+        This method returns the archived answer to a request, when replaying a snapshot.
+
+        Args:
+            prepared (_Prepared): The request.
+
+        Returns:
+            dict[str, Any] | None: The answer in the form the cache stores,
+            or ``None`` when the client is not replaying.
+
+        Raises:
+            SnapshotMiss: If the snapshot holds no answer to the request;
+                nothing is sent.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by Snapshot.require
+        if self._snapshot is None or not self._snapshot.replaying:
+            return None
+        answer = self._snapshot.require(
+            self.distribution, self._snapshot_key(prepared), prepared.name
+        )
+        if self.announce_each_attempt:
+            self._announce_prepared(prepared)
+        self.logger.debug("Replayed from snapshot: %s", prepared.name)
+        return _stored_form(answer)
+
+    def _replay_or_cache(
+        self, prepared: _Prepared
+    ) -> tuple[dict[str, Any], Source] | None:
+        """
+        This method returns an answer that needs no request: replayed or cached.
+
+        Args:
+            prepared (_Prepared): The request.
+
+        Returns:
+            tuple[dict[str, Any], Source] | None: The answer in the form the
+            cache stores and where it came from, or ``None`` to send the
+            request.
+
+        Raises:
+            SnapshotMiss: If the client replays a snapshot that holds no
+                answer to the request.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _replayed
+        replayed = self._replayed(prepared)
+        if replayed is not None:
+            return replayed, "snapshot"
+        stored = self._cached(prepared)
+        if stored is not None:
+            return stored, "cache"
+        return None
+
+    def _settle(
+        self,
+        prepared: _Prepared,
+        stored: Mapping[str, Any],
+        source: Source,
+        resp: RespT,
+    ) -> RespT:
+        """
+        This method checks and records an answer rebuilt from a snapshot or the cache.
+
+        A replayed answer goes through ``_check``, as it did when it was
+        recorded; a cached one passed it before it was stored.
+
+        Args:
+            prepared (_Prepared): The request.
+            stored (Mapping[str, Any]): The answer in the form the cache stores.
+            source (Source): ``"snapshot"`` or ``"cache"``.
+            resp (RespT): The answer rebuilt from ``stored``.
+
+        Returns:
+            RespT: ``resp``.
+        """
+        if source == "snapshot":
+            self._check(resp, prepared.name)
+        retrieved_at = stored.get("retrieved_at")
+        if not isinstance(retrieved_at, str):
+            retrieved_at = self._cache_time(prepared)
+        self._record(
+            prepared,
+            resp.status_code,
+            resp.headers.items(),
+            resp.content,
+            source,
+            retrieved_at,
+        )
+        return resp
+
+    def _cache_time(self, prepared: _Prepared) -> str | None:
+        """
+        This method returns when a cache entry written before wrapkit 0.10 was stored.
+
+        Args:
+            prepared (_Prepared): The request.
+
+        Returns:
+            str | None: The entry file's modification time, in the format of
+            :func:`~wrapkit.provenance.utc_now`, or ``None`` if it cannot be
+            read.
+        """
+        if self._cache is None:
+            return None
+        try:
+            path = self._cache.path(prepared.url, prepared.pairs, key=prepared.key)
+            if path is None:
+                return None
+            moment = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC)
+        except (OSError, ValueError):
+            return None
+        return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _retrieval(
+        self,
+        prepared: _Prepared,
+        status: int,
+        headers: Iterable[tuple[str, str]],
+        content: bytes,
+        source: Source,
+        retrieved_at: str | None,
+    ) -> Retrieval:
+        """
+        This method builds the secret-free provenance record of an answer.
+
+        Args:
+            prepared (_Prepared): The request.
+            status (int): The answer's status.
+            headers (Iterable[tuple[str, str]]): The answer's headers.
+            content (bytes): The answer's body.
+            source (Source): Where the answer came from.
+            retrieved_at (str | None): When it was fetched from the server;
+                now when ``None``.
+
+        Returns:
+            Retrieval: The record; the key parameters are left out and every
+            registered secret is masked.
+        """
+        client = f"{self.distribution} {_dist_version(self.distribution)}"
+        common: dict[str, Any] = {
+            "status": status,
+            "headers": list(headers),
+            "content": content,
+            "hidden": self.key_params,
+            "source": source,
+            "client": client,
+            "retrieved_at": retrieved_at,
+            "mask": self._mask,
+        }
+        try:
+            return retrieval(
+                prepared.verb,
+                prepared.url,
+                prepared.pairs,
+                body=prepared.body,
+                **common,
+            )
+        except ValueError:
+            # A body that cannot be hashed (a file object, say) is named by
+            # its type rather than refusing the answer.
+            body = f"<{type(prepared.body).__name__} body>"
+            return retrieval(
+                prepared.verb, prepared.url, prepared.pairs, body=body, **common
+            )
+
+    def _record(
+        self,
+        prepared: _Prepared,
+        status: int,
+        headers: Iterable[tuple[str, str]],
+        content: bytes,
+        source: Source,
+        retrieved_at: str | None,
+    ) -> None:
+        """
+        This method logs an answer in the client's recorder and in the session recorder.
+
+        Args:
+            prepared (_Prepared): The request.
+            status (int): The answer's status.
+            headers (Iterable[tuple[str, str]]): The answer's headers.
+            content (bytes): The answer's body.
+            source (Source): Where the answer came from.
+            retrieved_at (str | None): When it was fetched from the server;
+                now when ``None``.
+        """
+        item = self._retrieval(prepared, status, headers, content, source, retrieved_at)
+        shared = session_recorder()
+        shared.record(item)
+        if self._recorder is not None and self._recorder is not shared:
+            self._recorder.record(item)
 
     def _masked_text(self, exc: BaseException) -> str:
         """
@@ -2068,7 +2422,18 @@ class BaseClient(_ClientCore[requests.Response]):
                 retries by itself, such as
                 :func:`~wrapkit.http.adapter_session`; ``"adapter"`` sends
                 each request once too, and mounts a throttled urllib3 retry
-                on a session the client creates, see the class docstring).
+                on a session the client creates, see the class docstring),
+                ``recorder`` (a :class:`~wrapkit.provenance.Recorder` that
+                logs every answer, which several clients may share; a new
+                one when absent, none when ``None``) and ``snapshot`` (a
+                :class:`~wrapkit.snapshot.Snapshot` to record answers to or
+                replay them from; when absent, the one the
+                ``WRAPKIT_SNAPSHOT`` and ``WRAPKIT_SNAPSHOT_DIR``
+                environment variables name, if any; ``None`` for none).
+                While a snapshot records, the cache is not read, so every
+                answer is fetched in this run; while it replays, nothing is
+                sent, the cache is not used and a request it does not hold
+                raises :class:`~wrapkit.snapshot.SnapshotMiss`.
 
         Raises:
             TypeError: If an option is unknown.
@@ -2352,6 +2717,8 @@ class BaseClient(_ClientCore[requests.Response]):
             ValueError: If ``stream`` and ``cache`` are both true, or a body
                 to cache is not bytes, str or JSON-serialisable.
             KeyError: If ``throttle`` names no ``rate_limits`` entry.
+            SnapshotMiss: If the client replays a snapshot that holds no
+                answer to the request; nothing is sent.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
@@ -2382,9 +2749,11 @@ class BaseClient(_ClientCore[requests.Response]):
             log_label=log_label,
             cache=cache,
         )
-        stored = self._cached(prepared)
-        if stored is not None:
-            return self._encoded(_requests_response(stored))
+        found = self._replay_or_cache(prepared)
+        if found is not None:
+            stored, source = found
+            rebuilt = self._encoded(_requests_response(stored))
+            return self._settle(prepared, stored, source, rebuilt)
         kwargs = self._request_kwargs(
             params,
             json,
@@ -2429,7 +2798,7 @@ class BaseClient(_ClientCore[requests.Response]):
             error = self._transport_error(exc, prepared.name)
             cause = self._cause_chain(exc)
         else:
-            self._accept(prepared, self._encoded(resp))
+            self._accept(prepared, self._encoded(resp), streamed=stream)
             return resp
         # Raised once the handler is left, so the original (whose message
         # may quote the key) is not kept as the error's __context__ either.
@@ -2521,6 +2890,46 @@ class BaseClient(_ClientCore[requests.Response]):
         copy.method = request.method
         copy.url = self._mask(str(request.url or ""))
         return copy
+
+
+def _answer_parts(resp: object) -> tuple[list[tuple[str, str]], bytes] | None:
+    """
+    This function returns an answer's headers and body, if it has them.
+
+    Args:
+        resp (object): An answer, or a wrapper's test double of one.
+
+    Returns:
+        tuple[list[tuple[str, str]], bytes] | None: The header pairs and the
+        body, or ``None`` when the answer has no headers mapping or no
+        ``bytes`` body.
+    """
+    headers = getattr(resp, "headers", None)
+    content = getattr(resp, "content", None)
+    if not isinstance(headers, Mapping) or not isinstance(content, (bytes, bytearray)):
+        return None
+    return [(str(k), str(v)) for k, v in headers.items()], bytes(content)
+
+
+def _stored_form(answer: StoredAnswer) -> dict[str, Any]:
+    """
+    This function puts an answer from a snapshot in the form the cache stores.
+
+    Args:
+        answer (StoredAnswer): The archived answer.
+
+    Returns:
+        dict[str, Any]: ``status``, ``headers``, ``url``, base64
+        ``content`` and ``retrieved_at``, as ``_ClientCore._accept`` caches
+        an answer.
+    """
+    return {
+        "status": answer.status,
+        "headers": dict(answer.headers),
+        "url": answer.url,
+        "content": base64.b64encode(answer.content).decode("ascii"),
+        "retrieved_at": answer.retrieved_at,
+    }
 
 
 def _requests_response(stored: Mapping[str, Any]) -> requests.Response:
@@ -2792,6 +3201,8 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             ValueError: If a body to cache is not bytes, str or
                 JSON-serialisable.
             KeyError: If ``throttle`` names no ``rate_limits`` entry.
+            SnapshotMiss: If the client replays a snapshot that holds no
+                answer to the request; nothing is sent.
             Exception: The error ``_no_attempts`` returns, when the policy
                 allows no attempt (a negative ``max_retries``, in ``_policy``
                 or ``retry_policy``).
@@ -2816,9 +3227,11 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             log_label=log_label,
             cache=cache,
         )
-        stored = self._cached(prepared)
-        if stored is not None:
-            return self._encoded(_httpx_response(stored, prepared.verb))
+        found = self._replay_or_cache(prepared)
+        if found is not None:
+            stored, source = found
+            rebuilt = self._encoded(_httpx_response(stored, prepared.verb))
+            return self._settle(prepared, stored, source, rebuilt)
         kwargs = self._request_kwargs(
             params,
             json,

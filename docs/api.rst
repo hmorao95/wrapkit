@@ -55,6 +55,18 @@ API reference
 .. automodule:: wrapkit.io
    :members:
 
+``wrapkit.provenance``
+----------------------
+
+.. automodule:: wrapkit.provenance
+   :members:
+
+``wrapkit.snapshot``
+--------------------
+
+.. automodule:: wrapkit.snapshot
+   :members:
+
 ``wrapkit.cli``
 ---------------
 

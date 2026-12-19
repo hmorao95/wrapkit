@@ -72,7 +72,9 @@ set in `.python-version` (uv downloads it if needed).
 | `wrapkit.layout` | `python -m wrapkit.layout check [PATH]`: checks a wrapper repository against the shared layout (files, package modules, the README layout section, the wrapkit range stated in the docs, versions, CHANGELOG headings and links, badges against `STANDARD_BADGES`, the client's `:exclude-members:` line, pyproject settings, CI and pre-commit), with `--select` / `--ignore`, `--strict`, `--release [VERSION]`, text, JSON or GitHub annotation output, and exceptions with a reason in `[tool.wrapkit.layout]`. Standard library only; it reads the files `git ls-files` lists and never imports the checked package. `check` runs it from Python; `RULES` and `CONFIG_KEYS` list the rules and settings |
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` (an end at year, quarter or month precision, such as `2024`, `2024-Q2`, `2024-06` or `Jun 2024`, covers the whole period) |
 | `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv` |
-| `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension) |
+| `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension; the same bytes on every run and OS, written atomically, with `record=` a provenance record beside the file) and `frame_digest` (a hash of a frame's content that ignores file format, row and column order) |
+| `wrapkit.provenance` | `Retrieval` (one answer: method, URL and parameters without the key, status, time, SHA-256 of the body, `Last-Modified`, `ETag`, source, client), `Recorder` and `session_recorder` (logs that every client writes to), `attach` / `retrievals_of` (records carried by a frame), `write_record` / `read_record` (the `<file>.provenance.json` written next to a dataset) and `environment` |
+| `wrapkit.snapshot` | `Snapshot`: an archive of raw answers a client records to (`WRAPKIT_SNAPSHOT=record`) and replays from (`WRAPKIT_SNAPSHOT=replay`) without the network or an API key, in `WRAPKIT_SNAPSHOT_DIR`; `SnapshotMiss`; `python -m wrapkit.snapshot list|verify DIR` |
 | `wrapkit.cli` | `resolve_out`, `as_text`, `bind_bool_flags`, `literal_keeping_codes`, `set_parse_fns`, and `run` (short `Error: ...` line, masked by the logger's `RedactFilter`, and exit 1 for expected errors) |
 | `wrapkit.sdmx` | SDMX parsing without requests: period labels, `FlowRef` / `parse_flow` / `build_key`, SDMX-ML and SDMX-JSON structure messages (`parse_structure_xml` / `parse_structure_json`, with availability from the "actual" content constraint), SDMX-CSV 1.0 and 2.0 to a typed long frame (`typed_frame`, attribute rows spread over observations, deletions kept), and `to_tidy` / `to_wide` |
 | `wrapkit.statsuite` | Requests to SDMX REST services on the .Stat Suite NSI web service (OECD, ABS, Istat), built on `wrapkit.sdmx`: checked data, structure, dataflow-list and `availableconstraint` URLs (`data_url`, `structure_url`, `dataflows_url`, `availability_url`), checked query parameters (`data_params`, `structure_params`, `availability_params`), the `Accept` headers, the 404 `NoRecordsFound` ("no data") and 413 ("too large") answers (`answer_text`, `no_data`, `too_large`, `error_text`), and the actual content constraint in force (`current_constraint_json`) |
@@ -153,6 +155,55 @@ publishes no number, the wrapper picks a conservative rate and says so in
 `source` ("no published limit"). A robots.txt `Crawl-delay` counts as a limit.
 The ledger of daily quotas is not locked between processes running at the same
 time; within one process the count is exact.
+
+### Reproducible data builds
+
+Every answer a client receives is recorded as a
+`wrapkit.provenance.Retrieval`: the method, the URL and parameters without
+the key, the status, when it was fetched, the SHA-256 of the body and the
+provider's `Last-Modified` and `ETag`. A cached or replayed answer keeps the
+time it was first fetched. The records go to the client's `recorder` and to
+`session_recorder()`, which every client in the process shares. That works
+with any wrapper, including one that builds its clients internally:
+
+```python
+from wrapkit import io, provenance
+
+log = provenance.session_recorder()
+mark = log.mark()
+frame = some_wrapper.series("ABC")  # any wrapper built on wrapkit
+io.write_frame(frame, "data/abc.csv", record=log.since(mark))
+```
+
+This writes `data/abc.csv` and `data/abc.csv.provenance.json`. The record
+holds the requests behind the file, the SHA-256 of the file and of its
+content (`frame_digest`, which ignores file format, row and column order),
+the row count and column types, and the Python and package versions. A
+replication package's README can cite the sources with their access dates
+from it, and a later build can tell from the hashes whether a provider has
+revised the data.
+
+`write_frame` writes the same bytes for the same data on every run and
+operating system: `\n` line endings in CSV, no write time in gzip headers,
+fixed timestamps inside Excel files. Parquet and Excel bytes also depend on
+the pyarrow and openpyxl versions, which is why the record keeps
+`frame_digest`.
+
+A snapshot keeps the raw answers themselves. Build the data once with
+
+```bash
+WRAPKIT_SNAPSHOT=record WRAPKIT_SNAPSHOT_DIR=snapshot python build_data.py
+```
+
+and every answer is fetched afresh (the cache is not read) and stored in
+`snapshot/`. With `WRAPKIT_SNAPSHOT=replay` the same script runs with no
+network and no API key, gets byte-identical answers, and stops with
+`SnapshotMiss` at a request the snapshot does not hold. A client takes a
+`snapshot=Snapshot(directory, mode)` option too. `python -m wrapkit.snapshot
+verify snapshot` checks every stored answer against its hash. Check the
+provider's terms before publishing a snapshot: some forbid redistributing
+their data. In that case, ship only the provenance records, so that a
+replicator who fetches the data again can check it against the hashes.
 
 <!-- docs-usage-end -->
 

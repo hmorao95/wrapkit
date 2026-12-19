@@ -6,6 +6,67 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Reproducible data builds: every answer a client receives is recorded with its
+time and hashes, a dataset can be written with a provenance record beside it,
+and a snapshot archives the raw answers so a replication package can rerun
+without the network or an API key. With no snapshot variables set and no new
+options passed, a 0.9 client sends the same requests as before.
+
+### Added
+
+- `wrapkit.provenance`: `Retrieval` (one answer: method, URL and parameters
+  without the key parameters and with secrets masked, request-body hash,
+  status, retrieval time in UTC, SHA-256 and size of the body,
+  `Last-Modified`, `ETag`, source `"network"`, `"cache"` or `"snapshot"`, and
+  the client's distribution and version), `retrieval`, `utc_now`, `Recorder`
+  (a thread-safe log with `mark` / `since`), `session_recorder` (the log
+  every client in the process writes to), `attach` / `retrievals_of`
+  (records kept in `frame.attrs`), `write_record` / `read_record` / `Record`
+  / `record_path` (the `<data file>.provenance.json` written next to a
+  dataset: file and content hashes, rows, column types, retrievals and the
+  Python and package versions) and `environment`.
+- `wrapkit.snapshot`: `Snapshot`, an archive of raw answers in a folder
+  (content-addressed `objects/` and one JSON entry per request under
+  `entries/<distribution>/`), in `"record"` or `"replay"` mode, chosen by
+  `WRAPKIT_SNAPSHOT` and `WRAPKIT_SNAPSHOT_DIR` (`Snapshot.from_env`);
+  `StoredAnswer`; `SnapshotMiss` for a request a replayed snapshot does not
+  hold; `python -m wrapkit.snapshot list DIR` and `verify DIR`.
+- `BaseClient` and `AsyncBaseClient`:
+  - Every answer that passes `_check` is recorded in the client's
+    `recorder` (new read-only property; the `recorder` option shares one
+    between clients, `None` keeps none) and in `session_recorder()`. A
+    cached answer keeps the time it was fetched (from the cache entry, or
+    its file time for an entry written by an earlier wrapkit). A streamed
+    answer is recorded only while a snapshot records it, because only then
+    is its body read.
+  - `snapshot` option and read-only property. When the option is absent the
+    environment variables decide. While recording, the cache is not read
+    and each answer is archived before `_check`, so a replay raises the
+    same errors. While replaying, nothing is sent, no throttle is waited
+    on, and `_require_key` returns `REPLAY_KEY` when there is no key
+    (`key_required` included), so a replicator needs none.
+  - Cache entries also store `retrieved_at`.
+- `wrapkit.io.frame_digest`: a SHA-256 of a frame's content that ignores file
+  format, row order, column order and the dtype changes a CSV round trip
+  causes.
+- `wrapkit.io.write_frame(..., record=...)`: also write the provenance record
+  next to the file; `True` uses the records attached to the frame, or pass
+  the retrievals.
+
+### Changed
+
+- `write_frame` output is the same bytes for the same data on every run and
+  operating system: CSV is UTF-8 with `\n` line endings (on Windows it used
+  `\r\n` before), a `.gz` file has a zero time in its gzip header, and Excel
+  files carry fixed document times and zip member dates, in a fixed order.
+  JSON and Parquet output were already stable and are unchanged; Parquet
+  bytes still depend on the pyarrow and pandas versions, and Excel bytes on
+  the openpyxl version. Every write goes through a temporary folder next to
+  the destination, so an interrupted write leaves the previous file in
+  place.
+- `frame_digest` raises `ValueError` for a frame with duplicate column names,
+  and so does `write_frame` with `record`, before anything is written.
+
 ## [0.9.1] - 2026-12-18
 
 ### Changed
