@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `wrapkit.incremental` keeps revisions for vintage (real-time) datasets:
+  - `upsert(..., revisions="keep", vintage=None, vintage_col="vintage")`
+    never replaces a stored row. It adds a fresh row only when its key is
+    new or its values differ from the key's latest stored row (compared as
+    text, so a CSV round trip is no revision), stamped with the vintage
+    (`YYYY-MM-DDTHH:MM:SSZ`, now by default). Stored rows without a vintage
+    count as the oldest. A vintage earlier than one already stored raises
+    `ValueError`. The default, `revisions="replace"`, behaves as before.
+  - `as_of(frame, key_cols, when=None)`: each key's latest row as known at
+    `when`.
+  - `revision_report(frame, key_cols, value_col="value")`: one row per
+    revision with the key, the vintage, `previous`, `revised` and `change`.
+  - `VINTAGE`, the default vintage column name.
+
 ## [0.10.0] - 2026-12-19
 
 Reproducible data builds: every answer a client receives is recorded with its

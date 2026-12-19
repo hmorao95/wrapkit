@@ -71,7 +71,7 @@ set in `.python-version` (uv downloads it if needed).
 | `wrapkit.testing` | Fixtures and fakes for wrapper test suites (`pytest_plugins = ["wrapkit.testing"]`, needs the `testing` extra or pytest): `wrapkit_fresh_throttles`, `wrapkit_sleeps` (no real sleeps, a clock that advances; urllib3's retry waits included, so adapter-mode tests assert exact waits), `wrapkit_http_server` (a `ScriptedServer` on `127.0.0.1` answering from a script of `reply(status, body, headers)`, recording each `ReceivedRequest`), `isolated_home`, `cli_logger_fixture` / `reset_cli_logger`, `reset_throttles`, `FakeResponse` and `FakeSession`. Test suites use these instead of wrapkit's private names |
 | `wrapkit.layout` | `python -m wrapkit.layout check [PATH]`: checks a wrapper repository against the shared layout (files, package modules, the README layout section, the wrapkit range stated in the docs, versions, CHANGELOG headings and links, badges against `STANDARD_BADGES`, the client's `:exclude-members:` line, pyproject settings, CI and pre-commit), with `--select` / `--ignore`, `--strict`, `--release [VERSION]`, text, JSON or GitHub annotation output, and exceptions with a reason in `[tool.wrapkit.layout]`. Standard library only; it reads the files `git ls-files` lists and never imports the checked package. `check` runs it from Python; `RULES` and `CONFIG_KEYS` list the rules and settings |
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` (an end at year, quarter or month precision, such as `2024`, `2024-Q2`, `2024-06` or `Jun 2024`, covers the whole period) |
-| `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv` |
+| `wrapkit.incremental` | `key_strings`, `select_new`, `read_existing`, `upsert`: the pieces of `new_observations` and `update_csv`; `upsert(..., revisions="keep")` keeps every revised value with its `vintage`, `as_of` rebuilds the data as known at a date, and `revision_report` lists each revision |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON by extension; the same bytes on every run and OS, written atomically, with `record=` a provenance record beside the file) and `frame_digest` (a hash of a frame's content that ignores file format, row and column order) |
 | `wrapkit.provenance` | `Retrieval` (one answer: method, URL and parameters without the key, status, time, SHA-256 of the body, `Last-Modified`, `ETag`, source, client), `Recorder` and `session_recorder` (logs that every client writes to), `attach` / `retrievals_of` (records carried by a frame), `write_record` / `read_record` (the `<file>.provenance.json` written next to a dataset) and `environment` |
 | `wrapkit.snapshot` | `Snapshot`: an archive of raw answers a client records to (`WRAPKIT_SNAPSHOT=record`) and replays from (`WRAPKIT_SNAPSHOT=replay`) without the network or an API key, in `WRAPKIT_SNAPSHOT_DIR`; `SnapshotMiss`; `python -m wrapkit.snapshot list|verify DIR` |
@@ -204,6 +204,26 @@ verify snapshot` checks every stored answer against its hash. Check the
 provider's terms before publishing a snapshot: some forbid redistributing
 their data. In that case, ship only the provenance records, so that a
 replicator who fetches the data again can check it against the hashes.
+
+Statistics offices revise published values. By default `upsert` replaces a
+revised row, so a stored extract always holds the latest values. With
+`revisions="keep"` it keeps every value ever fetched instead: a row is
+added only when its key is new or its values changed, stamped with a
+`vintage` column (when it was fetched). Repeated updates of one CSV then
+build a vintage dataset, even for a source that publishes none:
+
+```python
+from wrapkit import incremental
+
+stored = incremental.read_existing("data/gdp.csv", fresh, ["value"])
+merged = incremental.upsert(stored, fresh, ["date", "code"], revisions="keep")
+real_time = incremental.as_of(merged, ["date", "code"], "2025-03-31")
+revisions = incremental.revision_report(merged, ["date", "code"])
+```
+
+`as_of` returns each key's latest row as of a date, and `revision_report`
+lists each revision with its previous value, the revised value and the
+change.
 
 <!-- docs-usage-end -->
 
