@@ -3,10 +3,11 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import warnings  # For turning pandas warnings into errors
-from typing import TYPE_CHECKING  # For importing Path for type hints only
+from typing import TYPE_CHECKING, Any, cast  # For type hints and the invalid-mode cast
 
 import numpy as np  # For NaN and the random floats
 import pandas as pd  # For the fetched and stored frames
+import pytest  # For raises
 
 from wrapkit import incremental  # For the module under test
 
@@ -285,3 +286,167 @@ def test_read_existing_text_cols_keep_missing(tmp_path: Path) -> None:
     assert stored["period"].isna().tolist() == [False, True]
     assert stored["period"].iloc[0] == "2024-01"
     assert incremental.select_new(fresh, stored, ["period"], ["v"]).empty
+
+
+# --------------------------------------------------------------------------- #
+# Revisions kept: upsert(revisions="keep"), as_of, revision_report
+# --------------------------------------------------------------------------- #
+
+KEYS = ["date", "code"]
+
+
+def _gdp(values: list[float], codes: tuple[str, ...] = ("PT", "ES")) -> pd.DataFrame:
+    """
+    This function returns one fetch of a two-country quarterly series.
+
+    Args:
+        values (list[float]): One value per code, for 2024-01-01.
+        codes (tuple[str, ...]): The codes.
+
+    Returns:
+        pd.DataFrame: Columns ``date``, ``code``, ``value``.
+    """
+    return pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01"] * len(codes)),
+            "code": list(codes),
+            "value": values,
+        }
+    )
+
+
+def _keep(existing: pd.DataFrame, fresh: pd.DataFrame, vintage: str) -> pd.DataFrame:
+    """
+    This function upserts with revisions kept.
+
+    Args:
+        existing (pd.DataFrame): Stored rows.
+        fresh (pd.DataFrame): Fetched rows.
+        vintage (str): When ``fresh`` was fetched.
+
+    Returns:
+        pd.DataFrame: The merged rows.
+    """
+    return incremental.upsert(existing, fresh, KEYS, revisions="keep", vintage=vintage)
+
+
+def test_keep_adds_only_new_or_revised_rows() -> None:
+    """This function checks that unchanged rows add nothing and revisions are appended."""
+    first = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    assert first["vintage"].tolist() == ["2024-04-30T00:00:00Z"] * 2
+    same = _keep(first, _gdp([1.0, 2.0]), "2024-05-31")
+    assert len(same) == 2
+    revised = _keep(same, _gdp([1.5, 2.0]), "2024-06-30T12:00:00+02:00")
+    assert len(revised) == 3
+    pt = revised[revised["code"] == "PT"]
+    assert pt["value"].tolist() == [1.0, 1.5]
+    assert pt["vintage"].tolist() == ["2024-04-30T00:00:00Z", "2024-06-30T10:00:00Z"]
+
+
+def test_keep_survives_a_csv_round_trip(tmp_path: Path) -> None:
+    """This function checks that a stored CSV re-read as text adds no false revisions."""
+    path = tmp_path / "gdp.csv"
+    stored = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([110.0, 0.1 + 0.2]), "2024-04-30")
+    stored.to_csv(path, index=False)
+    again = incremental.read_existing(path, _gdp([1.0, 2.0]), ["value"])
+    merged = _keep(again, _gdp([110.0, 0.1 + 0.2]), "2024-05-31")
+    assert len(merged) == 2
+    revised = _keep(again, _gdp([111.0, 0.1 + 0.2]), "2024-05-31")
+    assert len(revised) == 3
+
+
+def test_keep_treats_rows_without_vintage_as_oldest() -> None:
+    """This function checks an extract stored before revisions were kept."""
+    old = _gdp([1.0, 2.0])
+    merged = _keep(old, _gdp([1.0, 3.0]), "2024-05-31")
+    assert len(merged) == 3
+    assert merged["vintage"].isna().sum() == 2
+    known = incremental.as_of(merged, KEYS, "2024-01-01")
+    assert known["value"].tolist() == [2.0, 1.0]
+
+
+def test_keep_new_column_and_repeated_fresh_keys() -> None:
+    """This function checks a column the store lacks and a key repeated in one fetch."""
+    stored = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    fresh = _gdp([1.0, 2.0]).assign(flag="p")
+    flagged = _keep(stored, fresh, "2024-05-31")
+    assert len(flagged) == 4
+    twice = pd.concat([_gdp([9.0], ("PT",)), _gdp([1.0], ("PT",))])
+    assert len(_keep(stored, twice, "2024-05-31")) == 2
+
+
+def test_keep_refuses_bad_settings() -> None:
+    """This function checks the errors of the revisions options."""
+    stored = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    with pytest.raises(ValueError, match="later than 2024-01-01T00:00:00Z"):
+        _keep(stored, _gdp([3.0, 2.0]), "2024-01-01")
+    with pytest.raises(ValueError, match="vintage must be a time"):
+        _keep(stored, _gdp([3.0, 2.0]), "not a time")
+    with pytest.raises(ValueError, match="vintage must be a time"):
+        _keep(stored, _gdp([3.0, 2.0]), "NaT")
+    with pytest.raises(ValueError, match="cannot be a key column"):
+        incremental.upsert(
+            stored, _gdp([1.0, 2.0]), KEYS, revisions="keep", vintage_col="code"
+        )
+    with pytest.raises(ValueError, match="revisions must be"):
+        incremental.upsert(stored, _gdp([1.0, 2.0]), KEYS, revisions=cast("Any", "all"))
+
+
+def test_keep_default_vintage_is_now() -> None:
+    """This function checks that the vintage defaults to the current UTC time."""
+    merged = incremental.upsert(
+        _gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), KEYS, revisions="keep"
+    )
+    stamp = pd.Timestamp(merged["vintage"].iloc[0])
+    assert abs(pd.Timestamp.now(tz="UTC") - stamp) < pd.Timedelta(minutes=1)
+
+
+def test_replace_is_unchanged_by_default() -> None:
+    """This function checks that the default still overwrites a revised row."""
+    merged = incremental.upsert(_gdp([1.0, 2.0]), _gdp([1.5, 2.0]), KEYS)
+    assert merged["value"].tolist() == [2.0, 1.5]
+    assert "vintage" not in merged.columns
+
+
+def test_as_of_rebuilds_each_vintage() -> None:
+    """This function checks the data as known at, between and before vintages."""
+    rows = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0], ("PT",)), "2024-04-30")
+    rows = _keep(rows, _gdp([1.5, 7.0]), "2024-06-30")
+    assert incremental.as_of(rows, KEYS, "2024-05-15")["value"].tolist() == [1.0]
+    latest = incremental.as_of(rows, KEYS)
+    assert sorted(latest["value"].tolist()) == [1.5, 7.0]
+    assert incremental.as_of(rows, KEYS, "2024-01-01").empty
+    with pytest.raises(ValueError, match="vintage must be a time"):
+        incremental.as_of(rows, KEYS, "soon")
+
+
+def test_revision_report_lists_each_revision() -> None:
+    """This function checks previous and revised values and the change."""
+    rows = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    rows = _keep(rows, _gdp([1.5, 2.0]), "2024-05-31")
+    rows = _keep(rows, _gdp([1.25, 2.5]), "2024-06-30")
+    report = incremental.revision_report(rows, KEYS)
+    assert report.columns.tolist() == [
+        *KEYS,
+        "vintage",
+        "previous",
+        "revised",
+        "change",
+    ]
+    assert report["code"].tolist() == ["ES", "PT", "PT"]
+    assert report["previous"].tolist() == [2.0, 1.0, 1.5]
+    assert report["revised"].tolist() == [2.5, 1.5, 1.25]
+    assert report["change"].tolist() == [0.5, 0.5, -0.25]
+
+
+def test_revision_report_ignores_other_columns_and_text_values() -> None:
+    """This function checks rows changed elsewhere, text values, and no revisions."""
+    rows = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    flagged = _keep(rows, _gdp([1.0, 2.0]).assign(flag="p"), "2024-05-31")
+    assert incremental.revision_report(flagged, KEYS).empty
+    labels = _gdp([0.0], ("PT",)).assign(value=["low"])
+    text = _keep(labels.iloc[0:0], labels, "2024-04-30")
+    text = _keep(text, labels.assign(value=["high"]), "2024-05-31")
+    report = incremental.revision_report(text, KEYS)
+    assert report["revised"].tolist() == ["high"]
+    assert report["change"].isna().all()
