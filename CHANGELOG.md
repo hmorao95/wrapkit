@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-19
+
 Reproducible data builds: every answer a client receives is recorded with its
 time and hashes, a dataset can be written with a provenance record beside it,
 and a snapshot archives the raw answers so a replication package can rerun
@@ -914,7 +916,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/hmorao95/wrapkit/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/hmorao95/wrapkit/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hmorao95/wrapkit/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hmorao95/wrapkit/compare/v0.7.0...v0.8.0
