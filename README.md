@@ -205,14 +205,14 @@ private repositories for now.
 ### Energy
 
 - [`dgeg-fuel-api`](https://github.com/hmorao95/dgeg-fuel-api) ([docs](https://hmorao95.github.io/dgeg-fuel-api/), [PyPI](https://pypi.org/project/dgeg-fuel-api/)): DGEG fuel prices (Portugal)
-- `entsoe-api`: ENTSO-E Transparency Platform (European electricity)
-- `entsog-api`: ENTSOG Transparency Platform (European gas)
 - `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
 - [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/), [PyPI](https://pypi.org/project/pyeia-client/)): U.S. Energy Information Administration, API v2
 - `pyelexon-client`: Elexon Insights Solution (GB electricity)
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
+- [`pyentsoe-client`](https://github.com/hmorao95/pyentsoe-client) ([docs](https://hmorao95.github.io/pyentsoe-client/), [PyPI](https://pypi.org/project/pyentsoe-client/)): ENTSO-E Transparency Platform (European electricity)
+- [`pyentsog-client`](https://github.com/hmorao95/pyentsog-client) ([docs](https://hmorao95.github.io/pyentsog-client/), [PyPI](https://pypi.org/project/pyentsog-client/)): ENTSOG Transparency Platform (European gas)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
 - `pyomie-client`: OMIE (Iberian electricity market)
 - `pysmard-client`: SMARD, Bundesnetzagentur (German electricity market)
@@ -230,7 +230,7 @@ private repositories for now.
 - [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/), [PyPI](https://pypi.org/project/eurostat-client/)): Eurostat
 - [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client) ([docs](https://hmorao95.github.io/gus-bdl-client/), [PyPI](https://pypi.org/project/gus-bdl-client/)): Local Data Bank, BDL (Statistics Poland)
 - [`ine-es-client`](https://github.com/hmorao95/ine-es-client) ([docs](https://hmorao95.github.io/ine-es-client/), [PyPI](https://pypi.org/project/ine-es-client/)): INE JSON API (Statistics Spain)
-- `ine-pt-client`: Statistics Portugal
+- [`ine-pt-client`](https://github.com/hmorao95/ine-pt-client) ([docs](https://hmorao95.github.io/ine-pt-client/), [PyPI](https://pypi.org/project/ine-pt-client/)): Statistics Portugal
 - [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/), [PyPI](https://pypi.org/project/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
 - [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/), [PyPI](https://pypi.org/project/istat-client/)): IstatData, SDMX (Italy)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
@@ -238,7 +238,7 @@ private repositories for now.
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
-- `pyoecd-client`: OECD Data Explorer
+- [`pyoecd-client`](https://github.com/hmorao95/pyoecd-client) ([docs](https://hmorao95.github.io/pyoecd-client/), [PyPI](https://pypi.org/project/pyoecd-client/)): OECD Data Explorer
 - `pystatcan-client`: Statistics Canada (Web Data Service)
 - `ssb-api-client`: Statistics Norway (SSB)
 
@@ -250,7 +250,7 @@ private repositories for now.
 - [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/), [PyPI](https://pypi.org/project/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
 - [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/), [PyPI](https://pypi.org/project/norgesbank-client/)): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
-- `pycftc-client`: CFTC Commitments of Traders
+- [`pycftc-client`](https://github.com/hmorao95/pycftc-client) ([docs](https://hmorao95.github.io/pycftc-client/), [PyPI](https://pypi.org/project/pycftc-client/)): CFTC Commitments of Traders
 - [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/), [PyPI](https://pypi.org/project/pyecb-client/)): ECB Data Portal
 - [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/), [PyPI](https://pypi.org/project/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
 - [`riksbank-client`](https://github.com/hmorao95/riksbank-client) ([docs](https://hmorao95.github.io/riksbank-client/), [PyPI](https://pypi.org/project/riksbank-client/)): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
