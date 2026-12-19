@@ -170,7 +170,11 @@ from wrapkit import incremental
 
 keys = ["date", "code"]
 result = incremental.update_frame(
-    "data/gdp.csv", fresh, keys, value_cols=["value"], number_cols=["value"],
+    "data/gdp.csv",
+    fresh,
+    keys,
+    value_cols=["value"],
+    number_cols=["value"],
     revisions="keep",
 )
 print(result.summary())  # Added 0 new and 2 revised rows -> data/gdp.csv (418 rows)
