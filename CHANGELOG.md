@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The `wrapkit_sleeps` fake clock now starts on the next whole second of the
+  real monotonic and wall-clock times. From a fractional start, rounding could
+  leave a throttle a leftover wait of a few femtoseconds after a retry's
+  backoff (`[1.0, 1.0, 8e-16]` instead of `[1.0, 1.0]`), so tests that compare
+  recorded waits exactly failed at random, depending on the machine's clock.
+
 ## [0.11.0] - 2026-12-19
 
 ### Added
