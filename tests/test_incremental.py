@@ -2,6 +2,8 @@
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import datetime as dt  # For date vintages
+import hashlib  # For checking the run log's file hash
 import warnings  # For turning pandas warnings into errors
 from typing import TYPE_CHECKING, Any, cast  # For type hints and the invalid-mode cast
 
@@ -333,14 +335,16 @@ def _keep(existing: pd.DataFrame, fresh: pd.DataFrame, vintage: str) -> pd.DataF
 def test_keep_adds_only_new_or_revised_rows() -> None:
     """This function checks that unchanged rows add nothing and revisions are appended."""
     first = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
-    assert first["vintage"].tolist() == ["2024-04-30T00:00:00Z"] * 2
+    assert first["vintage"].tolist() == ["2024-04-30"] * 2
+    assert first["vintage_kind"].tolist() == ["backfilled"] * 2
     same = _keep(first, _gdp([1.0, 2.0]), "2024-05-31")
     assert len(same) == 2
     revised = _keep(same, _gdp([1.5, 2.0]), "2024-06-30T12:00:00+02:00")
     assert len(revised) == 3
     pt = revised[revised["code"] == "PT"]
     assert pt["value"].tolist() == [1.0, 1.5]
-    assert pt["vintage"].tolist() == ["2024-04-30T00:00:00Z", "2024-06-30T10:00:00Z"]
+    assert pt["vintage"].tolist() == ["2024-04-30", "2024-06-30T10:00:00Z"]
+    assert pt["vintage_kind"].tolist() == ["backfilled", "fetched"]
 
 
 def test_keep_survives_a_csv_round_trip(tmp_path: Path) -> None:
@@ -378,7 +382,7 @@ def test_keep_new_column_and_repeated_fresh_keys() -> None:
 def test_keep_refuses_bad_settings() -> None:
     """This function checks the errors of the revisions options."""
     stored = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
-    with pytest.raises(ValueError, match="later than 2024-01-01T00:00:00Z"):
+    with pytest.raises(ValueError, match="vintage 2024-04-30, later than 2024-01-01;"):
         _keep(stored, _gdp([3.0, 2.0]), "2024-01-01")
     with pytest.raises(ValueError, match="vintage must be a time"):
         _keep(stored, _gdp([3.0, 2.0]), "not a time")
@@ -450,3 +454,277 @@ def test_revision_report_ignores_other_columns_and_text_values() -> None:
     report = incremental.revision_report(text, KEYS)
     assert report["revised"].tolist() == ["high"]
     assert report["change"].isna().all()
+
+
+# --------------------------------------------------------------------------- #
+# 0.11: value columns, vintage kinds and dates, provider vintages
+# --------------------------------------------------------------------------- #
+
+
+def _flagged(value: float, flag: str) -> pd.DataFrame:
+    """
+    This function returns one Portuguese observation with a status flag.
+
+    Args:
+        value (float): The value.
+        flag (str): The status flag, such as ``"p"`` (provisional).
+
+    Returns:
+        pd.DataFrame: Columns ``date``, ``code``, ``value``, ``flag``.
+    """
+    return _gdp([value], ("PT",)).assign(flag=[flag])
+
+
+def test_keep_value_cols_ignores_flag_only_changes() -> None:
+    """This function checks that a flag change alone is no revision when value_cols is set."""
+    stored = incremental.upsert(
+        _flagged(1.0, "p").iloc[0:0],
+        _flagged(1.0, "p"),
+        KEYS,
+        revisions="keep",
+        value_cols=["value"],
+        vintage="2024-04-30",
+    )
+    same = incremental.upsert(
+        stored, _flagged(1.0, ""), KEYS, revisions="keep", value_cols=["value"]
+    )
+    assert len(same) == 1
+    assert same["flag"].tolist() == ["p"]
+    revised = incremental.upsert(
+        stored,
+        _flagged(1.2, ""),
+        KEYS,
+        revisions="keep",
+        value_cols=["value"],
+        vintage="2024-05-31",
+    )
+    assert revised["value"].tolist() == [1.0, 1.2]
+    every_column = incremental.upsert(
+        stored, _flagged(1.0, ""), KEYS, revisions="keep", vintage="2024-05-31"
+    )
+    assert len(every_column) == 2
+
+
+def test_keep_vintage_dates_and_old_files() -> None:
+    """This function checks date vintages and rows stored before the kind column existed."""
+    old = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30T08:00:00")
+    old = old.drop(columns=["vintage_kind"])
+    merged = incremental.upsert(
+        old, _gdp([1.5, 2.0]), KEYS, revisions="keep", vintage=dt.date(2024, 5, 31)
+    )
+    added = merged[merged["vintage"] == "2024-05-31"]
+    assert added["vintage_kind"].tolist() == ["fetched"]
+    assert merged["vintage_kind"].isna().sum() == 2
+
+
+def _alfred() -> pd.DataFrame:
+    """
+    This function returns three published vintages of one value, as ALFRED gives them.
+
+    Returns:
+        pd.DataFrame: Columns ``date``, ``code``, ``value``, ``vintage``.
+    """
+    return pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01"] * 3),
+            "code": ["PT"] * 3,
+            "value": [1.0, 1.0, 1.4],
+            "vintage": ["2024-02-15", "2024-03-15", dt.date(2024, 4, 15)],
+        }
+    )
+
+
+def test_import_vintages_merges_published_history_in_order() -> None:
+    """This function checks provider vintages older than a stored fetch."""
+    stored = _keep(_gdp([1.0], ("PT",)).iloc[0:0], _gdp([1.4], ("PT",)), "2024-05-31")
+    merged = incremental.import_vintages(stored, _alfred(), KEYS)
+    assert merged["vintage"].tolist() == ["2024-02-15", "2024-04-15"]
+    assert merged["vintage_kind"].tolist() == ["published", "published"]
+    report = incremental.revision_report(merged, KEYS)
+    assert report["change"].round(6).tolist() == [0.4]
+    known = incremental.as_of(merged, KEYS, "2024-03-31")
+    assert known["value"].tolist() == [1.0]
+
+
+def test_import_vintages_replaces_a_stored_vintage() -> None:
+    """This function checks that a re-imported vintage replaces the stored row of that vintage."""
+    first = incremental.import_vintages(_alfred().iloc[0:0], _alfred(), KEYS)
+    fixed = _alfred().iloc[[2]].assign(value=[1.5])
+    again = incremental.import_vintages(first, fixed, KEYS, value_cols=["value"])
+    assert again["value"].tolist() == [1.0, 1.5]
+
+
+def test_import_vintages_refuses_bad_input() -> None:
+    """This function checks the errors of import_vintages."""
+    with pytest.raises(ValueError, match="has no 'vintage' column"):
+        incremental.import_vintages(_gdp([1.0, 2.0]), _gdp([1.0, 2.0]), KEYS)
+    with pytest.raises(ValueError, match="cannot be a key column"):
+        incremental.import_vintages(_alfred(), _alfred(), [*KEYS, "vintage"])
+    with pytest.raises(ValueError, match="vintage must be a time"):
+        incremental.import_vintages(_alfred(), _alfred().assign(vintage="later"), KEYS)
+
+
+def test_as_of_dates_cover_the_day_in_the_zone() -> None:
+    """This function checks date cut-offs and date vintages in a provider's time zone."""
+    rows = incremental.import_vintages(_alfred().iloc[0:0], _alfred(), KEYS)
+    rows = _keep(rows, _gdp([2.0], ("PT",)), "2024-04-20T23:30:00Z")
+    assert incremental.as_of(rows, KEYS, "2024-04-20")["value"].tolist() == [2.0]
+    assert incremental.as_of(rows, KEYS, dt.date(2024, 4, 19))["value"].tolist() == [
+        1.4
+    ]
+    chicago = "America/Chicago"
+    # 03:00 UTC on 15 April is still 14 April in Chicago: not yet published.
+    early = incremental.as_of(rows, KEYS, "2024-04-15T03:00:00Z", tz=chicago)
+    late = incremental.as_of(rows, KEYS, "2024-04-15T06:00:00Z", tz=chicago)
+    assert early["value"].tolist() == [1.0]
+    assert late["value"].tolist() == [1.4]
+
+
+# --------------------------------------------------------------------------- #
+# 0.11: update_frame, the run log, look-back windows
+# --------------------------------------------------------------------------- #
+
+
+def _update(
+    path: Path, fresh: pd.DataFrame, **options: Any
+) -> incremental.UpdateResult:
+    """
+    This function updates ``path`` keyed by date and code, reading ``value`` as numbers.
+
+    Args:
+        path (Path): The CSV.
+        fresh (pd.DataFrame): The fetched rows.
+        **options (Any): Further :func:`incremental.update_frame` options.
+
+    Returns:
+        incremental.UpdateResult: The outcome.
+    """
+    return incremental.update_frame(path, fresh, KEYS, number_cols=["value"], **options)
+
+
+def test_update_frame_creates_then_skips_an_unchanged_file(tmp_path: Path) -> None:
+    """This function checks the first run, an unchanged run and the status lines."""
+    path = tmp_path / "gdp.csv"
+    path.write_text("date,code,value\n", encoding="utf-8")
+    first = _update(path, _gdp([1.0, 2.0]))
+    assert (first.created, first.written, first.rows, first.new) == (True, True, 2, 2)
+    assert first.summary() == f"Created {path} with 2 rows"
+    before = path.read_bytes()
+    second = _update(path, _gdp([1.0, 2.0]))
+    assert (second.written, second.new, second.revised) == (False, 0, 0)
+    assert second.summary() == f"{path} is up to date (2 rows)"
+    assert path.read_bytes() == before
+    assert not path.with_name("gdp.csv.updates.jsonl").exists()
+
+
+def test_update_frame_counts_new_and_revised_rows(tmp_path: Path) -> None:
+    """This function checks the counts, the summary and the replace mode's file."""
+    path = tmp_path / "gdp.csv"
+    _update(path, _gdp([1.0], ("PT",)))
+    result = _update(path, _gdp([1.5, 2.0]))
+    assert (result.new, result.revised, result.rows) == (1, 1, 2)
+    assert result.changes["code"].tolist() == ["PT", "ES"]
+    assert result.summary() == f"Added 1 new and 1 revised rows -> {path} (2 rows)"
+    stored = pd.read_csv(path)
+    assert sorted(stored["value"].tolist()) == [1.5, 2.0]
+
+
+def test_update_frame_keeps_revisions_and_logs_every_run(tmp_path: Path) -> None:
+    """This function checks keep mode: vintages, the run log and its reader."""
+    path = tmp_path / "gdp.csv"
+    _update(path, _gdp([1.0, 2.0]), revisions="keep", vintage="2024-04-30")
+    _update(path, _gdp([1.0, 2.0]), revisions="keep", vintage="2024-05-31")
+    third = _update(path, _gdp([1.5, 2.0]), revisions="keep", vintage="2024-06-30")
+    assert (third.revised, third.rows, third.vintage) == (1, 3, "2024-06-30")
+    log = incremental.read_update_log(path)
+    assert log["vintage"].tolist() == ["2024-04-30", "2024-05-31", "2024-06-30"]
+    assert log["written"].tolist() == [True, False, True]
+    assert log["rows"].tolist() == [2, 2, 3]
+    assert log["sha256"].iloc[-1] == hashlib.sha256(path.read_bytes()).hexdigest()
+    same = incremental.read_update_log(tmp_path / "gdp.csv.updates.jsonl")
+    assert len(same) == 3
+    stored = incremental.read_existing(path, _gdp([1.0, 2.0]), ["value"])
+    assert incremental.as_of(stored, KEYS, "2024-06-01")["value"].tolist() == [2.0, 1.0]
+
+
+def test_update_frame_dry_run_writes_nothing(tmp_path: Path) -> None:
+    """This function checks a dry run on a new and on an existing file."""
+    path = tmp_path / "gdp.csv"
+    plan = _update(path, _gdp([1.0, 2.0]), dry_run=True, log=True)
+    assert (
+        plan.summary() == f"Would add 2 new and 0 revised rows to {path} (a new file)"
+    )
+    assert not path.exists()
+    assert incremental.read_update_log(path).empty
+    _update(path, _gdp([1.0, 2.0]))
+    plan = _update(path, _gdp([1.0, 3.0]), dry_run=True)
+    assert plan.summary() == f"Would add 0 new and 1 revised rows to {path}"
+    assert pd.read_csv(path)["value"].tolist() == [2.0, 1.0]
+
+
+def test_update_frame_guards_the_columns(tmp_path: Path) -> None:
+    """This function checks the schema guard and its override."""
+    path = tmp_path / "gdp.csv"
+    _update(path, _gdp([1.0, 2.0]))
+    with pytest.raises(incremental.SchemaChangeError, match=r"add \['flag'\]"):
+        _update(path, _gdp([1.0, 2.0]).assign(flag="p"))
+    with pytest.raises(incremental.SchemaChangeError, match=r"lack \['value'\]"):
+        _update(path, _gdp([1.0, 2.0]).drop(columns="value"))
+    merged = _update(path, _gdp([1.0, 2.0]).assign(flag="p"), allow_schema_change=True)
+    assert merged.revised == 2
+
+
+def test_update_frame_options(tmp_path: Path) -> None:
+    """This function checks a log in replace mode, a provenance record and the CSV-only rule."""
+    path = tmp_path / "gdp.csv"
+    _update(path, _gdp([1.0, 2.0]), log=True, record=[])
+    log = incremental.read_update_log(path)
+    assert log.columns.tolist() == [
+        "time", "file", "revisions", "vintage", "created", "written", "new",
+        "revised", "rows", "sha256",
+    ]  # fmt: skip
+    assert log["revisions"].tolist() == ["replace"]
+    assert log["vintage"].isna().all()
+    assert path.with_name("gdp.csv.provenance.json").exists()
+    with pytest.raises(ValueError, match="updates CSV files"):
+        _update(tmp_path / "gdp.parquet", _gdp([1.0, 2.0]))
+
+
+@pytest.mark.parametrize(
+    ("spec", "start"),
+    [
+        (730, "2022-07-01"),
+        ("730", "2022-07-01"),
+        ("730d", "2022-07-01"),
+        ("8w", "2024-05-05"),
+        ("18m", "2022-12-30"),
+        ("8Q", "2022-06-30"),
+        ("2y", "2022-06-30"),
+    ],
+)
+def test_lookback_start_reads_the_window(spec: int | str, start: str) -> None:
+    """This function checks the look-back units."""
+    assert incremental.lookback_start("2024-06-30", spec) == pd.Timestamp(start)
+
+
+@pytest.mark.parametrize("spec", ["two years", "-5d", "8x", True])
+def test_lookback_start_refuses_other_windows(spec: object) -> None:
+    """This function checks the look-back error."""
+    with pytest.raises(ValueError, match="lookback must be"):
+        incremental.lookback_start("2024-06-30", cast("Any", spec))
+
+
+def test_last_date_takes_the_series_that_lags_most(tmp_path: Path) -> None:
+    """This function checks last_date on missing, empty and filled files."""
+    path = tmp_path / "rates.csv"
+    assert incremental.last_date(path) is None
+    path.write_text("", encoding="utf-8")
+    assert incremental.last_date(path) is None
+    path.write_text("series_id,date,value\n", encoding="utf-8")
+    assert incremental.last_date(path, by=["series_id"]) is None
+    path.write_text(
+        "series_id,date,value\nA,2024-03-01,1\nA,2024-06-01,2\nB,2024-04-01,3\n",
+        encoding="utf-8",
+    )
+    assert incremental.last_date(path) == pd.Timestamp("2024-06-01")
+    assert incremental.last_date(path, by=["series_id"]) == pd.Timestamp("2024-04-01")

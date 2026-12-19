@@ -16,11 +16,22 @@ stamped with the ``vintage`` (the time it was fetched) at which it first
 appeared. Successive updates of one CSV then build a vintage dataset even for
 a source that publishes none. :func:`as_of` rebuilds the data as known at a
 given time, and :func:`revision_report` lists each revision with its previous
-value and the change.
+value and the change. Vintages a provider publishes (ALFRED's real-time
+periods, an SDMX query's history) are merged in with :func:`import_vintages`.
+
+:func:`update_frame` is the whole update of a CSV that every wrapper's
+``update_csv`` performs: read, check the columns, merge, write with
+reproducible bytes, and log the run. :func:`lookback_start` and
+:func:`last_date` give the date to re-fetch from.
 """
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import datetime as dt  # For telling a date vintage from a time
+import hashlib  # For the file hash in the run log
+import json  # For the run log's lines
+import re  # For date-only vintages and look-back windows
+from dataclasses import dataclass  # For UpdateResult
 from pathlib import Path  # For the CSV path of a prior extract
 from typing import (
     TYPE_CHECKING,
@@ -29,24 +40,64 @@ from typing import (
 
 import pandas as pd  # For the frames, the CSV reader and date parsing
 
+from wrapkit.io import frame_format, write_frame  # For writing the updated file
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence  # For type hints of column lists
 
+    from wrapkit.provenance import Retrieval  # For the record option's type
+
 __all__ = [
     "VINTAGE",
+    "SchemaChangeError",
+    "UpdateResult",
+    "Vintage",
     "as_of",
+    "import_vintages",
     "key_strings",
+    "last_date",
+    "lookback_start",
     "read_existing",
+    "read_update_log",
     "revision_report",
     "select_new",
+    "update_frame",
     "upsert",
 ]
 
 #: The default name of the column that stamps each kept row with its vintage.
 VINTAGE = "vintage"
 
-# How a vintage is written: ISO 8601 in UTC, to the second.
+#: A vintage or cut-off: a time, or a date (``datetime.date`` or
+#: ``"YYYY-MM-DD"``) for a whole day.
+type Vintage = str | dt.date | pd.Timestamp
+
+# How a vintage time is written: ISO 8601 in UTC, to the second.
 _VINTAGE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# A vintage given as a calendar date.
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# The column next to the vintage saying how it was obtained.
+_KIND_SUFFIX = "_kind"
+
+# The run log next to a data file, and its columns.
+_LOG_SUFFIX = ".updates.jsonl"
+_LOG_COLUMNS = (
+    "time",
+    "file",
+    "revisions",
+    "vintage",
+    "created",
+    "written",
+    "new",
+    "revised",
+    "rows",
+    "sha256",
+)
+
+# A look-back window: a count and an optional unit (days by default).
+_LOOKBACK = re.compile(r"(\d+)\s*([dDwWmMqQyY])?")
 
 # A whole number spelled as a decimal ("110.0", "-3.00"); group 1 is "110".
 _WHOLE_DECIMAL = r"^([+-]?\d+)\.0+$"
@@ -254,7 +305,8 @@ def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
     date_cols: Iterable[str] = ("date",),
     numeric_cols: Iterable[str] = (),
     revisions: Literal["replace", "keep"] = "replace",
-    vintage: str | pd.Timestamp | None = None,
+    value_cols: Sequence[str] | None = None,
+    vintage: Vintage | None = None,
     vintage_col: str = VINTAGE,
 ) -> pd.DataFrame:
     """
@@ -268,13 +320,18 @@ def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
 
     With ``revisions="keep"`` nothing stored is replaced. A fresh row is
     added, with ``vintage`` in ``vintage_col``, when its key is new or when
-    any of its other columns differs from the latest stored row of the key
+    one of its ``value_cols`` differs from the latest stored row of the key
     (compared as text, as keys are, so a CSV round trip is no revision); an
     unchanged row adds nothing, so the frame grows only by what the source
-    changed. Stored rows without a vintage (an extract written before
-    revisions were kept) count as older than any vintage. Rows are sorted by
-    ``sort_cols``, then by vintage. A key that ``fresh`` no longer holds keeps
-    its rows: a deletion at the source is not recorded.
+    changed. The ``<vintage_col>_kind`` column says how each vintage was
+    obtained: ``"backfilled"`` for the rows of the first fetch (history the
+    source already held, known no later than then), ``"fetched"`` for rows
+    added later, and ``"published"`` for provider vintages merged by
+    :func:`import_vintages`. Stored rows without a vintage (an extract
+    written before revisions were kept) count as older than any vintage.
+    Rows are sorted by ``sort_cols``, then by vintage. A key that ``fresh``
+    no longer holds keeps its rows: a deletion at the source is not
+    recorded.
 
     Args:
         existing (pd.DataFrame): The stored rows.
@@ -287,9 +344,14 @@ def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
             that are not numbers sort last.
         revisions (Literal["replace", "keep"]): ``"replace"`` (the default)
             overwrites a revised row; ``"keep"`` keeps every vintage.
-        vintage (str | pd.Timestamp | None): With ``"keep"``, when ``fresh``
-            was fetched (a naive time is taken as UTC); now when ``None``.
-            Written as ``YYYY-MM-DDTHH:MM:SSZ``.
+        value_cols (Sequence[str] | None): With ``"keep"``, the columns whose
+            change makes a revision; every column but the keys when ``None``.
+            A change in any other column alone (a status flag, a label) adds
+            no row, so the stored row keeps its old text there.
+        vintage (Vintage | None): With ``"keep"``, when ``fresh`` was
+            fetched; now when ``None``. A time is written as
+            ``YYYY-MM-DDTHH:MM:SSZ`` (a naive time is taken as UTC); a date
+            (``datetime.date`` or ``"YYYY-MM-DD"``) is kept as a date.
         vintage_col (str): With ``"keep"``, the column holding the vintage.
 
     Returns:
@@ -299,7 +361,8 @@ def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
         ValueError: If ``revisions`` is neither mode, if ``vintage`` is not a
             time, if ``vintage_col`` is a key column, or if a stored row's
             vintage is later than ``vintage`` (the order of vintages would
-            no longer be the order they were fetched in).
+            no longer be the order they were fetched in; merge provider
+            vintages with :func:`import_vintages` instead).
     """
     if revisions not in {"replace", "keep"}:
         msg = f"revisions must be 'replace' or 'keep', got {revisions!r}."
@@ -311,40 +374,202 @@ def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
         keys = key_strings(combined, key_cols, date_cols=dates)
         combined = combined[~keys.duplicated(keep="last").to_numpy()]
         return _sorted(combined, fresh, order_cols, dates, numeric_cols)
-    if vintage_col in key_cols:
-        msg = f"vintage_col {vintage_col!r} cannot be a key column."
-        raise ValueError(msg)
+    _check_vintage_col(vintage_col, key_cols)
     stamp = _vintage_text(vintage)
-    stored = existing.copy()
-    if vintage_col not in stored.columns:
-        stored[vintage_col] = pd.Series(pd.NA, index=stored.index, dtype="string")
+    stored = _with_vintage_cols(existing, vintage_col)
     known = _vintage_times(stored[vintage_col])
-    if known.notna().any() and known.max() > pd.Timestamp(stamp):
+    if known.notna().any() and known.max() > _vintage_times(pd.Series([stamp])).iloc[0]:
+        latest = stored[vintage_col][(known == known.max()).to_numpy()].iloc[0]
         msg = (
-            f"The stored rows hold vintage {known.max():{_VINTAGE_FORMAT}}, "
-            f"later than {stamp}; vintages must be added in the order they "
-            "were fetched."
+            f"The stored rows hold vintage {latest}, later than {stamp}; "
+            "vintages must be added in the order they were fetched (merge "
+            "provider vintages with import_vintages)."
         )
         raise ValueError(msg)
-    added = _changed_rows(stored, fresh, key_cols, dates, vintage_col)
+    added = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
     added[vintage_col] = stamp
+    added[vintage_col + _KIND_SUFFIX] = "backfilled" if stored.empty else "fetched"
     combined = pd.concat([stored, added], ignore_index=True)
     return _sorted(combined, fresh, [*order_cols, vintage_col], dates, numeric_cols)
 
 
-def _vintage_text(vintage: str | pd.Timestamp | None) -> str:
+def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
+    existing: pd.DataFrame,
+    vintages: pd.DataFrame,
+    key_cols: Sequence[str],
+    sort_cols: Sequence[str] | None = None,
+    *,
+    date_cols: Iterable[str] = ("date",),
+    numeric_cols: Iterable[str] = (),
+    value_cols: Sequence[str] | None = None,
+    vintage_col: str = VINTAGE,
+) -> pd.DataFrame:
     """
-    This function writes a vintage as ``YYYY-MM-DDTHH:MM:SSZ`` in UTC.
+    This function merges vintages a provider publishes into rows kept by ``upsert(..., revisions="keep")``.
+
+    Sources such as ALFRED (a FRED query's ``realtime_start``) or an SDMX
+    query with ``includeHistory`` return every past value with the date it
+    was published. Those dates can be older than vintages already stored, so
+    the rows are merged in vintage order rather than appended: each key's
+    rows are ordered by vintage, a row whose ``value_cols`` repeat the
+    key's previous row is dropped (it is no revision), and a row with the
+    same key and vintage as a stored one replaces it. Imported rows are
+    marked ``"published"`` in ``<vintage_col>_kind``.
 
     Args:
-        vintage (str | pd.Timestamp | None): A time (naive means UTC), or
+        existing (pd.DataFrame): The stored rows (with or without vintages).
+        vintages (pd.DataFrame): The provider's rows, with the date or time
+            each was published in ``vintage_col``.
+        key_cols (Sequence[str]): The identifying columns, without the
+            vintage.
+        sort_cols (Sequence[str] | None): Sort order; ``key_cols`` when
+            ``None``.
+        date_cols (Iterable[str]): Columns holding dates.
+        numeric_cols (Iterable[str]): Sort columns compared as numbers.
+        value_cols (Sequence[str] | None): The columns whose change makes a
+            revision; every column but the keys when ``None``.
+        vintage_col (str): The column holding the vintage.
+
+    Returns:
+        pd.DataFrame: The merged rows, sorted by ``sort_cols`` then vintage,
+        with a fresh index.
+
+    Raises:
+        ValueError: If ``vintage_col`` is a key column or missing from
+            ``vintages``, or if one of its values is not a date or time.
+    """
+    _check_vintage_col(vintage_col, key_cols)
+    if vintage_col not in vintages.columns:
+        msg = f"vintages has no {vintage_col!r} column."
+        raise ValueError(msg)
+    dates = tuple(date_cols)
+    order_cols = list(key_cols if sort_cols is None else sort_cols)
+    kind_col = vintage_col + _KIND_SUFFIX
+    imported = vintages.copy()
+    imported[vintage_col] = [_vintage_text(v) for v in imported[vintage_col]]
+    imported[kind_col] = "published"
+    combined = pd.concat(
+        [_with_vintage_cols(existing, vintage_col), imported], ignore_index=True
+    )
+    keys = key_strings(combined, key_cols, date_cols=dates)
+    stamps = combined[vintage_col].astype("string").fillna("")
+    combined = combined[~keys.assign(_v=stamps).duplicated(keep="last").to_numpy()]
+    order = _vintage_times(combined[vintage_col]).sort_values(
+        na_position="first", kind="stable"
+    )
+    ordered = combined.loc[order.index]
+    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates))
+    compared = _compared_cols(ordered, key_cols, vintage_col, value_cols)
+    text = key_strings(ordered, compared, date_cols=dates)
+    previous = text.groupby(group).shift()
+    repeated = (text == previous).all(axis=1) & previous.notna().all(axis=1)
+    kept = ordered[~repeated.to_numpy()]
+    return _sorted(kept, vintages, [*order_cols, vintage_col], dates, numeric_cols)
+
+
+def _check_vintage_col(vintage_col: str, key_cols: Sequence[str]) -> None:
+    """
+    This function refuses a vintage column that is also a key column.
+
+    Args:
+        vintage_col (str): The vintage column.
+        key_cols (Sequence[str]): The identifying columns.
+
+    Raises:
+        ValueError: If ``vintage_col`` is a key column.
+    """
+    if vintage_col in key_cols:
+        msg = f"vintage_col {vintage_col!r} cannot be a key column."
+        raise ValueError(msg)
+
+
+def _with_vintage_cols(frame: pd.DataFrame, vintage_col: str) -> pd.DataFrame:
+    """
+    This function returns a copy of ``frame`` with the vintage and kind columns, missing where absent.
+
+    Args:
+        frame (pd.DataFrame): Stored rows.
+        vintage_col (str): The vintage column.
+
+    Returns:
+        pd.DataFrame: The copy.
+    """
+    stored = frame.copy()
+    for col in (vintage_col, vintage_col + _KIND_SUFFIX):
+        if col not in stored.columns:
+            stored[col] = pd.Series(pd.NA, index=stored.index, dtype="string")
+    return stored
+
+
+def _compared_cols(
+    frame: pd.DataFrame,
+    key_cols: Sequence[str],
+    vintage_col: str,
+    value_cols: Sequence[str] | None,
+) -> list[str]:
+    """
+    This function lists the columns whose change makes a revision.
+
+    Args:
+        frame (pd.DataFrame): The rows compared.
+        key_cols (Sequence[str]): The identifying columns.
+        vintage_col (str): The vintage column, never compared (nor its kind).
+        value_cols (Sequence[str] | None): The chosen columns; every other
+            column when ``None``.
+
+    Returns:
+        list[str]: The columns of ``frame`` to compare.
+    """
+    skip = {*key_cols, vintage_col, vintage_col + _KIND_SUFFIX}
+    chosen = frame.columns if value_cols is None else value_cols
+    return [c for c in chosen if c in frame.columns and c not in skip]
+
+
+def _group_labels(keys: pd.DataFrame) -> pd.Series:
+    """
+    This function joins key strings into one label per row, for grouping.
+
+    Args:
+        keys (pd.DataFrame): Key columns as strings (:func:`key_strings`).
+
+    Returns:
+        pd.Series: One label per row, same index.
+    """
+    if keys.empty:
+        # agg on a frame without rows (or columns) gives a frame, not labels.
+        return pd.Series([], index=keys.index, dtype=object)
+    return keys.agg("\x1f".join, axis=1)
+
+
+def _is_date_only(value: object) -> bool:
+    """
+    This function tells whether a vintage or cut-off is a calendar date rather than a time.
+
+    Args:
+        value (object): A date, a time or text.
+
+    Returns:
+        bool: True for a ``datetime.date`` that is not a ``datetime`` and for
+        ``"YYYY-MM-DD"`` text.
+    """
+    if isinstance(value, str):
+        return _DATE_ONLY.fullmatch(value.strip()) is not None
+    return isinstance(value, dt.date) and not isinstance(value, dt.datetime)
+
+
+def _vintage_text(vintage: Vintage | None) -> str:
+    """
+    This function writes a vintage: a date as ``YYYY-MM-DD``, a time as ``YYYY-MM-DDTHH:MM:SSZ`` in UTC.
+
+    Args:
+        vintage (Vintage | None): A date, a time (naive means UTC), or
             ``None`` for now.
 
     Returns:
         str: The vintage.
 
     Raises:
-        ValueError: If ``vintage`` is not a time.
+        ValueError: If ``vintage`` is not a date or time.
     """
     if vintage is None:
         return pd.Timestamp.now(tz="UTC").strftime(_VINTAGE_FORMAT)
@@ -356,23 +581,59 @@ def _vintage_text(vintage: str | pd.Timestamp | None) -> str:
     if pd.isna(moment):
         msg = f"vintage must be a time, got {vintage!r}."
         raise ValueError(msg)
+    if _is_date_only(vintage):
+        return moment.strftime("%Y-%m-%d")
     moment = (
         moment.tz_localize("UTC") if moment.tzinfo is None else moment.tz_convert("UTC")
     )
     return moment.strftime(_VINTAGE_FORMAT)
 
 
-def _vintage_times(values: pd.Series) -> pd.Series:
+def _vintage_times(values: pd.Series, tz: str = "UTC") -> pd.Series:
     """
     This function reads a vintage column as UTC times; missing vintages stay missing.
 
+    A date-only vintage (``YYYY-MM-DD``) is read as the start of that day in
+    ``tz``.
+
     Args:
         values (pd.Series): Vintages as text or timestamps.
+        tz (str): The time zone of date-only vintages.
 
     Returns:
-        pd.Series: UTC timestamps.
+        pd.Series: UTC timestamps, same index.
     """
-    return pd.to_datetime(values, format="ISO8601", utc=True)
+    text = values.astype("string")
+    dated = text.str.fullmatch(r"\d{4}-\d{2}-\d{2}").fillna(value=False).astype(bool)
+    times = pd.to_datetime(text.where(~dated), format="ISO8601", utc=True)
+    if dated.any():
+        days = pd.to_datetime(text[dated], format="%Y-%m-%d").dt.tz_localize(tz)
+        times[dated] = days.dt.tz_convert("UTC")
+    return times
+
+
+def _known_by(times: pd.Series, when: Vintage, tz: str) -> pd.Series:
+    """
+    This function marks the vintages known at ``when``.
+
+    A date-only ``when`` covers that whole day in ``tz``; a time (naive means
+    UTC) includes vintages up to it. Missing vintages are always known.
+
+    Args:
+        times (pd.Series): Vintages as UTC times (:func:`_vintage_times`).
+        when (Vintage): The cut-off.
+        tz (str): The time zone of date-only vintages and cut-offs.
+
+    Returns:
+        pd.Series: A boolean mask, same index.
+    """
+    text = _vintage_text(when)
+    if _is_date_only(text):
+        day = pd.Timestamp(text).tz_localize(tz)
+        known = times < (day + pd.DateOffset(days=1)).tz_convert("UTC")
+    else:
+        known = times <= pd.Timestamp(text)
+    return times.isna() | known
 
 
 def _changed_rows(
@@ -381,34 +642,42 @@ def _changed_rows(
     key_cols: Sequence[str],
     dates: tuple[str, ...],
     vintage_col: str,
+    value_cols: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """
     This function returns the fresh rows whose key is new or whose values differ from the latest stored ones.
 
     Args:
-        stored (pd.DataFrame): The stored rows, with a vintage column.
+        stored (pd.DataFrame): The stored rows; ordered by ``vintage_col``
+            when they have one, else taken in order.
         fresh (pd.DataFrame): The fresh rows; on a repeated key the last wins.
         key_cols (Sequence[str]): The identifying columns.
         dates (tuple[str, ...]): Columns holding dates.
-        vintage_col (str): The vintage column, never compared.
+        vintage_col (str): The vintage column, never compared (nor its kind).
+        value_cols (Sequence[str] | None): The columns compared; every other
+            column of ``fresh`` when ``None``.
 
     Returns:
-        pd.DataFrame: A copy of the rows to add, without a vintage column.
+        pd.DataFrame: A copy of the rows to add, without the vintage columns.
     """
-    fresh = fresh.drop(columns=[vintage_col], errors="ignore")
+    fresh = fresh.drop(
+        columns=[vintage_col, vintage_col + _KIND_SUFFIX], errors="ignore"
+    )
     fresh_keys = key_strings(fresh, key_cols, date_cols=dates)
     fresh = fresh[~fresh_keys.duplicated(keep="last").to_numpy()]
     if stored.empty:
         return fresh.copy()
-    order = _vintage_times(stored[vintage_col]).sort_values(
-        na_position="first", kind="stable"
-    )
-    ordered = stored.loc[order.index]
+    ordered = stored
+    if vintage_col in stored.columns:
+        order = _vintage_times(stored[vintage_col]).sort_values(
+            na_position="first", kind="stable"
+        )
+        ordered = stored.loc[order.index]
     latest_keys = key_strings(ordered, key_cols, date_cols=dates)
     latest = ordered[~latest_keys.duplicated(keep="last").to_numpy()]
-    value_cols = [c for c in fresh.columns if c not in key_cols]
-    compared = [*key_cols, *value_cols]
-    missing = [c for c in value_cols if c not in latest.columns]
+    compared_values = _compared_cols(fresh, key_cols, vintage_col, value_cols)
+    compared = [*key_cols, *compared_values]
+    missing = [c for c in compared_values if c not in latest.columns]
     if missing:
         # A column the stored rows lack holds no value yet: any fresh value
         # in it is a change.
@@ -420,12 +689,12 @@ def _changed_rows(
     # its ISO text after a CSV round trip, are the same value.
     now = key_strings(fresh, compared, date_cols=dates)
     then = key_strings(latest, compared, date_cols=dates)
-    then = then.rename(columns={c: f"_then_{c}" for c in value_cols})
+    then = then.rename(columns={c: f"_then_{c}" for c in compared_values})
     merged = now.reset_index().merge(
         then, on=list(key_cols), how="left", indicator=True
     )
     changed = merged["_merge"] == "left_only"
-    for col in value_cols:
+    for col in compared_values:
         changed |= merged[col] != merged[f"_then_{col}"]
     return fresh.loc[merged.loc[changed.to_numpy(), "index"]].copy()
 
@@ -472,38 +741,45 @@ def _sorted(
 def as_of(
     frame: pd.DataFrame,
     key_cols: Sequence[str],
-    when: str | pd.Timestamp | None = None,
+    when: Vintage | None = None,
     *,
     vintage_col: str = VINTAGE,
     date_cols: Iterable[str] = ("date",),
+    tz: str = "UTC",
 ) -> pd.DataFrame:
     """
     This function returns the data as it was known at ``when``: each key's latest row by then.
 
-    Rows without a vintage count as older than any vintage, so they are
-    always known. A key whose first vintage is later than ``when`` is left
-    out.
+    A date-only ``when`` (``datetime.date`` or ``"YYYY-MM-DD"``) covers that
+    whole day in ``tz``, so a value published or fetched during the day is
+    known; a time includes vintages up to it. Date-only vintages (published
+    dates from :func:`import_vintages`) count from the start of their day in
+    ``tz``: pass the provider's zone, such as ``"America/Chicago"`` for
+    ALFRED. Rows without a vintage count as older than any vintage, so they
+    are always known. A key whose first vintage is later than ``when`` is
+    left out.
 
     Args:
         frame (pd.DataFrame): Rows kept by ``upsert(..., revisions="keep")``.
         key_cols (Sequence[str]): The identifying columns.
-        when (str | pd.Timestamp | None): The time (naive means UTC); the
+        when (Vintage | None): The date or time (a naive time is UTC); the
             latest vintage of every key when ``None``.
         vintage_col (str): The column holding the vintage.
         date_cols (Iterable[str]): Key columns holding dates.
+        tz (str): The time zone of dates, in ``when`` and in date-only
+            vintages.
 
     Returns:
         pd.DataFrame: One row per key, in ``frame``'s order, with a fresh
         index; the vintage column says which vintage each row comes from.
 
     Raises:
-        ValueError: If ``when`` is not a time.
+        ValueError: If ``when`` is not a date or time.
     """  # ruff: ignore[docstring-extraneous-exception] - raised by _vintage_text
-    times = _vintage_times(frame[vintage_col])
+    times = _vintage_times(frame[vintage_col], tz)
     known = frame
     if when is not None:
-        cutoff = pd.Timestamp(_vintage_text(when))
-        known = frame[(times.isna() | (times <= cutoff)).to_numpy()]
+        known = frame[_known_by(times, when, tz).to_numpy()]
         times = times[known.index]
     order = times.sort_values(na_position="first", kind="stable").index
     keys = key_strings(known.loc[order], key_cols, date_cols=date_cols)
@@ -531,22 +807,21 @@ def revision_report(
 
     Returns:
         pd.DataFrame: The key columns, ``vintage_col`` (when the revised value
-        was fetched), ``previous`` and ``revised`` (the value before and
-        after) and ``change`` (``revised - previous`` where both are numbers,
-        else missing), ordered by key and vintage; empty with those columns
-        when nothing was revised. A row that changed only in other columns
-        is not listed.
+        was fetched or published), ``previous`` and ``revised`` (the value
+        before and after) and ``change`` (``revised - previous`` where both
+        are numbers, else missing), ordered by key and vintage; empty with
+        those columns when nothing was revised. A row that changed only in
+        other columns is not listed.
     """
     dates = tuple(date_cols)
     times = _vintage_times(frame[vintage_col])
     order = times.sort_values(na_position="first", kind="stable").index
     ordered = frame.loc[order]
-    keys = key_strings(ordered, key_cols, date_cols=dates)
-    group = keys.apply(tuple, axis=1)
+    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates)).to_numpy()
     text = key_strings(ordered, [value_col], date_cols=dates)[value_col]
-    previous_text = text.groupby(group.to_numpy()).shift()
+    previous_text = text.groupby(group).shift()
     revised = previous_text.notna() & (text != previous_text)
-    previous = ordered[value_col].groupby(group.to_numpy()).shift()
+    previous = ordered[value_col].groupby(group).shift()
     report = ordered.loc[revised, [*key_cols, vintage_col]].copy()
     report["previous"] = previous[revised]
     report["revised"] = ordered.loc[revised, value_col]
@@ -557,3 +832,357 @@ def revision_report(
     return report.loc[
         sort.sort_values(list(sort.columns), kind="stable").index
     ].reset_index(drop=True)
+
+
+class SchemaChangeError(ValueError):
+    """This class is the error :func:`update_frame` raises when the fresh rows' columns differ from the stored ones."""
+
+
+@dataclass(frozen=True, eq=False)
+class UpdateResult:
+    """
+    This class is the outcome of one :func:`update_frame` run.
+
+    Attributes:
+        path (Path): The file updated (or that would be, on a dry run).
+        changes (pd.DataFrame): The fresh rows that are new or revised; all
+            fresh rows when the file was created.
+        new (int): Rows whose key the file did not hold.
+        revised (int): Rows whose key it held with other values.
+        rows (int): Rows in the file after the update.
+        created (bool): The file was missing, empty or held no rows.
+        written (bool): The file was written (not on a dry run, nor when
+            nothing changed).
+        dry_run (bool): Nothing was written or logged.
+        vintage (str | None): With ``revisions="keep"``, the vintage stamped
+            on the added rows.
+    """
+
+    path: Path
+    changes: pd.DataFrame
+    new: int
+    revised: int
+    rows: int
+    created: bool
+    written: bool
+    dry_run: bool = False
+    vintage: str | None = None
+
+    def summary(self) -> str:
+        """
+        This method returns the one-line status a wrapper's ``update-csv`` command prints.
+
+        Returns:
+            str: Such as ``"Added 3 new and 1 revised rows -> data/gdp.csv
+            (412 rows)"``.
+        """
+        if self.dry_run:
+            target = f"{self.path} (a new file)" if self.created else str(self.path)
+            return (
+                f"Would add {self.new:,} new and {self.revised:,} revised rows "
+                f"to {target}"
+            )
+        if self.created:
+            return f"Created {self.path} with {self.rows:,} rows"
+        if not self.written:
+            return f"{self.path} is up to date ({self.rows:,} rows)"
+        return (
+            f"Added {self.new:,} new and {self.revised:,} revised rows -> "
+            f"{self.path} ({self.rows:,} rows)"
+        )
+
+
+def update_frame(  # ruff: ignore[too-many-arguments,too-many-locals] - keyword-only options of one update
+    path: str | Path,
+    fresh: pd.DataFrame,
+    key_cols: Sequence[str],
+    sort_cols: Sequence[str] | None = None,
+    *,
+    value_cols: Sequence[str] | None = None,
+    number_cols: Sequence[str] = (),
+    text_cols: Iterable[str] = (),
+    date_cols: Iterable[str] = ("date",),
+    numeric_cols: Iterable[str] = (),
+    revisions: Literal["replace", "keep"] = "replace",
+    vintage: Vintage | None = None,
+    vintage_col: str = VINTAGE,
+    dry_run: bool = False,
+    allow_schema_change: bool = False,
+    record: bool | Iterable[Retrieval] = False,
+    log: bool | None = None,
+) -> UpdateResult:
+    """
+    This function updates a CSV with fresh rows: the body every wrapper's ``update_csv`` shares.
+
+    It reads the stored rows (:func:`read_existing`; a missing, empty or
+    header-only file is a first run), checks that the fresh rows have the
+    same columns, finds the rows that are new or revised (compared as text,
+    as :func:`upsert` does), merges them with :func:`upsert` and writes the
+    file with :func:`~wrapkit.io.write_frame`, so it has the same bytes on
+    every run and can carry a provenance record. A file that nothing changed
+    is not rewritten. Each run, including one that found nothing new, can be
+    appended to ``<file>.updates.jsonl`` (:func:`read_update_log`); with
+    ``revisions="keep"`` that log tells "unchanged at that time" apart from
+    "not checked at that time".
+
+    Args:
+        path (str | Path): The CSV to create or update.
+        fresh (pd.DataFrame): The rows just fetched.
+        key_cols (Sequence[str]): The identifying columns.
+        sort_cols (Sequence[str] | None): Sort order; ``key_cols`` when
+            ``None``.
+        value_cols (Sequence[str] | None): The columns whose change makes a
+            revision; every column but the keys when ``None``.
+        number_cols (Sequence[str]): Columns parsed back into numbers when
+            the CSV is read (such as ``"value"``).
+        text_cols (Iterable[str]): Columns read as text either way.
+        date_cols (Iterable[str]): Columns holding dates.
+        numeric_cols (Iterable[str]): Sort columns compared as numbers.
+        revisions (Literal["replace", "keep"]): ``"replace"`` overwrites a
+            revised row; ``"keep"`` keeps every vintage (see :func:`upsert`).
+        vintage (Vintage | None): With ``"keep"``, when ``fresh`` was
+            fetched; now when ``None``.
+        vintage_col (str): With ``"keep"``, the column holding the vintage.
+        dry_run (bool): Count the changes but write and log nothing.
+        allow_schema_change (bool): Merge even when ``fresh`` adds or lacks
+            columns, which then hold missing values in the other rows.
+        record (bool | Iterable[Retrieval]): Passed to
+            :func:`~wrapkit.io.write_frame`: write a provenance record next
+            to the file.
+        log (bool | None): Append the run to ``<file>.updates.jsonl``;
+            ``None`` logs with ``revisions="keep"`` only.
+
+    Returns:
+        UpdateResult: What changed; :meth:`UpdateResult.summary` gives the
+        status line.
+
+    Raises:
+        SchemaChangeError: If the stored rows have other columns than
+            ``fresh`` (vintage columns aside) and ``allow_schema_change`` is
+            false.
+        ValueError: If ``path`` is not a CSV, or as :func:`upsert` does.
+    """  # ruff: ignore[docstring-extraneous-exception] - raised by _check_schema
+    path = Path(path)
+    if frame_format(path) != "csv":
+        msg = f"update_frame updates CSV files, got {path}."
+        raise ValueError(msg)
+    dates = tuple(date_cols)
+    keep = revisions == "keep"
+    stamp = _vintage_text(vintage) if keep else None
+    stored = read_existing(path, fresh, number_cols, text_cols=text_cols)
+    created = stored.empty
+    if not created and not allow_schema_change:
+        _check_schema(path, stored, fresh, vintage_col)
+    changes = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
+    known = set(_group_labels(key_strings(stored, key_cols, date_cols=dates)))
+    fresh_new = ~_group_labels(key_strings(changes, key_cols, date_cols=dates)).isin(
+        known
+    )
+    new = int(fresh_new.sum())
+    revised = len(changes) - new
+    rows = len(stored) + (len(changes) if keep else new)
+    written = not dry_run and (created or not changes.empty)
+    if written:
+        merged = upsert(
+            stored,
+            fresh,
+            key_cols,
+            sort_cols,
+            date_cols=dates,
+            numeric_cols=numeric_cols,
+            revisions=revisions,
+            value_cols=value_cols,
+            vintage=stamp,
+            vintage_col=vintage_col,
+        )
+        rows = len(merged)
+        write_frame(merged, path, "csv", record=record)
+    result = UpdateResult(
+        path=path,
+        changes=changes.reset_index(drop=True),
+        new=new,
+        revised=revised,
+        rows=rows,
+        created=created,
+        written=written,
+        dry_run=dry_run,
+        vintage=stamp,
+    )
+    if not dry_run and (keep if log is None else log):
+        _append_log(result, revisions)
+    return result
+
+
+def _check_schema(
+    path: Path, stored: pd.DataFrame, fresh: pd.DataFrame, vintage_col: str
+) -> None:
+    """
+    This function refuses fresh rows whose columns differ from the stored ones.
+
+    Args:
+        path (Path): The stored file, for the message.
+        stored (pd.DataFrame): The stored rows.
+        fresh (pd.DataFrame): The fresh rows.
+        vintage_col (str): The vintage column, ignored (with its kind).
+
+    Raises:
+        SchemaChangeError: If a column is in one and not the other.
+    """
+    skip = {vintage_col, vintage_col + _KIND_SUFFIX}
+    have = [c for c in stored.columns if c not in skip]
+    gained = [c for c in fresh.columns if c not in have and c not in skip]
+    lost = [c for c in have if c not in fresh.columns]
+    if gained or lost:
+        msg = (
+            f"The fresh rows do not have the columns of {path}: they add "
+            f"{gained} and lack {lost}. A changed query or a source that "
+            "renamed a dimension would mix incomparable rows; pass "
+            "allow_schema_change=True to merge them anyway."
+        )
+        raise SchemaChangeError(msg)
+
+
+def _log_path(path: Path) -> Path:
+    """
+    This function returns the run log of a data file.
+
+    Args:
+        path (Path): The data file, or its log.
+
+    Returns:
+        Path: ``<file>.updates.jsonl``.
+    """
+    if path.name.endswith(_LOG_SUFFIX):
+        return path
+    return path.with_name(path.name + _LOG_SUFFIX)
+
+
+def _append_log(result: UpdateResult, revisions: str) -> None:
+    """
+    This function appends one run to the data file's run log.
+
+    Args:
+        result (UpdateResult): The run.
+        revisions (str): The revisions mode.
+    """
+    digest = (
+        hashlib.sha256(result.path.read_bytes()).hexdigest()
+        if result.path.exists()
+        else None
+    )
+    entry = {
+        "time": pd.Timestamp.now(tz="UTC").strftime(_VINTAGE_FORMAT),
+        "file": result.path.name,
+        "revisions": revisions,
+        "vintage": result.vintage,
+        "created": result.created,
+        "written": result.written,
+        "new": result.new,
+        "revised": result.revised,
+        "rows": result.rows,
+        "sha256": digest,
+    }
+    with _log_path(result.path).open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def read_update_log(path: str | Path) -> pd.DataFrame:
+    """
+    This function reads the run log :func:`update_frame` keeps next to a data file.
+
+    Args:
+        path (str | Path): The data file or its ``.updates.jsonl`` log.
+
+    Returns:
+        pd.DataFrame: One row per run, oldest first: ``time``, ``file``,
+        ``revisions``, ``vintage``, ``created``, ``written``, ``new``,
+        ``revised``, ``rows`` and ``sha256`` (of the file after the run);
+        empty with those columns when there is no log.
+    """
+    log = _log_path(Path(path))
+    if not log.exists():
+        return pd.DataFrame(columns=list(_LOG_COLUMNS))
+    entries = [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return pd.DataFrame(entries, columns=list(_LOG_COLUMNS))
+
+
+def lookback_start(last: str | dt.date | pd.Timestamp, spec: int | str) -> pd.Timestamp:
+    """
+    This function returns where an update re-fetches from: ``spec`` before the last stored date.
+
+    Sources revise recent history, so an update re-fetches a window before
+    the last stored date rather than only what follows it. A window in days
+    suits daily data; for monthly, quarterly or annual series ``spec`` can
+    name the unit instead.
+
+    Args:
+        last (str | dt.date | pd.Timestamp): The last stored date.
+        spec (int | str): A number of days (``730`` or ``"730"``), or a count
+            and unit: ``"730d"``, ``"8w"``, ``"18m"`` (months), ``"8q"``
+            (quarters) or ``"2y"``, in either case.
+
+    Returns:
+        pd.Timestamp: The first date to re-fetch.
+
+    Raises:
+        ValueError: If ``spec`` is not such a window, or is negative.
+    """
+    match = _LOOKBACK.fullmatch(str(spec).strip())
+    if isinstance(spec, bool) or match is None:
+        msg = (
+            f"lookback must be a number of days or a count and unit such as "
+            f"'730d', '8q' or '2y', got {spec!r}."
+        )
+        raise ValueError(msg)
+    count, unit = int(match.group(1)), (match.group(2) or "d").lower()
+    offsets = {
+        "d": pd.DateOffset(days=count),
+        "w": pd.DateOffset(weeks=count),
+        "m": pd.DateOffset(months=count),
+        "q": pd.DateOffset(months=3 * count),
+        "y": pd.DateOffset(years=count),
+    }
+    return pd.Timestamp(last) - offsets[unit]
+
+
+def last_date(
+    path: str | Path,
+    date_col: str = "date",
+    by: Sequence[str] = (),
+) -> pd.Timestamp | None:
+    """
+    This function returns the last date stored in a CSV, for the series that lags most.
+
+    With ``by`` (such as ``["series_id"]``), the last date of each series is
+    taken and the earliest of them returned, so an update re-fetches enough
+    for every series.
+
+    Args:
+        path (str | Path): The CSV.
+        date_col (str): The date column.
+        by (Sequence[str]): Columns identifying a series.
+
+    Returns:
+        pd.Timestamp | None: The date; ``None`` when the file is missing,
+        empty, holds no rows or no dates.
+    """
+    path = Path(path)
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    frame = pd.read_csv(
+        path,
+        dtype=str,
+        keep_default_na=False,
+        na_values=[""],
+        usecols=[date_col, *by],
+    )
+    stamps = _date_text(frame[date_col])
+    frame = frame.assign(**{date_col: pd.to_datetime(stamps, format="ISO8601")})
+    latest = (
+        frame.groupby(list(by))[date_col].max().min() if by else frame[date_col].max()
+    )
+    return None if pd.isna(latest) else pd.Timestamp(latest)

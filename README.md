@@ -161,22 +161,35 @@ against the hashes.
 Statistics offices revise published values. By default `upsert` replaces a
 revised row, so a stored extract always holds the latest values. With
 `revisions="keep"` it keeps every value ever fetched instead: a row is added
-only when its key is new or its values changed, stamped with a `vintage`
-column (when it was fetched). Repeated updates of one CSV then build a
-vintage dataset, even for a source that publishes none:
+only when its key is new or one of its `value_cols` changed, stamped with a
+`vintage` column (when it was fetched). Repeated updates of one CSV then
+build a vintage dataset, even for a source that publishes none:
 
 ```python
 from wrapkit import incremental
 
+keys = ["date", "code"]
+result = incremental.update_frame(
+    "data/gdp.csv",
+    fresh,
+    keys,
+    value_cols=["value"],
+    number_cols=["value"],
+    revisions="keep",
+)
+print(result.summary())  # Added 0 new and 2 revised rows -> data/gdp.csv (418 rows)
+
 stored = incremental.read_existing("data/gdp.csv", fresh, ["value"])
-merged = incremental.upsert(stored, fresh, ["date", "code"], revisions="keep")
-real_time = incremental.as_of(merged, ["date", "code"], "2025-03-31")
-revisions = incremental.revision_report(merged, ["date", "code"])
+real_time = incremental.as_of(stored, keys, "2025-03-31")
+revisions = incremental.revision_report(stored, keys)
 ```
 
-`as_of` returns each key's latest row as of a date, and `revision_report`
-lists each revision with its previous value, the revised value and the
-change.
+`as_of` returns each key's latest row as of a date (a date covers the whole
+day, in the time zone `tz`), and `revision_report` lists each revision with
+its previous value, the revised value and the change. Each update is also
+logged in `data/gdp.csv.updates.jsonl`, so the log shows when the data was
+checked and found unchanged. For a source that publishes its own vintages,
+such as ALFRED, `import_vintages` merges them in by publication date.
 
 <!-- docs-users-end -->
 
@@ -192,14 +205,14 @@ private repositories for now.
 ### Energy
 
 - [`dgeg-fuel-api`](https://github.com/hmorao95/dgeg-fuel-api) ([docs](https://hmorao95.github.io/dgeg-fuel-api/), [PyPI](https://pypi.org/project/dgeg-fuel-api/)): DGEG fuel prices (Portugal)
-- `entsoe-api`: ENTSO-E Transparency Platform (European electricity)
-- `entsog-api`: ENTSOG Transparency Platform (European gas)
 - `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
 - [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/), [PyPI](https://pypi.org/project/pyeia-client/)): U.S. Energy Information Administration, API v2
 - `pyelexon-client`: Elexon Insights Solution (GB electricity)
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
+- [`pyentsoe-client`](https://github.com/hmorao95/pyentsoe-client) ([docs](https://hmorao95.github.io/pyentsoe-client/), [PyPI](https://pypi.org/project/pyentsoe-client/)): ENTSO-E Transparency Platform (European electricity)
+- [`pyentsog-client`](https://github.com/hmorao95/pyentsog-client) ([docs](https://hmorao95.github.io/pyentsog-client/), [PyPI](https://pypi.org/project/pyentsog-client/)): ENTSOG Transparency Platform (European gas)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
 - `pyomie-client`: OMIE (Iberian electricity market)
 - `pysmard-client`: SMARD, Bundesnetzagentur (German electricity market)
@@ -217,7 +230,7 @@ private repositories for now.
 - [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/), [PyPI](https://pypi.org/project/eurostat-client/)): Eurostat
 - [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client) ([docs](https://hmorao95.github.io/gus-bdl-client/), [PyPI](https://pypi.org/project/gus-bdl-client/)): Local Data Bank, BDL (Statistics Poland)
 - [`ine-es-client`](https://github.com/hmorao95/ine-es-client) ([docs](https://hmorao95.github.io/ine-es-client/), [PyPI](https://pypi.org/project/ine-es-client/)): INE JSON API (Statistics Spain)
-- `ine-pt-client`: Statistics Portugal
+- [`ine-pt-client`](https://github.com/hmorao95/ine-pt-client) ([docs](https://hmorao95.github.io/ine-pt-client/), [PyPI](https://pypi.org/project/ine-pt-client/)): Statistics Portugal
 - [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/), [PyPI](https://pypi.org/project/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
 - [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/), [PyPI](https://pypi.org/project/istat-client/)): IstatData, SDMX (Italy)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
@@ -225,7 +238,7 @@ private repositories for now.
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
-- `pyoecd-client`: OECD Data Explorer
+- [`pyoecd-client`](https://github.com/hmorao95/pyoecd-client) ([docs](https://hmorao95.github.io/pyoecd-client/), [PyPI](https://pypi.org/project/pyoecd-client/)): OECD Data Explorer
 - `pystatcan-client`: Statistics Canada (Web Data Service)
 - `ssb-api-client`: Statistics Norway (SSB)
 
@@ -237,7 +250,7 @@ private repositories for now.
 - [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/), [PyPI](https://pypi.org/project/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
 - [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/), [PyPI](https://pypi.org/project/norgesbank-client/)): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
-- `pycftc-client`: CFTC Commitments of Traders
+- [`pycftc-client`](https://github.com/hmorao95/pycftc-client) ([docs](https://hmorao95.github.io/pycftc-client/), [PyPI](https://pypi.org/project/pycftc-client/)): CFTC Commitments of Traders
 - [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/), [PyPI](https://pypi.org/project/pyecb-client/)): ECB Data Portal
 - [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/), [PyPI](https://pypi.org/project/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
 - [`riksbank-client`](https://github.com/hmorao95/riksbank-client) ([docs](https://hmorao95.github.io/riksbank-client/), [PyPI](https://pypi.org/project/riksbank-client/)): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
@@ -336,7 +349,7 @@ with separate limits per endpoint declares them in a `rate_limits` table of
 | `wrapkit.log` | `package_logger`, `configure_logging` (colored console, plain DEBUG log file) and `RedactFilter`, which masks keys and registered secrets in the HTTP libraries' logs |
 | `wrapkit.cache` | `DiskCache` (JSON files named by a digest that leaves secrets out) and `resolve_cache_dir` |
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` |
-| `wrapkit.incremental` | `read_existing`, `select_new` and `upsert` for incremental updates of a stored extract; `revisions="keep"`, `as_of` and `revision_report` for vintages |
+| `wrapkit.incremental` | `update_frame`, the whole update of a stored CSV (dry run, column guard, run log, status line), with `read_existing`, `select_new`, `upsert`, `lookback_start` and `last_date`; `revisions="keep"`, `import_vintages`, `as_of` and `revision_report` for vintages |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON; byte-stable, atomic, optionally with a provenance record) and `frame_digest` |
 | `wrapkit.provenance` | `Retrieval` records of every answer, `Recorder` / `session_recorder`, and `write_record` / `read_record` for `<file>.provenance.json` |
 | `wrapkit.snapshot` | `Snapshot`: records raw answers and replays them without the network or a key; `python -m wrapkit.snapshot` lists and verifies one |
