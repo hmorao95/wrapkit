@@ -205,7 +205,6 @@ private repositories for now.
 ### Energy
 
 - [`dgeg-fuel-api`](https://github.com/hmorao95/dgeg-fuel-api) ([docs](https://hmorao95.github.io/dgeg-fuel-api/), [PyPI](https://pypi.org/project/dgeg-fuel-api/)): DGEG fuel prices (Portugal)
-- `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
 - [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/), [PyPI](https://pypi.org/project/pyeia-client/)): U.S. Energy Information Administration, API v2
@@ -213,6 +212,7 @@ private repositories for now.
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
 - [`pyentsoe-client`](https://github.com/hmorao95/pyentsoe-client) ([docs](https://hmorao95.github.io/pyentsoe-client/), [PyPI](https://pypi.org/project/pyentsoe-client/)): ENTSO-E Transparency Platform (European electricity)
 - [`pyentsog-client`](https://github.com/hmorao95/pyentsog-client) ([docs](https://hmorao95.github.io/pyentsog-client/), [PyPI](https://pypi.org/project/pyentsog-client/)): ENTSOG Transparency Platform (European gas)
+- [`pyesios-client`](https://github.com/hmorao95/pyesios-client) ([docs](https://hmorao95.github.io/pyesios-client/), [PyPI](https://pypi.org/project/pyesios-client/)): ESIOS, Red Eléctrica (Spanish electricity)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
 - `pyomie-client`: OMIE (Iberian electricity market)
 - `pysmard-client`: SMARD, Bundesnetzagentur (German electricity market)
