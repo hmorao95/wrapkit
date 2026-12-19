@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `wrapkit.incremental.update_frame(path, fresh, key_cols, ...)` performs the
+  whole update of a CSV that each wrapper's `update_csv` has written for
+  itself:
+  - It reads the stored rows; a missing, empty or header-only file is a first
+    run.
+  - It refuses fresh rows whose columns differ from the stored ones with
+    `SchemaChangeError` (a `ValueError`), unless `allow_schema_change=True`.
+  - It finds the new and revised rows (compared as text), merges them with
+    `upsert`, and writes the file with `write_frame` (reproducible bytes,
+    optional provenance `record`). A file nothing changed is not rewritten.
+  - `dry_run=True` counts the changes and writes nothing.
+  - It returns an `UpdateResult` with the changed rows, the `new`, `revised`
+    and `rows` counts, and `summary()`, the one-line status a wrapper's
+    `update-csv` command prints (`Added 3 new and 1 revised rows -> path (412
+    rows)`).
+  - Each run, including one that changed nothing, can be appended to
+    `<file>.updates.jsonl` (time, vintage, counts, file SHA-256); `log=None`,
+    the default, logs with `revisions="keep"` only. `read_update_log` reads it.
+- `wrapkit.incremental.lookback_start(last, spec)`: the date an update
+  re-fetches from, with the window in days (`730`, `"730d"`) or in weeks,
+  months, quarters or years (`"8w"`, `"18m"`, `"8q"`, `"2y"`).
+  `last_date(path, date_col="date", by=())` gives the last stored date of the
+  series that lags most.
+- `wrapkit.incremental.import_vintages(existing, vintages, key_cols)` merges
+  vintages a provider publishes (ALFRED's `realtime_start`, an SDMX query's
+  history) into rows kept by `upsert(..., revisions="keep")`, in vintage order,
+  so they may be older than vintages already stored. A row repeating its
+  key's previous values is dropped, and a re-imported vintage replaces the
+  stored one.
+- `upsert(..., revisions="keep", value_cols=...)`: only these columns make a
+  revision, so a status flag or label that changes alone adds no row.
+- `as_of(..., tz="UTC")`: the time zone of date cut-offs and date vintages.
+- `Vintage`, the type of a vintage or cut-off: a time, or a date.
+
 ### Changed
 
 - `wrapkit.layout.STANDARD_BADGES` adds a `Downloads` badge (pepy.tech
@@ -15,6 +51,16 @@ All notable changes to this project are documented here. The format follows
   until they are added. `Badge` has a new `pypi` field: the `PyPI` and
   `Downloads` badges are left out of the expected set where `pypi = false`.
   Rule G1 also flags a pepy.tech badge for another project.
+- In `revisions="keep"` mode, rows carry a `<vintage_col>_kind` column (by
+  default `vintage_kind`): `backfilled` for the rows of the first fetch,
+  `fetched` for rows added later, `published` for rows from
+  `import_vintages`. Stored rows from 0.10.1 have none; it stays missing for
+  them.
+- A vintage given as a date (`datetime.date` or `"YYYY-MM-DD"`) is now stored
+  as that date instead of as midnight UTC (`2024-04-30`, not
+  `2024-04-30T00:00:00Z`). A date vintage counts from the start of its day in
+  `as_of`'s `tz`, and a date cut-off in `as_of` now covers the whole day, so
+  a value fetched during that day is known.
 
 ## [0.10.2] - 2026-12-19
 

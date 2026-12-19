@@ -161,22 +161,31 @@ against the hashes.
 Statistics offices revise published values. By default `upsert` replaces a
 revised row, so a stored extract always holds the latest values. With
 `revisions="keep"` it keeps every value ever fetched instead: a row is added
-only when its key is new or its values changed, stamped with a `vintage`
-column (when it was fetched). Repeated updates of one CSV then build a
-vintage dataset, even for a source that publishes none:
+only when its key is new or one of its `value_cols` changed, stamped with a
+`vintage` column (when it was fetched). Repeated updates of one CSV then
+build a vintage dataset, even for a source that publishes none:
 
 ```python
 from wrapkit import incremental
 
+keys = ["date", "code"]
+result = incremental.update_frame(
+    "data/gdp.csv", fresh, keys, value_cols=["value"], number_cols=["value"],
+    revisions="keep",
+)
+print(result.summary())  # Added 0 new and 2 revised rows -> data/gdp.csv (418 rows)
+
 stored = incremental.read_existing("data/gdp.csv", fresh, ["value"])
-merged = incremental.upsert(stored, fresh, ["date", "code"], revisions="keep")
-real_time = incremental.as_of(merged, ["date", "code"], "2025-03-31")
-revisions = incremental.revision_report(merged, ["date", "code"])
+real_time = incremental.as_of(stored, keys, "2025-03-31")
+revisions = incremental.revision_report(stored, keys)
 ```
 
-`as_of` returns each key's latest row as of a date, and `revision_report`
-lists each revision with its previous value, the revised value and the
-change.
+`as_of` returns each key's latest row as of a date (a date covers the whole
+day, in the time zone `tz`), and `revision_report` lists each revision with
+its previous value, the revised value and the change. Each update is also
+logged in `data/gdp.csv.updates.jsonl`, so the log shows when the data was
+checked and found unchanged. For a source that publishes its own vintages,
+such as ALFRED, `import_vintages` merges them in by publication date.
 
 <!-- docs-users-end -->
 
@@ -336,7 +345,7 @@ with separate limits per endpoint declares them in a `rate_limits` table of
 | `wrapkit.log` | `package_logger`, `configure_logging` (colored console, plain DEBUG log file) and `RedactFilter`, which masks keys and registered secrets in the HTTP libraries' logs |
 | `wrapkit.cache` | `DiskCache` (JSON files named by a digest that leaves secrets out) and `resolve_cache_dir` |
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` |
-| `wrapkit.incremental` | `read_existing`, `select_new` and `upsert` for incremental updates of a stored extract; `revisions="keep"`, `as_of` and `revision_report` for vintages |
+| `wrapkit.incremental` | `update_frame`, the whole update of a stored CSV (dry run, column guard, run log, status line), with `read_existing`, `select_new`, `upsert`, `lookback_start` and `last_date`; `revisions="keep"`, `import_vintages`, `as_of` and `revision_report` for vintages |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON; byte-stable, atomic, optionally with a provenance record) and `frame_digest` |
 | `wrapkit.provenance` | `Retrieval` records of every answer, `Recorder` / `session_recorder`, and `write_record` / `read_record` for `<file>.provenance.json` |
 | `wrapkit.snapshot` | `Snapshot`: records raw answers and replays them without the network or a key; `python -m wrapkit.snapshot` lists and verifies one |
