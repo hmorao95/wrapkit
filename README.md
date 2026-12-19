@@ -93,41 +93,62 @@ the wrapper's own exception class, naming its service.
 
 <!-- docs-usage-start -->
 
+A wrapper's client subclasses `wrapkit.client.BaseClient`, declares what is
+specific to its API as class attributes, and sends every request through
+`_send`:
+
 ```python
-from wrapkit import cache, http, log
+from typing import Any
 
-_log = log.package_logger("my_api")
-_redact = log.RedactFilter(["api_key"]).install("my_api")
-
-
-class Client:
-    def __init__(self, api_key, cache_dir=cache.DEFAULT_CACHE_DIR):
-        _redact.register(api_key)
-        self.cache = cache.DiskCache(
-            cache.resolve_cache_dir(cache_dir, "my_api"),
-            ttl_seconds=86400,
-            hidden=["api_key"],
-            logger=_log,
-        )
-        self.throttle = http.Throttle(
-            requests_per_second, _log, limit=LIMIT, key="api.example.org"
-        )
+from wrapkit import http, log
+from wrapkit.client import BaseClient
 
 
-# The provider's published limit, with where it is stated. A caller may slow
-# down (requests_per_second=0.5) but never go faster: that raises
-# RateLimitError, and None means "as fast as the limit allows". Every client
-# with the same key shares one budget. per_day raises QuotaExhausted once used
-# up, counted over a rolling 24 hours in ~/.cache/wrapkit/rate_limits.
-LIMIT = http.RateLimit(
-    per_minute=30, per_day=500, source="https://api.example.org/docs/limits"
-)
+class ExampleError(Exception):
+    """Raised for an error answer from the API."""
+
+
+class ExampleClient(BaseClient):
+    distribution = "example-client"
+    project_url = "https://github.com/example/example-client"
+    default_base_url = "https://api.example.org/v1"
+    # The provider's published limit, with where it is stated.
+    rate_limit = http.RateLimit(
+        per_minute=30, per_day=500, source="https://api.example.org/docs/limits"
+    )
+    logger = log.package_logger("example_client")
+    error_class = ExampleError
+    key_env = "EXAMPLE_API_KEY"
+    key_params = ("api_key",)
+
+    def series(self, code: str) -> Any:
+        params = [("code", code), ("api_key", self._require_key())]
+        resp = self._send("GET", "series", params=params, label=code)
+        return self._decode_json(resp, code)
+
+
+with ExampleClient(requests_per_second=0.5) as client:
+    data = client.series("ABC")
 ```
+
+The client gets a session it closes on exit, a User-Agent naming
+`example-client` and its installed version, a timeout, the throttle and the
+retries (429, 5xx and network errors, honouring `Retry-After`). The key comes
+from the `api_key` argument or `EXAMPLE_API_KEY`, and is masked in log lines,
+in `repr` and in error messages. An error status is raised as `ExampleError`.
+Answers are cached on disk only if the caller passes a `cache_dir`. Where an
+API differs, the subclass overrides a documented hook (`_check`,
+`_decode_json`, `_retry_answer` and the others the `wrapkit.client` module
+lists) rather than `_send`.
 
 ### Request limits
 
-Every wrapper defines its provider's limit as a `RateLimit` and passes it to
-its `Throttle`, so the code enforces what its README states. Where a provider
+Every wrapper defines its provider's limit as a `RateLimit`, so the code
+enforces what its README states. A caller may slow down
+(`requests_per_second=0.5`) but never go faster: that raises
+`RateLimitError`, and `None` means "as fast as the limit allows". Every client
+of the same host shares one budget. `per_day` raises `QuotaExhausted` once it
+is used up, counted over a rolling 24 hours in `~/.cache/wrapkit/rate_limits`. Where a provider
 publishes no number, the wrapper picks a conservative rate and says so in
 `source` ("no published limit"). A robots.txt `Crawl-delay` counts as a limit.
 The ledger of daily quotas is not locked between processes running at the same
@@ -195,7 +216,7 @@ public.
 
 Pin the call to a commit, with the release tag in a comment, as with any
 action. `<sha>` is the commit the tag points to, which
-`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.9.0^{}'`
+`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.9.1^{}'`
 prints; Dependabot's `github-actions` updates move the pin and the comment to
 later releases.
 
@@ -214,7 +235,7 @@ permissions:
 
 jobs:
   ci:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.9.0
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.9.1
     with:
       python-versions: '["3.12", "3.13"]'
 ```
@@ -250,7 +271,7 @@ permissions:
 
 jobs:
   docs:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.9.0
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.9.1
     with:
       deploy: true
     permissions:
@@ -283,18 +304,18 @@ settings (Source: GitHub Actions).
 
 These are the 57 wrappers. All but `worldbank-commodities-client` depend
 on wrapkit, and that one follows the same layout. The linked ones are
-public, each with a documentation site; the others are private repositories
-for now.
+public, each with a documentation site and a release on PyPI; the others are
+private repositories for now.
 
 ### Energy
 
-- `dgeg-fuel-api`: DGEG fuel prices (Portugal)
+- [`dgeg-fuel-api`](https://github.com/hmorao95/dgeg-fuel-api) ([docs](https://hmorao95.github.io/dgeg-fuel-api/), [PyPI](https://pypi.org/project/dgeg-fuel-api/)): DGEG fuel prices (Portugal)
 - `entsoe-api`: ENTSO-E Transparency Platform (European electricity)
 - `entsog-api`: ENTSOG Transparency Platform (European gas)
 - `esios-api`: ESIOS, Red Eléctrica (Spanish electricity)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
-- [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/)): U.S. Energy Information Administration, API v2
+- [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/), [PyPI](https://pypi.org/project/pyeia-client/)): U.S. Energy Information Administration, API v2
 - `pyelexon-client`: Elexon Insights Solution (GB electricity)
 - `pyenergycharts-client`: Energy-Charts, Fraunhofer ISE (European power)
 - `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
@@ -307,18 +328,18 @@ for now.
 ### Official statistics
 
 - `cbs-odata-client`: CBS StatLine (Statistics Netherlands)
-- [`cso-client`](https://github.com/hmorao95/cso-client) ([docs](https://hmorao95.github.io/cso-client/)): CSO PxStat (Central Statistics Office Ireland)
+- [`cso-client`](https://github.com/hmorao95/cso-client) ([docs](https://hmorao95.github.io/cso-client/), [PyPI](https://pypi.org/project/cso-client/)): CSO PxStat (Central Statistics Office Ireland)
 - `datagovsg-client`: data.gov.sg (Singapore)
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
-- [`dst-client`](https://github.com/hmorao95/dst-client) ([docs](https://hmorao95.github.io/dst-client/)): StatBank (Statistics Denmark)
-- [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/)): Eurostat
-- [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client) ([docs](https://hmorao95.github.io/gus-bdl-client/)): Local Data Bank, BDL (Statistics Poland)
-- [`ine-es-client`](https://github.com/hmorao95/ine-es-client) ([docs](https://hmorao95.github.io/ine-es-client/)): INE JSON API (Statistics Spain)
+- [`dst-client`](https://github.com/hmorao95/dst-client) ([docs](https://hmorao95.github.io/dst-client/), [PyPI](https://pypi.org/project/dst-client/)): StatBank (Statistics Denmark)
+- [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/), [PyPI](https://pypi.org/project/eurostat-client/)): Eurostat
+- [`gus-bdl-client`](https://github.com/hmorao95/gus-bdl-client) ([docs](https://hmorao95.github.io/gus-bdl-client/), [PyPI](https://pypi.org/project/gus-bdl-client/)): Local Data Bank, BDL (Statistics Poland)
+- [`ine-es-client`](https://github.com/hmorao95/ine-es-client) ([docs](https://hmorao95.github.io/ine-es-client/), [PyPI](https://pypi.org/project/ine-es-client/)): INE JSON API (Statistics Spain)
 - `ine-pt-client`: Statistics Portugal
-- [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
-- [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/)): IstatData, SDMX (Italy)
+- [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/), [PyPI](https://pypi.org/project/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
+- [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/), [PyPI](https://pypi.org/project/istat-client/)): IstatData, SDMX (Italy)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
-- [`pxweb-client`](https://github.com/hmorao95/pxweb-client) ([docs](https://hmorao95.github.io/pxweb-client/)): PxWeb databases, with presets for the Nordic statistics offices
+- [`pxweb-client`](https://github.com/hmorao95/pxweb-client) ([docs](https://hmorao95.github.io/pxweb-client/), [PyPI: `pxweb-api-client`](https://pypi.org/project/pxweb-api-client/)): PxWeb databases, with presets for the Nordic statistics offices
 - `pyabs-client`: Australian Bureau of Statistics
 - `pybea-client`: U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
@@ -328,17 +349,17 @@ for now.
 
 ### Central banks and markets
 
-- [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client) ([docs](https://hmorao95.github.io/bancaditalia-client/)): Banca d'Italia statistical database (BDS)
-- [`bde-client`](https://github.com/hmorao95/bde-client) ([docs](https://hmorao95.github.io/bde-client/)): Banco de España statistics
-- [`bpstat-client`](https://github.com/hmorao95/bpstat-client) ([docs](https://hmorao95.github.io/bpstat-client/)): Banco de Portugal BPstat
-- [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
-- [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/)): Norges Bank open data, SDMX
+- [`bancaditalia-client`](https://github.com/hmorao95/bancaditalia-client) ([docs](https://hmorao95.github.io/bancaditalia-client/), [PyPI](https://pypi.org/project/bancaditalia-client/)): Banca d'Italia statistical database (BDS)
+- [`bde-client`](https://github.com/hmorao95/bde-client) ([docs](https://hmorao95.github.io/bde-client/), [PyPI](https://pypi.org/project/bde-client/)): Banco de España statistics
+- [`bpstat-client`](https://github.com/hmorao95/bpstat-client) ([docs](https://hmorao95.github.io/bpstat-client/), [PyPI](https://pypi.org/project/bpstat-client/)): Banco de Portugal BPstat
+- [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/), [PyPI](https://pypi.org/project/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
+- [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/), [PyPI](https://pypi.org/project/norgesbank-client/)): Norges Bank open data, SDMX
 - `pybis-client`: Bank for International Settlements
 - `pycftc-client`: CFTC Commitments of Traders
-- [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/)): ECB Data Portal
-- [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
-- [`riksbank-client`](https://github.com/hmorao95/riksbank-client) ([docs](https://hmorao95.github.io/riksbank-client/)): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
-- [`snb-client`](https://github.com/hmorao95/snb-client) ([docs](https://hmorao95.github.io/snb-client/)): Swiss National Bank data portal
+- [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/), [PyPI](https://pypi.org/project/pyecb-client/)): ECB Data Portal
+- [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/), [PyPI](https://pypi.org/project/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
+- [`riksbank-client`](https://github.com/hmorao95/riksbank-client) ([docs](https://hmorao95.github.io/riksbank-client/), [PyPI](https://pypi.org/project/riksbank-client/)): Sveriges Riksbank (SWEA rates, SWESTR, forecasts)
+- [`snb-client`](https://github.com/hmorao95/snb-client) ([docs](https://hmorao95.github.io/snb-client/), [PyPI](https://pypi.org/project/snb-client/)): Swiss National Bank data portal
 
 ### Trade, commodities and transport
 
@@ -350,7 +371,7 @@ for now.
 - `unctadstat-client`: UNCTADstat
 - `usda-grain-freight-api`: USDA AgTransport grain freight rates
 - `wits-api`: World Bank WITS (tariffs)
-- [`worldbank-commodities-client`](https://github.com/hmorao95/worldbank-commodities-client) ([docs](https://hmorao95.github.io/worldbank-commodities-client/)): World Bank Commodity Price Data (the Pink Sheet)
+- [`worldbank-commodities-client`](https://github.com/hmorao95/worldbank-commodities-client) ([docs](https://hmorao95.github.io/worldbank-commodities-client/), [PyPI: `worldbank-commodities`](https://pypi.org/project/worldbank-commodities/)): World Bank Commodity Price Data (the Pink Sheet)
 
 ### Agriculture
 
@@ -360,7 +381,7 @@ for now.
 
 ### Web archives
 
-- [`arquivo-client`](https://github.com/hmorao95/arquivo-client) ([docs](https://hmorao95.github.io/arquivo-client/)): Arquivo.pt, the Portuguese web archive
+- [`arquivo-client`](https://github.com/hmorao95/arquivo-client) ([docs](https://hmorao95.github.io/arquivo-client/), [PyPI](https://pypi.org/project/arquivo-client/)): Arquivo.pt, the Portuguese web archive
 
 <!-- docs-wrappers-end -->
 
