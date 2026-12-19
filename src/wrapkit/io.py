@@ -141,6 +141,9 @@ def write_frame(
             Excel warns about such a file when it is opened. With ``record``,
             also for a frame with duplicate column names (see
             :func:`frame_digest`); nothing is written then.
+        OSError: If ``path``'s folder does not exist, with the message pandas
+            gives for it: ``Cannot save file into a non-existent directory:
+            '<folder>'``.
     """
     path = Path(path)
     kind = fmt or frame_format(path)
@@ -161,6 +164,11 @@ def write_frame(
     )
     digest = None if retrievals is None else frame_digest(frame)
     writer = _WRITERS.get(kind, _write_csv)
+    if not path.parent.is_dir():
+        # The message pandas gave before writes went through a temporary
+        # folder; wrappers show it to users and their tests expect it.
+        msg = f"Cannot save file into a non-existent directory: '{path.parent}'"
+        raise OSError(msg)
     folder = Path(tempfile.mkdtemp(prefix=".wrapkit-", dir=path.parent))
     try:
         # The temporary file has the destination's own name, so pandas infers

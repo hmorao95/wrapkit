@@ -446,3 +446,17 @@ def test_write_frame_record_refused_before_writing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unique column names"):
         io.write_frame(frame, tmp_path / "d.csv", record=True)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["d.csv", "d.xlsx", "d.parquet", "d.json"])
+def test_write_frame_missing_folder_gives_pandas_message(
+    tmp_path: Path, name: str
+) -> None:
+    """This function checks the missing-folder error wrappers show their users."""
+    target = tmp_path / "nodir" / name
+    with pytest.raises(
+        OSError, match=r"^Cannot save file into a non-existent directory: '"
+    ) as caught:
+        io.write_frame(pd.DataFrame({"value": [1]}), target)
+    assert str(target.parent) in str(caught.value)
+    assert list(tmp_path.iterdir()) == []
