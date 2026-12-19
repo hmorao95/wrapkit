@@ -85,6 +85,8 @@ No network.
 # example-client
 
 [![PyPI](https://img.shields.io/pypi/v/example-client.svg)](https://pypi.org/project/example-client/)
+[![Downloads](https://static.pepy.tech/badge/example-client/month)](https://pepy.tech/projects/example-client)
+[![GitHub release](https://img.shields.io/github/v/release/example/example-client)]({REPO}/releases)
 [![CI]({REPO}/actions/workflows/ci.yml/badge.svg)]({REPO}/actions/workflows/ci.yml)
 [![Docs]({REPO}/actions/workflows/docs.yml/badge.svg)]({REPO}/actions/workflows/docs.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
@@ -918,6 +920,15 @@ FAILING: list[tuple[str, Edits]] = [
         "G1",
         {
             "README.md": (
+                "pepy.tech/projects/example-client",
+                "pepy.tech/projects/other-client",
+            )
+        },
+    ),
+    (
+        "G1",
+        {
+            "README.md": (
                 "A wrapper for",
                 "[![Docs site](https://example.github.io/other-client/badge.svg)](https://example.github.io/other-client/)\n\nA wrapper for",
             )
@@ -1453,7 +1464,8 @@ def test_without_wrapkit(tmp_path: Path) -> None:
     )
     findings = run(tmp_path, edits)
     assert [(finding.rule, finding.message) for finding in findings] == [
-        ("G2", "The 'PyPI' badge is not in the standard set.")
+        ("G2", "The 'PyPI' badge is not in the standard set."),
+        ("G2", "The 'Downloads' badge is not in the standard set."),
     ]
 
 
