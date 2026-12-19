@@ -123,6 +123,24 @@ def test_sleeps_move_the_throttle_clock(wrapkit_sleeps: list[float]) -> None:
     assert clock.perf_counter is time.perf_counter
 
 
+def test_sleeps_start_on_a_whole_second(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """This function checks that the fake clock starts on a whole second, so a throttle leaves no rounding leftover."""
+    # From this real start, (start + 2.0) - (start + 1.0) falls short of 1.0.
+    monkeypatch.setattr(time, "monotonic", lambda: 6.042496408799793)
+    monkeypatch.setattr(time, "time", lambda: 1_766_180_000.123)
+    sleeps = request.getfixturevalue("wrapkit_sleeps")
+    clock = _patched_time()
+    assert (clock.monotonic(), clock.time()) == (7.0, 1_766_180_001.0)
+    throttle = http.Throttle(1.0)
+    throttle.wait()
+    throttle.wait()
+    clock.sleep(1.0)  # A retry's backoff, which already spaces the next request.
+    throttle.wait()
+    assert sleeps == [1.0, 1.0]
+
+
 def test_sleeps_ignore_negative_waits(wrapkit_sleeps: list[float]) -> None:
     """This function checks that a negative sleep is recorded but does not move the clock back."""
     clock = _patched_time()

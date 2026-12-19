@@ -56,6 +56,7 @@ import dataclasses  # For the ReceivedRequest dataclass
 import http as _http_status  # For the standard reason phrase of a status code
 import json as _json  # For the JSON body of a FakeResponse
 import logging  # For resetting a CLI's logger and closing its handlers
+import math  # For rounding the fake clock's start up to a whole second
 import sys  # For reaching urllib3's retry module to patch its clock
 import threading  # For the scripted server's thread and lock
 import time  # For the real clocks the fake clock starts from and stands in for
@@ -173,10 +174,19 @@ class _FakeClock:
     """This class is a clock that stands still until a sleep moves it on."""
 
     def __init__(self) -> None:
-        """This method starts at the real monotonic and wall-clock times."""
+        """
+        This method starts at the next whole second of the real monotonic and wall-clock times.
+
+        A whole-second start keeps the clock's sums exact for waits such as
+        ``1.0`` or ``0.5``. From a fractional start, ``(start + 2.0) - (start +
+        1.0)`` can miss ``1.0`` by a rounding step, and a throttle then asks
+        for a leftover wait of a few femtoseconds that depends on the
+        machine's clock. Rounding up keeps the fake times at or after any real
+        time already recorded.
+        """
         self.slept = 0.0
-        self.monotonic_start = time.monotonic()
-        self.wall_start = time.time()
+        self.monotonic_start = float(math.ceil(time.monotonic()))
+        self.wall_start = float(math.ceil(time.time()))
         self.sleeps: list[float] = []
 
     def monotonic(self) -> float:
