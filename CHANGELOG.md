@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `wrapkit.layout.STANDARD_BADGES` adds a `Downloads` badge (pepy.tech
+  monthly downloads, linking to `https://pepy.tech/projects/<dist>`) and a
+  `GitHub release` badge (linking to `<repository>/releases`), after `PyPI`
+  and before `CI`. A wrapper README without them now gets two G2 warnings
+  until they are added. `Badge` has a new `pypi` field: the `PyPI` and
+  `Downloads` badges are left out of the expected set where `pypi = false`.
+  Rule G1 also flags a pepy.tech badge for another project.
+
 ## [0.10.2] - 2026-12-19
 
 ### Fixed

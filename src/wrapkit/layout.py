@@ -152,16 +152,21 @@ class Badge:
             full (case-insensitive), where ``{repository}`` stands for the
             ``[project.urls] Repository`` URL and ``{dist}`` for the
             distribution name.
+        pypi (bool): Whether the badge shows the PyPI release, so that a
+            repository with ``pypi = false`` leaves it out.
     """
 
     label: str
     target: str
+    pypi: bool = False
 
 
 #: The README badges every wrapper shows, in order, taken from wrapkit's own
 #: README (a test keeps them in step).
 STANDARD_BADGES: tuple[Badge, ...] = (
-    Badge("PyPI", r"https://pypi\.org/project/{dist}/?"),
+    Badge("PyPI", r"https://pypi\.org/project/{dist}/?", pypi=True),
+    Badge("Downloads", r"https://pepy\.tech/projects?/{dist}/?", pypi=True),
+    Badge("GitHub release", r"{repository}/releases(?:/latest)?/?"),
     Badge("CI", r"{repository}/actions/workflows/ci\.yml"),
     Badge("Docs", r"{repository}/actions/workflows/docs\.yml"),
     Badge("Python", r"https://www\.python\.org/downloads/?"),
@@ -2377,6 +2382,7 @@ def _foreign(url: str, repo: _Repo) -> str | None:
     checks: list[tuple[str, str]] = [
         (r"img\.shields\.io/pypi/\w+/([\w.-]+?)(?:\.svg)?(?:[/?]|$)", _norm(repo.name)),
         (r"pypi\.org/project/([\w.-]+)", _norm(repo.name)),
+        (r"pepy\.tech/(?:badge|projects?)/([\w.-]+)", _norm(repo.name)),
     ]
     if owner and name:
         checks += [
@@ -2430,7 +2436,7 @@ def _check_badges(ctx: _Context) -> None:
     badges = _readme_badges(readme)
     _check_foreign_badges(ctx, badges)
     expected = [
-        badge for badge in STANDARD_BADGES if repo.config.pypi or badge.label != "PyPI"
+        badge for badge in STANDARD_BADGES if repo.config.pypi or not badge.pypi
     ]
     matched = _match_badges(ctx, badges, expected)
     for index, (label, _, _, line) in enumerate(badges):
