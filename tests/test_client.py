@@ -6,10 +6,12 @@ import asyncio  # For running the async clients and recording their sleeps
 import contextlib  # For the attempt guards' context managers
 import dataclasses  # For copying give-up events and retry policies
 import gc  # For checking that a masked copy holds no original error
+import hashlib  # For the digests a provenance record holds
 import io  # For the raw bodies of the fake answers
 import json  # For the JSON bodies of the fake answers
 import logging  # For the log levels that caplog captures
 import math  # For an unbounded maximum wait
+import os  # For setting a cache entry's file time
 import pickle  # For pickling a masked copy  # ruff: ignore[suspicious-pickle-import]
 import re  # For matching the timed answer line
 import threading  # For the process-wide lock of the capped client
@@ -41,6 +43,14 @@ from wrapkit.cache import (
     DiskCache,  # For checking the type of a client's cache
 )
 from wrapkit.log import package_logger  # For the example clients' loggers
+from wrapkit.provenance import (
+    Recorder,  # For a recorder shared by two clients
+    session_recorder,  # For the process-wide log
+)
+from wrapkit.snapshot import (
+    Snapshot,  # For recording and replaying answers
+    SnapshotMiss,  # For a request the snapshot does not hold
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping  # For the rate_limits table hints
@@ -3544,3 +3554,286 @@ def test_endpoint_throttle_from_an_overridden_throttle_for() -> None:
     assert client._throttle_for("v2/price") is client._throttle_for("price")
     assert client._throttle_for("v2/price").interval == 30.0
     assert client._throttle_for("v2/other") is client._throttle
+
+
+# --------------------------------------------------------------------------- #
+# Provenance records and snapshots
+# --------------------------------------------------------------------------- #
+
+
+def _sha(data: bytes) -> str:
+    """
+    This function returns the SHA-256 hex digest of ``data``.
+
+    Args:
+        data (bytes): The bytes.
+
+    Returns:
+        str: The digest.
+    """
+    return hashlib.sha256(data).hexdigest()
+
+
+class KeyedExample(Example):
+    """This class is a client that needs a key at construction."""
+
+    key_required = True
+
+    def series(self, code: str) -> requests.Response:
+        """
+        This method requests one series, sending the key as a parameter.
+
+        Args:
+            code (str): The series code.
+
+        Returns:
+            requests.Response: The answer.
+        """
+        params = [("code", code), ("api_key", self._require_key())]
+        return self._send("GET", "series", params=params, label=code)
+
+
+def test_network_answer_is_recorded_without_the_key() -> None:
+    """This function checks the record of a network answer: hashes, headers, no key."""
+    answer = _resp(
+        200,
+        "abc",
+        headers={"ETag": '"v1"', "Last-Modified": "Tue, 01 Dec 2026 10:00:00 GMT"},
+    )
+    client = Example(session=_session(answer), api_key=KEY)
+    client._send("GET", "series", params=[("code", "A"), ("api_key", KEY)])
+    assert client.recorder is not None
+    (item,) = client.recorder.retrievals()
+    assert item.source == "network"
+    assert item.method == "GET"
+    assert item.url == "https://api.example.org/v1/series"
+    assert item.params == (("code", "A"),)
+    assert item.content_sha256 == _sha(b"abc")
+    assert item.size == 3
+    assert item.etag == '"v1"'
+    assert item.last_modified == "Tue, 01 Dec 2026 10:00:00 GMT"
+    assert item.client is not None
+    assert item.client.startswith("wrapkit ")
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", item.retrieved_at)
+    assert KEY not in json.dumps(item.to_dict())
+    assert session_recorder().retrievals() == (item,)
+
+
+def test_error_answers_are_not_recorded() -> None:
+    """This function checks that an answer ``_check`` refuses is not logged."""
+    client = Example(session=_session(_resp(404, "missing")))
+    with pytest.raises(ExampleError):
+        client._send("GET", "x")
+    assert client.recorder is not None
+    assert len(client.recorder) == 0
+    assert len(session_recorder()) == 0
+
+
+def test_recorder_option_shares_or_turns_off_the_client_log() -> None:
+    """This function checks a shared recorder, recorder=None, and the session log."""
+    shared = Recorder()
+    first = Example(session=_session(_resp(200, "a")), recorder=shared)
+    second = Example(session=_session(_resp(200, "b")), recorder=shared)
+    first._send("GET", "a")
+    second._send("GET", "b")
+    assert [r.content_sha256 for r in shared.retrievals()] == [_sha(b"a"), _sha(b"b")]
+    silent = Example(session=_session(_resp(200, "c")), recorder=None)
+    silent._send("GET", "c")
+    assert silent.recorder is None
+    assert len(session_recorder()) == 3
+    as_session = Example(session=_session(_resp(200, "d")), recorder=session_recorder())
+    as_session._send("GET", "d")
+    assert len(session_recorder()) == 4
+
+
+def test_unhashable_body_is_named_by_its_type() -> None:
+    """This function checks that a body JSON cannot encode still gets a record."""
+    client = Example(session=_session(_resp(200, "ok")))
+    client._send("POST", "upload", data=object())
+    assert client.recorder is not None
+    (item,) = client.recorder.retrievals()
+    assert item.body_sha256 == _sha(b"<object body>")
+
+
+def test_cache_hit_keeps_the_original_retrieval_time(tmp_path: Path) -> None:
+    """This function checks that a cached answer is recorded with the time it was fetched."""
+    client = Example(session=_session(_resp(200, "fresh")), cache_dir=tmp_path)
+    client._send("GET", "x", cache=True)
+    client._send("GET", "x", cache=True)
+    assert client.recorder is not None
+    network, cached = client.recorder.retrievals()
+    assert (network.source, cached.source) == ("network", "cache")
+    assert cached.retrieved_at == network.retrieved_at
+    assert cached.content_sha256 == network.content_sha256
+
+
+def test_cache_entry_from_before_0_10_uses_the_file_time(tmp_path: Path) -> None:
+    """This function checks the retrieval time of a cache entry stored without one."""
+    # A TTL long enough that the 2023 file time below is still fresh.
+    client = Example(session=_session(), cache_dir=tmp_path, cache_ttl=1e12)
+    assert client._cache is not None
+    old = {
+        "status": 200,
+        "headers": {},
+        "content": "b2xk",
+        "url": "https://api.example.org/v1/y",
+    }
+    client._cache.put("https://api.example.org/v1/y", [], old)
+    os.utime(next(tmp_path.iterdir()), (1_700_000_000, 1_700_000_000))
+    client._send("GET", "y", cache=True)
+    assert client.recorder is not None
+    (item,) = client.recorder.retrievals()
+    assert item.retrieved_at == "2023-11-14T22:13:20Z"
+
+
+def test_cache_time_is_none_without_a_readable_entry(tmp_path: Path) -> None:
+    """This function checks the fallbacks of ``_cache_time``."""
+    prepared = wk._Prepared("GET", "https://api.example.org/v1/z", "z", [], None)
+    assert Example(session=_session())._cache_time(prepared) is None
+    client = Example(session=_session(), cache_dir=tmp_path)
+    assert client._cache_time(prepared) is None
+
+
+def test_snapshot_records_then_replays_without_network_or_key(tmp_path: Path) -> None:
+    """This function checks a recorded answer replayed by a client with no key and no network."""
+    directory = tmp_path / "snap"
+    recording = KeyedExample(
+        session=_session(_resp(200, "data", headers={"Set-Cookie": "s=1"})),
+        api_key=KEY,
+        snapshot=Snapshot(directory, "record"),
+    )
+    assert recording.series("A").text == "data"
+    stored = "".join(p.read_text("utf-8") for p in directory.rglob("*.json"))
+    assert KEY not in stored
+    assert "s=1" not in stored
+    offline = _session()  # any request would fail: the script is empty
+    replaying = KeyedExample(session=offline, snapshot=Snapshot(directory, "replay"))
+    assert replaying.snapshot is not None
+    assert replaying._require_key() == wk.REPLAY_KEY
+    again = replaying.series("A")
+    assert again.text == "data"
+    assert offline.calls == []
+    assert recording.recorder is not None
+    assert replaying.recorder is not None
+    (first,) = recording.recorder.retrievals()
+    (replayed,) = replaying.recorder.retrievals()
+    assert replayed.source == "snapshot"
+    assert replayed.retrieved_at == first.retrieved_at
+    assert replayed.content_sha256 == first.content_sha256
+    with pytest.raises(SnapshotMiss):
+        replaying.series("B")
+    assert offline.calls == []
+
+
+def test_replay_meets_the_same_error_answers(tmp_path: Path) -> None:
+    """This function checks that an archived error answer raises the same error on replay."""
+    directory = tmp_path / "snap"
+    recording = Example(
+        session=_session(_resp(404, "no such series")),
+        snapshot=Snapshot(directory, "record"),
+    )
+    with pytest.raises(ExampleError, match="HTTP 404") as first:
+        recording._send("GET", "x")
+    replaying = Example(session=_session(), snapshot=Snapshot(directory, "replay"))
+    with pytest.raises(ExampleError) as again:
+        replaying._send("GET", "x")
+    assert str(again.value) == str(first.value)
+
+
+def test_recording_skips_the_cache_and_replay_announces(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that recording fetches afresh and that replay logs the request."""
+    cache_dir = tmp_path / "cache"
+    warm = Example(session=_session(_resp(200, "old")), cache_dir=cache_dir)
+    warm._send("GET", "x", cache=True)
+    recording = Example(
+        session=_session(_resp(200, "new")),
+        cache_dir=cache_dir,
+        snapshot=Snapshot(tmp_path / "snap", "record"),
+    )
+    assert recording._send("GET", "x", cache=True).text == "new"
+
+    class Announcing(Example):
+        """This class logs the request line before every attempt."""
+
+        announce_each_attempt = True
+
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    replaying = Announcing(
+        session=_session(), snapshot=Snapshot(tmp_path / "snap", "replay")
+    )
+    assert replaying._send("GET", "x", cache=True).text == "new"
+    assert "Replayed from snapshot: x" in caplog.text
+
+
+def test_snapshot_from_environment_and_none_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that the environment chooses the snapshot unless the option says otherwise."""
+    (tmp_path / "snap").mkdir()
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "replay")
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT_DIR", str(tmp_path / "snap"))
+    from_env = Example(session=_session())
+    assert from_env.snapshot is not None
+    assert from_env.snapshot.replaying
+    assert Example(session=_session(), snapshot=None).snapshot is None
+
+
+def test_streamed_answer_is_recorded_only_when_archived(tmp_path: Path) -> None:
+    """This function checks streamed answers: unread ones are not logged, archived ones are."""
+    plain = Example(session=_session(_resp(200, "chunk")))
+    assert b"".join(plain._send("GET", "f", stream=True).iter_content(2)) == b"chunk"
+    assert plain.recorder is not None
+    assert len(plain.recorder) == 0
+    archiving = Example(
+        session=_session(_resp(200, "chunk")),
+        snapshot=Snapshot(tmp_path / "s", "record"),
+    )
+    body = archiving._send("GET", "f", stream=True)
+    assert b"".join(body.iter_content(2)) == b"chunk"
+    assert archiving.recorder is not None
+    assert archiving.recorder.retrievals()[0].content_sha256 == _sha(b"chunk")
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path / "s", "replay"))
+    assert (
+        b"".join(replaying._send("GET", "f", stream=True).iter_content(2)) == b"chunk"
+    )
+
+
+def test_async_client_records_and_replays(tmp_path: Path) -> None:
+    """This function checks recording, replay and provenance on the async client."""
+    directory = tmp_path / "snap"
+    session, _ = _transport(httpx.Response(200, content=b"async"))
+    recording = AsyncExample(session=session, snapshot=Snapshot(directory, "record"))
+    assert asyncio.run(recording._send("GET", "x")).text == "async"
+    offline, seen = _transport()
+    replaying = AsyncExample(session=offline, snapshot=Snapshot(directory, "replay"))
+    assert asyncio.run(replaying._send("GET", "x")).text == "async"
+    assert seen == []
+    assert replaying.recorder is not None
+    (item,) = replaying.recorder.retrievals()
+    assert item.source == "snapshot"
+    assert item.content_sha256 == _sha(b"async")
+
+
+def test_test_double_without_a_body_is_answered_but_not_recorded() -> None:
+    """This function checks that an answer with a status and nothing else is not logged."""
+
+    class Lenient(Example):
+        """This class hands every answer back."""
+
+        @override
+        def _check(self, resp: requests.Response, label: str) -> None:
+            """
+            This method accepts the answer.
+
+            Args:
+                resp (requests.Response): The answer.
+                label (str): Its name.
+            """
+
+    double = _Headerless()
+    client = Lenient(session=_session(double), max_retries=0)
+    assert cast("object", client._send("GET", "x")) is double
+    assert client.recorder is not None
+    assert len(client.recorder) == 0

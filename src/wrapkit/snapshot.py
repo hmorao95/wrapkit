@@ -1,0 +1,866 @@
+"""
+This module keeps a permanent archive of raw API answers, so a data build can be replayed offline.
+
+A paper's numbers come from a data build that calls the providers' APIs. Run
+again a year later, the same code may get different numbers (the provider
+revised a series), no numbers at all (the series or the whole API is gone),
+or need an API key the replicator does not have. A snapshot fixes the inputs:
+
+- In **record** mode the client answers every request from the network as
+  usual and also stores the raw answer in the snapshot folder.
+- In **replay** mode the client answers every request from the snapshot
+  folder: no network, no API key. A request the folder does not hold fails
+  with :class:`SnapshotMiss` (no request is sent), so a replication never
+  mixes archived answers with fresh ones without saying so.
+
+The snapshot folder, shipped with the code, makes a replication package that
+runs without network access or API keys and keeps working after the provider
+revises or deletes the data. Unlike :mod:`wrapkit.cache`, whose entries expire
+after a freshness window, a snapshot entry never expires.
+
+Two environment variables switch it on for any wrapper, with no code change
+(see :meth:`Snapshot.from_env`):
+
+- ``WRAPKIT_SNAPSHOT`` (:data:`ENV_MODE`): ``record``, ``replay``, or ``off``
+  (the same as unset).
+- ``WRAPKIT_SNAPSHOT_DIR`` (:data:`ENV_DIR`): the snapshot folder.
+
+The folder is laid out so that it can be committed to git or zipped into a
+replication package, and so that a new recording diffs cleanly against the
+last one:
+
+- ``objects/<first 2 hex digits>/<sha256>``: the raw bytes of each answer,
+  named by their SHA-256 digest, so identical answers are stored once.
+- ``entries/<namespace>/<key>.json``: one small JSON file per request (its
+  status, URL, headers, the digest of its bytes and when it was retrieved),
+  with sorted keys and Unix (LF) line endings on every operating system.
+
+Namespace and key are chosen by the caller (typically the wrapper's package
+name and the request's cache key). Keys that differ only in letter case
+collide on file systems that ignore case (Windows and macOS by default).
+
+The snapshot stores what it is given: the URL and request description must
+already have any API key or token removed. And some providers' terms of use
+forbid redistributing their data: check them before shipping a snapshot
+folder publicly.
+
+``python -m wrapkit.snapshot list DIR`` lists a snapshot's entries and
+``python -m wrapkit.snapshot verify DIR`` checks it (see :func:`main`).
+"""
+
+from __future__ import annotations  # For postponed evaluation of annotations
+
+import argparse  # For the list and verify command line
+import dataclasses  # For the frozen StoredAnswer record
+import hashlib  # For the SHA-256 digest that names an object
+import json  # For the entry files
+import os  # For the environment and opening the temp file descriptor
+import re  # For the patterns of digests and retrieval times
+import stat  # For telling a regular file from a link, FIFO or directory
+import sys  # For printing CLI errors to stderr
+import tempfile  # For the exclusive temp file every write goes through
+from datetime import datetime  # For checking that a retrieval time is a real date
+from pathlib import Path  # For the snapshot folder and its files
+from typing import TYPE_CHECKING, Any, Literal  # For type hints and the Mode type
+
+from wrapkit.cache import _checked_key  # For the safe-file-name rule of names
+
+if TYPE_CHECKING:
+    from collections.abc import (  # For parameter and return type hints
+        Iterator,
+        Mapping,
+        Sequence,
+    )
+
+__all__ = [
+    "ENV_DIR",
+    "ENV_MODE",
+    "SCHEMA",
+    "Mode",
+    "Snapshot",
+    "SnapshotMiss",
+    "StoredAnswer",
+    "main",
+]
+
+#: Version of the entry-file format, stored in every entry as ``"schema"``.
+SCHEMA: int = 1
+
+#: What a snapshot does: store every answer, or answer every request.
+Mode = Literal["record", "replay"]
+
+#: Environment variable naming the snapshot folder.
+ENV_DIR: str = "WRAPKIT_SNAPSHOT_DIR"
+
+#: Environment variable choosing the mode: ``record``, ``replay`` or ``off``.
+ENV_MODE: str = "WRAPKIT_SNAPSHOT"
+
+# A SHA-256 digest as it names an object file.
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+# A retrieval time: ISO 8601, UTC, whole seconds.
+_RETRIEVED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+class SnapshotMiss(LookupError):  # ruff: ignore[error-suffix-on-exception-name] - names a replay miss, the public name the client relies on
+    """This class is the error raised when replay finds no archived answer for a request."""
+
+
+class _UnreadableEntryError(Exception):
+    """This class marks an entry file that is absent, not a regular file or cannot be decoded."""
+
+
+@dataclasses.dataclass(frozen=True)
+class StoredAnswer:
+    """
+    This class is one archived answer, as :meth:`Snapshot.get` returns it.
+
+    Attributes:
+        status (int): The HTTP status code.
+        headers (dict[str, str]): The answer headers the caller stored, sorted
+            by name.
+        url (str): The URL that was requested, as the caller gave it.
+        content (bytes): The raw answer body.
+        retrieved_at (str): When the answer was retrieved, ISO 8601 in UTC
+            (``"2026-12-19T10:15:30Z"``).
+        content_sha256 (str): The SHA-256 digest of ``content``, in hex.
+    """
+
+    status: int
+    headers: dict[str, str]
+    url: str
+    content: bytes
+    retrieved_at: str
+    content_sha256: str
+
+
+def _checked_name(value: str, what: str) -> str:
+    """
+    This function returns a namespace or key once it is known to be a safe file name.
+
+    Args:
+        value (str): The namespace or key.
+        what (str): ``"namespace"`` or ``"key"``, for the error message.
+
+    Returns:
+        str: The same value.
+
+    Raises:
+        ValueError: If the value is empty, longer than 200 characters, starts
+            with a dot or holds anything but ASCII letters, digits, ``.``,
+            ``_`` and ``-``.
+    """
+    try:
+        return _checked_key(value)
+    except ValueError:
+        msg = (
+            f"A snapshot {what} must be 1 to 200 ASCII letters, digits, '.', '_'"
+            f" or '-', not starting with '.'; got {value!r}."
+        )
+        raise ValueError(msg) from None
+
+
+def _checked_mode(value: str) -> Mode:
+    """
+    This function returns a mode once it is known to be ``"record"`` or ``"replay"``.
+
+    Args:
+        value (str): The mode.
+
+    Returns:
+        Mode: The same mode.
+
+    Raises:
+        ValueError: For any other value.
+    """
+    if value == "record":
+        return "record"
+    if value == "replay":
+        return "replay"
+    msg = f"A snapshot mode must be 'record' or 'replay'; got {value!r}."
+    raise ValueError(msg)
+
+
+def _checked_retrieved_at(value: str) -> str:
+    """
+    This function returns a retrieval time once it is known to be ISO 8601 in UTC.
+
+    Args:
+        value (str): The time, such as ``"2026-12-19T10:15:30Z"``.
+
+    Returns:
+        str: The same time.
+
+    Raises:
+        ValueError: If it is not ``YYYY-MM-DDTHH:MM:SSZ`` or not a real time.
+    """
+    try:
+        valid = bool(_RETRIEVED_AT.fullmatch(value)) and bool(
+            datetime.fromisoformat(value)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        msg = (
+            "retrieved_at must be an ISO 8601 UTC time such as"
+            f" '2026-12-19T10:15:30Z'; got {value!r}."
+        )
+        raise ValueError(msg)
+    return value
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """
+    This function writes a file through an exclusive temp file, so a reader never sees half of it.
+
+    The temp file is created in the same directory, exclusively and under a
+    random name, so it is never a file or link someone else put there, nor
+    the temp file of another write. It then replaces ``path``; a rename
+    replaces whatever sits there, a symlink included, without following it.
+    An interrupted write leaves neither a temp file nor a partial ``path``.
+
+    Args:
+        path (Path): The file to write; its directory must exist.
+        data (bytes): Its content, written as is (no newline translation).
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _read_regular(path: Path) -> bytes | None:
+    """
+    This function reads a file, unless it is missing or not a regular file.
+
+    A symlink, FIFO or directory at ``path`` is never followed or opened.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        bytes | None: Its content, or ``None`` if it is missing, not a
+        regular file or cannot be read.
+    """
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _field[T](data: dict[str, object], name: str, kind: type[T]) -> T:
+    """
+    This function returns a field of a decoded entry once it is known to have the right type.
+
+    Args:
+        data (dict[str, object]): The decoded entry.
+        name (str): The field.
+        kind (type[T]): Its type.
+
+    Returns:
+        T: The field's value.
+
+    Raises:
+        _UnreadableEntryError: If the field is missing or of another type
+            (a JSON ``true`` or ``false`` is never accepted).
+    """
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, kind):
+        msg = f"field {name!r} is missing or not a {kind.__name__}"
+        raise _UnreadableEntryError(msg)
+    return value
+
+
+def _headers(data: dict[str, object]) -> dict[str, str]:
+    """
+    This function returns the headers of a decoded entry once they are known to be text.
+
+    Args:
+        data (dict[str, object]): The decoded entry.
+
+    Returns:
+        dict[str, str]: The headers, sorted by name.
+
+    Raises:
+        _UnreadableEntryError: If they are missing or not a mapping of text
+            to text.
+    """
+    headers = _field(data, "headers", dict)
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+        msg = "field 'headers' is not a mapping of text to text"
+        raise _UnreadableEntryError(msg)
+    return {str(k): str(v) for k, v in sorted(headers.items())}
+
+
+class Snapshot:
+    """
+    This class is a snapshot folder: a permanent archive of raw API answers.
+
+    Answers are stored under a namespace and a key, both safe file names
+    chosen by the caller. In record mode :meth:`put` stores answers; in
+    replay mode the snapshot is read only, and :meth:`require` raises
+    :class:`SnapshotMiss` for a request it does not hold. Either mode reads
+    with :meth:`get`.
+
+    Attributes:
+        directory (Path): The snapshot folder.
+        mode (Mode): ``"record"`` or ``"replay"``.
+    """
+
+    def __init__(self, directory: str | Path, mode: Mode = "replay") -> None:
+        """
+        This method opens a snapshot folder, creating it in record mode.
+
+        Args:
+            directory (str | Path): The snapshot folder.
+            mode (Mode): ``"record"`` to store answers (the folder is created
+                if needed) or ``"replay"`` to answer from it (it must exist).
+
+        Raises:
+            ValueError: If ``mode`` is neither ``"record"`` nor ``"replay"``.
+            FileNotFoundError: In replay mode, if the folder does not exist.
+        """  # ruff: ignore[docstring-extraneous-exception] - _checked_mode raises ValueError
+        self.mode: Mode = _checked_mode(mode)
+        self.directory = Path(directory)
+        if self.mode == "record":
+            self.directory.mkdir(parents=True, exist_ok=True)
+        elif not self.directory.is_dir():
+            msg = (
+                f"The snapshot folder {str(self.directory)!r} does not exist, so"
+                " there is nothing to replay. Point the snapshot (or the"
+                f" {ENV_DIR} environment variable) at the folder of a recorded"
+                " snapshot."
+            )
+            raise FileNotFoundError(msg)
+
+    def __repr__(self) -> str:
+        """
+        This method shows the folder and the mode.
+
+        Returns:
+            str: Such as ``Snapshot('data/snapshot', mode='replay')``.
+        """
+        return f"Snapshot({str(self.directory)!r}, mode={self.mode!r})"
+
+    @property
+    def replaying(self) -> bool:
+        """
+        This method tells whether the snapshot answers requests (replay mode).
+
+        Returns:
+            bool: ``True`` in replay mode.
+        """
+        return self.mode == "replay"
+
+    @property
+    def recording(self) -> bool:
+        """
+        This method tells whether the snapshot stores answers (record mode).
+
+        Returns:
+            bool: ``True`` in record mode.
+        """
+        return self.mode == "record"
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> Snapshot | None:
+        """
+        This method opens the snapshot the environment variables ask for, if any.
+
+        ``WRAPKIT_SNAPSHOT`` (:data:`ENV_MODE`) is ``record``, ``replay`` or
+        ``off``, in any letter case; ``WRAPKIT_SNAPSHOT_DIR``
+        (:data:`ENV_DIR`) names the folder.
+
+        Args:
+            environ (Mapping[str, str] | None): The environment; ``os.environ``
+                when ``None``.
+
+        Returns:
+            Snapshot | None: The snapshot, or ``None`` when ``WRAPKIT_SNAPSHOT``
+            is unset, empty or ``off``.
+
+        Raises:
+            ValueError: If ``WRAPKIT_SNAPSHOT`` holds anything else, or names a
+                mode while ``WRAPKIT_SNAPSHOT_DIR`` is unset or empty.
+            FileNotFoundError: In replay mode, if the folder does not exist.
+        """  # ruff: ignore[docstring-extraneous-exception] - the constructor raises FileNotFoundError
+        env = os.environ if environ is None else environ
+        value = env.get(ENV_MODE, "").strip().lower()
+        if value in {"", "off"}:
+            return None
+        if value not in {"record", "replay"}:
+            msg = (
+                f"{ENV_MODE} must be 'record', 'replay' or 'off' (or unset);"
+                f" got {env[ENV_MODE]!r}."
+            )
+            raise ValueError(msg)
+        directory = env.get(ENV_DIR, "").strip()
+        if not directory:
+            msg = f"{ENV_MODE} is {value!r}, but {ENV_DIR} does not name the snapshot folder."
+            raise ValueError(msg)
+        return cls(directory, _checked_mode(value))
+
+    def get(self, namespace: str, key: str) -> StoredAnswer | None:
+        """
+        This method looks up an archived answer.
+
+        Args:
+            namespace (str): The namespace, a safe file name.
+            key (str): The key, a safe file name.
+
+        Returns:
+            StoredAnswer | None: The answer, or ``None`` if there is none. An
+            entry file that is not a regular file (a symlink, FIFO or
+            directory, never followed or opened) or cannot be decoded counts
+            as none.
+
+        Raises:
+            ValueError: If ``namespace`` or ``key`` is not a safe file name
+                (ASCII letters, digits, ``.``, ``_`` and ``-``, not starting
+                with a dot, at most 200 characters); or if the entry exists but
+                its object is missing or does not match its digest, or the
+                entry was written in another format version. A damaged
+                snapshot is never silently treated as a miss, which would let
+                a fresh download replace the archived answer.
+        """  # ruff: ignore[docstring-extraneous-exception] - _checked_name and _load raise ValueError
+        path = self._entry_path(namespace, key)
+        try:
+            return self._load(namespace, key, path)
+        except _UnreadableEntryError:
+            return None
+
+    def require(self, namespace: str, key: str, label: str) -> StoredAnswer:
+        """
+        This method returns an archived answer, or fails if there is none.
+
+        Args:
+            namespace (str): The namespace, a safe file name.
+            key (str): The key, a safe file name.
+            label (str): A secret-free description of the request, such as
+                its URL with the API key removed, for the error message.
+
+        Returns:
+            StoredAnswer: The answer.
+
+        Raises:
+            SnapshotMiss: If the snapshot holds no answer for the request.
+        """
+        answer = self.get(namespace, key)
+        if answer is None:
+            msg = (
+                f"The snapshot at {str(self.directory)!r} holds no answer for"
+                f" {label} (namespace {namespace!r}, key {key!r}), so no request"
+                " was sent. Record the snapshot again"
+                f" ({ENV_MODE}=record) or check that the code asks for the same"
+                " data as when it was recorded."
+            )
+            raise SnapshotMiss(msg)
+        return answer
+
+    def put(
+        self,
+        namespace: str,
+        key: str,
+        *,
+        status: int,
+        headers: Mapping[str, str],
+        url: str,
+        content: bytes,
+        retrieved_at: str,
+        request: Mapping[str, Any] | None = None,
+    ) -> StoredAnswer:
+        """
+        This method archives an answer (record mode only).
+
+        The bytes go to an object named by their SHA-256 digest, written once
+        (an existing object with the same bytes is left alone); the entry file
+        that points at it replaces any earlier entry for the same namespace
+        and key, so the latest answer wins and the old object stays. Both are
+        written through an exclusive temp file, so an interrupted put leaves
+        the earlier entry, or none, never half of one.
+
+        Args:
+            namespace (str): The namespace, a safe file name (see :meth:`get`).
+            key (str): The key, a safe file name.
+            status (int): The HTTP status code.
+            headers (Mapping[str, str]): The answer headers worth keeping.
+            url (str): The URL requested, with any API key or token removed.
+            content (bytes): The raw answer body.
+            retrieved_at (str): When the answer was retrieved, ISO 8601 in
+                UTC, such as ``"2026-12-19T10:15:30Z"``.
+            request (Mapping[str, Any] | None): A JSON-serialisable,
+                secret-free description of the request (method, parameters,
+                body), stored with the entry for the reader's benefit.
+
+        Returns:
+            StoredAnswer: The answer as :meth:`get` will return it.
+
+        Raises:
+            RuntimeError: In replay mode, which never writes.
+            ValueError: If ``namespace`` or ``key`` is not a safe file name,
+                or ``retrieved_at`` is not an ISO 8601 UTC time.
+            TypeError: If ``request`` is not JSON-serialisable (nothing is
+                written then).
+        """  # ruff: ignore[docstring-extraneous-exception] - the helpers and json.dumps raise them
+        if self.replaying:
+            msg = (
+                f"The snapshot at {str(self.directory)!r} is open in replay"
+                " mode, which never writes; open it in record mode to store"
+                " answers."
+            )
+            raise RuntimeError(msg)
+        entry_path = self._entry_path(namespace, key)
+        answer = StoredAnswer(
+            status=status,
+            headers={str(k): str(v) for k, v in sorted(headers.items())},
+            url=url,
+            content=bytes(content),
+            retrieved_at=_checked_retrieved_at(retrieved_at),
+            content_sha256=hashlib.sha256(content).hexdigest(),
+        )
+        record = {
+            "schema": SCHEMA,
+            "status": answer.status,
+            "url": answer.url,
+            "headers": answer.headers,
+            "content_sha256": answer.content_sha256,
+            "size": len(answer.content),
+            "retrieved_at": answer.retrieved_at,
+            "request": dict(request or {}),
+        }
+        # Encode first: a request JSON cannot encode raises before any file
+        # exists.
+        text = json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False)
+        data = (text + "\n").encode("utf-8")
+        obj = self._object_path(answer.content_sha256)
+        if _read_regular(obj) != answer.content:
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(obj, answer.content)
+        entry_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(entry_path, data)
+        return answer
+
+    def entries(self) -> Iterator[tuple[str, str, StoredAnswer]]:
+        """
+        This method yields every archived answer, sorted by namespace and then key.
+
+        Entry files that :meth:`get` would ignore (not regular files, or not
+        decodable) are skipped; :meth:`verify` reports them.
+
+        Yields:
+            tuple[str, str, StoredAnswer]: ``(namespace, key, answer)``.
+
+        Raises:
+            ValueError: If an entry's object is missing or does not match its
+                digest (see :meth:`get`).
+        """  # ruff: ignore[docstring-extraneous-exception] - get raises ValueError
+        for namespace, key, _ in self._entry_files():
+            answer = self.get(namespace, key)
+            if answer is not None:
+                yield namespace, key, answer
+
+    def verify(self) -> list[str]:
+        """
+        This method checks the whole snapshot and describes what is wrong with it.
+
+        It reports entry files that cannot be read (not regular files, not
+        decodable, another format version), entries whose object is missing
+        or does not match its digest, and object files whose SHA-256 differs
+        from their name.
+
+        Returns:
+            list[str]: One human-readable line per problem, in a stable order;
+            empty when the snapshot is sound.
+        """
+        problems: list[str] = []
+        for namespace, key, path in self._entry_files():
+            try:
+                self._load(namespace, key, path)
+            except _UnreadableEntryError as exc:
+                problems.append(f"Unreadable entry {namespace}/{key} ({path}): {exc}.")
+            except ValueError as exc:
+                problems.append(str(exc))
+        problems.extend(self._object_problems())
+        return problems
+
+    def _entry_path(self, namespace: str, key: str) -> Path:
+        """
+        This method returns the entry file of a namespace and key.
+
+        Args:
+            namespace (str): The namespace.
+            key (str): The key.
+
+        Returns:
+            Path: ``<directory>/entries/<namespace>/<key>.json``.
+
+        Raises:
+            ValueError: If either is not a safe file name.
+        """  # ruff: ignore[docstring-extraneous-exception] - _checked_name raises ValueError
+        folder = _checked_name(namespace, "namespace")
+        name = _checked_name(key, "key")
+        return self.directory / "entries" / folder / f"{name}.json"
+
+    def _object_path(self, digest: str) -> Path:
+        """
+        This method returns the object file of a SHA-256 digest.
+
+        Args:
+            digest (str): The digest, 64 lower-case hex digits.
+
+        Returns:
+            Path: ``<directory>/objects/<first 2 digits>/<digest>``.
+        """
+        return self.directory / "objects" / digest[:2] / digest
+
+    def _entry_files(self) -> Iterator[tuple[str, str, Path]]:
+        """
+        This method yields every entry file, sorted by namespace and then key.
+
+        Namespace folders that are not real directories (a symlink, say) and
+        files whose names are not ``<safe name>.json`` (such as a leftover
+        temp file) are passed over.
+
+        Yields:
+            tuple[str, str, Path]: ``(namespace, key, entry file)``.
+        """
+        for folder in _subdirectories(self.directory / "entries"):
+            keys = sorted(
+                p.name.removesuffix(".json")
+                for p in folder.iterdir()
+                if p.name.endswith(".json") and _is_safe(p.name.removesuffix(".json"))
+            )
+            for key in keys:
+                yield folder.name, key, folder / f"{key}.json"
+
+    def _load(self, namespace: str, key: str, path: Path) -> StoredAnswer:
+        """
+        This method reads an entry file and its object.
+
+        Args:
+            namespace (str): The entry's namespace, for messages.
+            key (str): The entry's key, for messages.
+            path (Path): The entry file.
+
+        Returns:
+            StoredAnswer: The answer.
+
+        Raises:
+            _UnreadableEntryError: If the entry file is absent, not a regular
+                file or cannot be decoded.
+            ValueError: If the entry has another format version, or its object
+                is missing or does not match the entry.
+        """
+        raw = _read_regular(path)
+        if raw is None:
+            msg = "missing, not a regular file or unreadable"
+            raise _UnreadableEntryError(msg)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"not UTF-8 JSON ({exc})"
+            raise _UnreadableEntryError(msg) from None
+        if not isinstance(data, dict):
+            msg = "not a JSON object"
+            raise _UnreadableEntryError(msg)
+        name = f"{namespace}/{key}"
+        schema = _field(data, "schema", int)
+        if schema != SCHEMA:
+            msg = (
+                f"Snapshot entry {name} ({path}) has format version {schema};"
+                f" this wrapkit reads version {SCHEMA} only."
+            )
+            raise ValueError(msg)
+        digest = _field(data, "content_sha256", str)
+        if not _DIGEST.fullmatch(digest):
+            msg = "field 'content_sha256' is not a SHA-256 digest"
+            raise _UnreadableEntryError(msg)
+        size = _field(data, "size", int)
+        answer = StoredAnswer(
+            status=_field(data, "status", int),
+            headers=_headers(data),
+            url=_field(data, "url", str),
+            content=b"",
+            retrieved_at=_field(data, "retrieved_at", str),
+            content_sha256=digest,
+        )
+        content = _read_regular(self._object_path(digest))
+        if content is None:
+            msg = (
+                f"Snapshot entry {name} ({path}) points at object {digest},"
+                f" which is missing from {str(self.directory)!r} (or is not a"
+                " regular file)."
+            )
+            raise ValueError(msg)
+        actual = hashlib.sha256(content).hexdigest()
+        if actual != digest or len(content) != size:
+            msg = (
+                f"Snapshot entry {name} ({path}) points at object {digest}, but"
+                f" that file holds {len(content)} bytes with SHA-256 {actual}"
+                f" (expected {size} bytes): the snapshot is damaged."
+            )
+            raise ValueError(msg)
+        return dataclasses.replace(answer, content=content)
+
+    def _object_problems(self) -> list[str]:
+        """
+        This method checks every object file against its name.
+
+        Files whose names are not SHA-256 digests (a leftover temp file, say)
+        are passed over.
+
+        Returns:
+            list[str]: One line per object file that is not a regular file,
+            sits in the wrong folder or whose SHA-256 differs from its name.
+        """
+        problems: list[str] = []
+        for folder in _subdirectories(self.directory / "objects"):
+            for path in sorted(folder.iterdir()):
+                if not _DIGEST.fullmatch(path.name):
+                    continue
+                content = _read_regular(path)
+                if content is None:
+                    problems.append(f"Object {path} is not a regular file.")
+                elif (actual := hashlib.sha256(content).hexdigest()) != path.name:
+                    problems.append(
+                        f"Object {path} has SHA-256 {actual}, which differs from its name."
+                    )
+                elif folder.name != path.name[:2]:
+                    problems.append(
+                        f"Object {path} is not in folder {path.name[:2]}, where it belongs."
+                    )
+        return problems
+
+
+def _is_safe(name: str) -> bool:
+    """
+    This function tells whether a name is a safe namespace or key.
+
+    Args:
+        name (str): The name.
+
+    Returns:
+        bool: ``True`` if :func:`wrapkit.cache._checked_key` accepts it.
+    """
+    try:
+        _checked_key(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _subdirectories(directory: Path) -> list[Path]:
+    """
+    This function lists the real subdirectories of a directory, sorted by name.
+
+    Args:
+        directory (Path): The directory; it may be missing.
+
+    Returns:
+        list[Path]: Its subdirectories with safe names, symlinks to
+        directories excluded; empty if it is missing.
+    """
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return []
+    return sorted(
+        p for p in children if _is_safe(p.name) and stat.S_ISDIR(p.lstat().st_mode)
+    )
+
+
+def _list(snapshot: Snapshot) -> int:
+    """
+    This function prints one tab-separated line per entry of a snapshot.
+
+    Args:
+        snapshot (Snapshot): The snapshot.
+
+    Returns:
+        int: ``0``, or ``1`` if an entry is damaged.
+    """
+    try:
+        for namespace, key, answer in snapshot.entries():
+            fields = (
+                namespace,
+                key,
+                str(answer.status),
+                str(len(answer.content)),
+                answer.retrieved_at,
+                answer.url,
+            )
+            print("\t".join(fields))  # ruff: ignore[print]
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)  # ruff: ignore[print]
+        return 1
+    return 0
+
+
+def _verify(snapshot: Snapshot) -> int:
+    """
+    This function prints a snapshot's problems, or ``OK`` and its entry count.
+
+    Args:
+        snapshot (Snapshot): The snapshot.
+
+    Returns:
+        int: ``1`` if there are problems, else ``0``.
+    """
+    problems = snapshot.verify()
+    for problem in problems:
+        print(problem)  # ruff: ignore[print]
+    if problems:
+        return 1
+    count = sum(1 for _ in snapshot.entries())
+    print(f"OK: {count} entries")  # ruff: ignore[print]
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """
+    This function runs the command line: ``list`` or ``verify`` a snapshot folder.
+
+    ``python -m wrapkit.snapshot list DIR`` prints one tab-separated line per
+    entry: namespace, key, status, size in bytes, retrieval time and URL.
+    ``python -m wrapkit.snapshot verify DIR`` prints each problem
+    :meth:`Snapshot.verify` finds, or ``OK: N entries``.
+
+    Args:
+        argv (Sequence[str] | None): The arguments after the program name;
+            ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        int: The exit code: ``0`` on success, ``1`` if the folder is missing
+        or damaged.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m wrapkit.snapshot",
+        description="List or verify a wrapkit snapshot folder.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, text in (
+        ("list", "print one line per archived answer"),
+        ("verify", "check every entry and object; exit 1 on a problem"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("directory", help="the snapshot folder")
+    args = parser.parse_args(argv)
+    try:
+        snapshot = Snapshot(args.directory, "replay")
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)  # ruff: ignore[print]
+        return 1
+    if args.command == "list":
+        return _list(snapshot)
+    return _verify(snapshot)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

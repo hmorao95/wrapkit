@@ -6,6 +6,8 @@ from pathlib import Path  # For patching Path.home and typing the fake home
 
 import pytest  # For the autouse fixture and its argument types
 
+from wrapkit.provenance import session_recorder  # For emptying the process-wide log
+
 
 @pytest.fixture(autouse=True)
 def home(
@@ -24,3 +26,16 @@ def home(
     fake = tmp_path_factory.mktemp("home")
     monkeypatch.setattr(Path, "home", staticmethod(lambda: fake))
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    This function keeps the caller's snapshot variables out of the tests and empties the session log.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the changes after the test.
+    """
+    monkeypatch.delenv("WRAPKIT_SNAPSHOT", raising=False)
+    monkeypatch.delenv("WRAPKIT_SNAPSHOT_DIR", raising=False)
+    session_recorder().clear()

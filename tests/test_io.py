@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING  # For importing Path for type hints only
 import pandas as pd  # For the frames written and read back
 import pytest  # For parametrize and raises
 
-from wrapkit import io  # For the module under test
+from wrapkit import (
+    io,  # For the module under test
+    provenance,  # For the records written beside a file
+)
 
 if TYPE_CHECKING:
     from pathlib import Path  # For the tmp_path type hints
@@ -92,3 +95,354 @@ def test_write_frame_refuses_xls(tmp_path: Path, name: str) -> None:
     with pytest.raises(ValueError, match=r"\.xlsx"):
         io.write_frame(pd.DataFrame({"a": [1]}), tmp_path / name)
     assert not (tmp_path / name).exists()
+
+
+def _mixed() -> pd.DataFrame:
+    """
+    This function returns a frame of text, integers, floats with a gap, dates and datetimes.
+
+    Returns:
+        pd.DataFrame: Three rows, one value with a comma and one with a
+        newline, a midnight in the datetime column.
+    """
+    return pd.DataFrame(
+        {
+            "name": ["São Tomé", "a,b", "line\nbreak"],
+            "count": [1, 2, 300],
+            "value": [1.5, float("nan"), 110.0],
+            "date": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-03-01"]),
+            "time": pd.to_datetime(
+                ["2024-01-01 00:00", "2024-01-01 13:30", "2024-01-02 01:00:05"],
+                format="ISO8601",
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize("name", ["a.csv", "a.json"])
+def test_text_output_is_utf8_with_lf(tmp_path: Path, name: str) -> None:
+    r"""This function checks that CSV and JSON end lines with ``\n`` on every OS."""
+    raw = io.write_frame(_mixed(), tmp_path / name).read_bytes()
+    assert b"\n" in raw
+    assert b"\r\n" not in raw
+    raw.decode("utf-8")
+
+
+def test_csv_is_utf8(tmp_path: Path) -> None:
+    """This function checks that CSV text is UTF-8, whatever the locale."""
+    raw = io.write_frame(_mixed(), tmp_path / "a.csv").read_bytes()
+    assert "São Tomé".encode() in raw
+    assert raw.startswith(b"name,count,value,date,time\n")
+
+
+def test_gzip_csv_is_reproducible(tmp_path: Path) -> None:
+    """This function checks that a ``.gz`` CSV has a zero gzip timestamp and names the destination."""
+    import gzip  # For decompressing the output
+
+    path = io.write_frame(_mixed(), tmp_path / "a.csv.gz")
+    raw = path.read_bytes()
+    assert raw[4:8] == b"\0\0\0\0"  # the gzip header's MTIME field
+    assert b"a.csv\0" in raw[:32]  # the original file name, not a temporary one
+    assert b"\r\n" not in gzip.decompress(raw)
+    assert pd.read_csv(path)["count"].tolist() == [1, 2, 300]
+
+
+def _move_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    This function moves the clocks openpyxl and zipfile read to 2031.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patch after the test.
+    """
+    import datetime as dt  # For the fake clock
+    import time  # For the local-time conversion zipfile uses
+    import types  # For the stand-in datetime and time modules
+    import zipfile  # For its clock
+
+    import openpyxl.packaging.core  # For the clock of the created time
+    import openpyxl.writer.excel  # For the clock of the modified time
+
+    class _Later(dt.datetime):
+        """This class is a datetime whose ``now`` is in 2031."""
+
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> _Later:
+            """
+            This method returns a fixed instant in 2031.
+
+            Args:
+                tz (dt.tzinfo | None): The time zone.
+
+            Returns:
+                _Later: 2031-05-06 07:08:09.
+            """
+            return cls(2031, 5, 6, 7, 8, 9, tzinfo=tz)
+
+    fake_datetime = types.SimpleNamespace(datetime=_Later, timezone=dt.timezone)
+    monkeypatch.setattr(openpyxl.packaging.core, "datetime", fake_datetime)
+    monkeypatch.setattr(openpyxl.writer.excel, "datetime", fake_datetime)
+    fake_time = types.SimpleNamespace(time=lambda: 1.94e9, localtime=time.localtime)
+    monkeypatch.setattr(zipfile, "time", fake_time)
+
+
+def _plain_xlsx(frame: pd.DataFrame) -> bytes:
+    """
+    This function returns the workbook pandas and openpyxl write on their own.
+
+    Args:
+        frame (pd.DataFrame): The data.
+
+    Returns:
+        bytes: The .xlsx file.
+    """
+    from io import BytesIO  # For writing in memory
+
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        frame.to_excel(writer, index=False)
+    return buffer.getvalue()
+
+
+def test_excel_is_byte_identical_across_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that the same frame gives the same .xlsx bytes at another time."""
+    import openpyxl  # For reading the document properties
+
+    frame = _mixed().assign(zoned=_frame()["date"].reindex(range(3)))
+    first = io.write_frame(frame, tmp_path / "a.xlsx").read_bytes()
+    plain = _plain_xlsx(_mixed())
+    _move_clock(monkeypatch)
+    # The new clock reaches openpyxl and zipfile: their own output changes.
+    assert _plain_xlsx(_mixed()) != plain
+    path = io.write_frame(frame, tmp_path / "b.xlsx")
+    assert path.read_bytes() == first
+    props = openpyxl.load_workbook(path).properties
+    assert str(props.created) == str(props.modified) == "2000-01-01 00:00:00"
+    assert props.lastModifiedBy is None
+    back = pd.read_excel(path, sheet_name="data")
+    pd.testing.assert_frame_equal(back, pd.read_excel(tmp_path / "a.xlsx"))
+    assert back["name"].tolist() == frame["name"].tolist()
+    assert back["time"].tolist() == frame["time"].tolist()
+    assert back["zoned"].tolist()[:2] == [
+        pd.Timestamp("2024-01-01"),
+        pd.Timestamp("2024-01-02"),
+    ]
+
+
+def test_excel_archive_is_normalised(tmp_path: Path) -> None:
+    """This function checks the order, timestamps and attributes of the .xlsx members."""
+    import zipfile  # For reading the archive
+
+    path = io.write_frame(_mixed(), tmp_path / "a.xlsx")
+    with zipfile.ZipFile(path) as archive:
+        infos = archive.infolist()
+        assert archive.testzip() is None
+    names = [info.filename for info in infos]
+    assert names == sorted(names)
+    assert names[0] == "[Content_Types].xml"
+    assert {info.date_time for info in infos} == {(1980, 1, 1, 0, 0, 0)}
+    assert {info.compress_type for info in infos} == {zipfile.ZIP_DEFLATED}
+    assert {info.create_system for info in infos} == {3}
+
+
+def test_parquet_is_byte_identical(tmp_path: Path) -> None:
+    """This function checks that two Parquet writes of a frame match, and record the pyarrow version."""
+    import pyarrow as pa  # For the installed version
+    import pyarrow.parquet as pq  # For the file metadata
+
+    frame = _mixed().assign(zoned=_frame()["date"].reindex(range(3)))
+    first = io.write_frame(frame, tmp_path / "a.parquet").read_bytes()
+    second = io.write_frame(frame, tmp_path / "b.parquet").read_bytes()
+    assert first == second
+    created_by = pq.ParquetFile(tmp_path / "a.parquet").metadata.created_by
+    assert pa.__version__ in created_by
+
+
+@pytest.mark.parametrize("name", ["a.csv", "a.json", "a.parquet", "a.xlsx"])
+def test_failed_write_keeps_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """This function checks that a write that fails halfway leaves the old file and no temporary file."""
+    kind = io.frame_format(name)
+
+    def broken(frame: pd.DataFrame, path: Path) -> None:
+        path.write_text("half a dataset", "utf-8")
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setitem(io._WRITERS, kind, broken)
+    path = tmp_path / name
+    path.write_text("old", "utf-8")
+    with pytest.raises(OSError, match="disk full"):
+        io.write_frame(_mixed(), path)
+    assert path.read_text("utf-8") == "old"
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+
+
+def test_failed_write_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a failing pandas writer leaves no file when there was none."""
+
+    def broken(*args: object, **kwargs: object) -> None:
+        msg = "interrupted"
+        raise KeyboardInterrupt(msg)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", broken)
+    with pytest.raises(KeyboardInterrupt):
+        io.write_frame(_mixed(), tmp_path / "a.csv")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_replaces_existing_file(tmp_path: Path) -> None:
+    """This function checks that a write replaces an existing file and leaves only it."""
+    path = tmp_path / "a.csv"
+    path.write_text("old", "utf-8")
+    io.write_frame(_mixed(), path)
+    assert pd.read_csv(path)["count"].tolist() == [1, 2, 300]
+    assert [p.name for p in tmp_path.iterdir()] == ["a.csv"]
+
+
+def test_frame_digest_ignores_row_and_column_order() -> None:
+    """This function checks that shuffling rows, columns and the index keeps the digest."""
+    frame = _mixed()
+    shuffled = frame.iloc[[2, 0, 1], [3, 1, 4, 0, 2]].set_axis([7, 8, 9])
+    assert io.frame_digest(shuffled) == io.frame_digest(frame)
+
+
+def test_frame_digest_survives_csv_round_trip(tmp_path: Path) -> None:
+    """This function checks that a frame and the CSV read back from it have the same digest."""
+    frame = _mixed()
+    back = pd.read_csv(io.write_frame(frame, tmp_path / "a.csv"))
+    assert back["date"].dtype != frame["date"].dtype  # the dates came back as text
+    assert io.frame_digest(back) == io.frame_digest(frame)
+    parsed = pd.read_csv(tmp_path / "a.csv", parse_dates=["date", "time"])
+    assert io.frame_digest(parsed) == io.frame_digest(frame)
+
+
+def test_frame_digest_survives_parquet_round_trip(tmp_path: Path) -> None:
+    """This function checks that a frame and the Parquet read back from it have the same digest."""
+    frame = _mixed().assign(zoned=_frame()["date"].reindex(range(3)))
+    frame["count"] = frame["count"].astype("Int64")
+    frame["name"] = frame["name"].astype("string")
+    back = pd.read_parquet(io.write_frame(frame, tmp_path / "a.parquet"))
+    assert io.frame_digest(back) == io.frame_digest(frame)
+
+
+def test_frame_digest_ignores_int_float_flip() -> None:
+    """This function checks that ``110`` and ``110.0`` give the same digest."""
+    assert io.frame_digest(pd.DataFrame({"a": [110, 2]})) == io.frame_digest(
+        pd.DataFrame({"a": [110.0, 2.0]})
+    )
+
+
+def test_frame_digest_changes_with_a_value() -> None:
+    """This function checks that changing one value, or a column name, changes the digest."""
+    frame = _mixed()
+    changed = frame.copy()
+    changed.loc[1, "value"] = 2.5
+    renamed = frame.rename(columns={"value": "values"})
+    digests = {io.frame_digest(f) for f in (frame, changed, renamed)}
+    assert len(digests) == 3
+
+
+def test_frame_digest_canonical_form() -> None:
+    """This function pins the canonical text :func:`wrapkit.io.frame_digest` hashes."""
+    import hashlib  # For the expected digest
+
+    frame = pd.DataFrame(
+        {
+            "b": [True, None, False],
+            "a": [1e20, 0.1, -0.0],
+            "c": pd.to_datetime(
+                ["2024-01-01 00:00", "2024-07-01 12:00:00.5", "NaT"], format="ISO8601"
+            ).tz_localize("Europe/Lisbon"),
+            "d": pd.to_datetime(["2024-01-01", "NaT", "2024-01-03"]),
+            "e": ["x", pd.NA, '"q",\n'],
+            "f": [float("inf"), 3, pd.Timestamp("2024-01-01 00:00:00.000000001")],
+        }
+    )
+    lines = [
+        '["a","b","c","d","e","f"]',
+        '["100000000000000000000","true","2024-01-01 00:00:00+00:00","2024-01-01","x","inf"]',
+        '["0.1","","2024-07-01 11:00:00.500000+00:00","","","3"]',
+        '["0","false","","2024-01-03","\\"q\\",\\n","2024-01-01 00:00:00.000000001"]',
+    ]
+    text = "\n".join([lines[0], *sorted(lines[1:])])
+    expected = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert io.frame_digest(frame) == expected
+
+
+def test_frame_digest_other_values() -> None:
+    """This function checks the text of values that are neither numbers nor timestamps."""
+    import hashlib  # For the expected digest
+
+    frame = pd.DataFrame({"a": [[1, 2], "é"]})
+    text = '["a"]\n["[1, 2]"]\n["\\u00e9"]'
+    assert io.frame_digest(frame) == hashlib.sha256(text.encode()).hexdigest()
+    empty = pd.DataFrame(columns=["b", "a"])
+    expected = hashlib.sha256(b'["a","b"]').hexdigest()
+    assert io.frame_digest(empty) == expected
+
+
+def test_frame_digest_refuses_duplicate_columns() -> None:
+    """This function checks that duplicate column names are refused."""
+    frame = pd.DataFrame([[1, 2]], columns=["a", "a"])
+    with pytest.raises(ValueError, match="unique column names"):
+        io.frame_digest(frame)
+
+
+def _item(content: bytes) -> provenance.Retrieval:
+    """
+    This function builds a retrieval of one answer.
+
+    Args:
+        content (bytes): The answer's body.
+
+    Returns:
+        provenance.Retrieval: The record.
+    """
+    return provenance.retrieval(
+        "GET",
+        "https://api.example.org/v1/x",
+        [("code", "A")],
+        status=200,
+        headers={},
+        content=content,
+        retrieved_at="2026-12-19T10:00:00Z",
+    )
+
+
+def test_write_frame_record_from_attached_retrievals(tmp_path: Path) -> None:
+    """This function checks record=True: the record holds the frame's retrievals, hashes and shape."""
+    frame = pd.DataFrame({"date": ["2024-01-01"], "value": [1.5]})
+    provenance.attach(frame, [_item(b"a")])
+    path = io.write_frame(frame, tmp_path / "d.csv", record=True)
+    saved = provenance.read_record(path)
+    assert saved.retrievals == (_item(b"a"),)
+    assert saved.data_sha256 == io.frame_digest(frame)
+    assert saved.rows == 1
+    assert saved.columns == {"date": str(frame["date"].dtype), "value": "float64"}
+    assert saved.file == "d.csv"
+
+
+def test_write_frame_record_from_given_retrievals(tmp_path: Path) -> None:
+    """This function checks a record built from retrievals the caller passes."""
+    frame = pd.DataFrame({"value": [1]})
+    path = io.write_frame(frame, tmp_path / "d.parquet", record=iter([_item(b"b")]))
+    assert provenance.read_record(path).retrievals == (_item(b"b"),)
+
+
+def test_write_frame_without_record_writes_no_record(tmp_path: Path) -> None:
+    """This function checks that the record file is written only on request."""
+    path = io.write_frame(pd.DataFrame({"value": [1]}), tmp_path / "d.csv")
+    assert not provenance.record_path(path).exists()
+
+
+def test_write_frame_record_refused_before_writing(tmp_path: Path) -> None:
+    """This function checks that a frame the record refuses leaves no data file."""
+    frame = pd.DataFrame([[1, 2]], columns=["a", "a"])
+    with pytest.raises(ValueError, match="unique column names"):
+        io.write_frame(frame, tmp_path / "d.csv", record=True)
+    assert list(tmp_path.iterdir()) == []

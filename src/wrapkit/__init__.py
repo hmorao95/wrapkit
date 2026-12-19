@@ -17,7 +17,13 @@ The modules, each importable on its own:
   start/end parsing.
 * :mod:`wrapkit.incremental`: new/revised-row selection and upserts for
   ``new_observations`` and ``update_csv``.
-* :mod:`wrapkit.io`: write a frame to CSV, Excel, Parquet or JSON by extension.
+* :mod:`wrapkit.io`: write a frame to CSV, Excel, Parquet or JSON by extension,
+  byte for byte the same on every run and OS, optionally with a provenance
+  record beside it; a format-free digest of a frame's content.
+* :mod:`wrapkit.provenance`: a record of every answer a client received (URL,
+  time, hashes) and the record file written next to a dataset.
+* :mod:`wrapkit.snapshot`: an archive of raw answers that a client records to
+  and replays from, without the network or an API key.
 * :mod:`wrapkit.cli`: python-fire helpers and the error-handling runner.
 * :mod:`wrapkit.sdmx`: SDMX parsing: period labels, dataflow references and
   keys, SDMX-ML and SDMX-JSON structure messages, SDMX-CSV long frames and
