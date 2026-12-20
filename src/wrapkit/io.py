@@ -12,6 +12,15 @@ the data comes from third-party APIs, and a formula such as ``=HYPERLINK(...)``
 or ``=WEBSERVICE(...)`` in a cell could send the sheet's contents elsewhere
 when the file is opened.
 
+A CSV file holds the text as the API sent it, but a spreadsheet that opens
+the file runs a cell starting with ``=``, ``+``, ``-``, ``@``, a tab or a
+carriage return as a formula. :func:`write_frame` logs a warning on the
+``wrapkit.io`` logger naming the columns that hold such text (numbers such as
+``-1.5`` aside). With ``formula_guard=True`` it writes those cells with a
+leading ``'``, which spreadsheets show as text; the file then no longer holds
+the data exactly as sent, so keep the guard for files meant to be opened in a
+spreadsheet, not for a dataset checked by its hash or read back by code.
+
 The same frame written twice gives the same bytes, so a replication package
 can check a dataset by its hash:
 
@@ -40,6 +49,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import datetime as dt  # For recognising timestamps in frame_digest
 import hashlib  # For the SHA-256 of frame_digest
 import json  # For encoding each line of frame_digest's canonical form
+import logging  # For the warning about formula-like text in a CSV
 import math  # For the finite and integral float checks
 import re  # For fixing the times in the .xlsx core properties
 import shutil  # For removing the temporary folder of an atomic write
@@ -65,6 +75,15 @@ __all__ = ["FrameFormat", "frame_digest", "frame_format", "write_frame"]
 
 #: The formats :func:`write_frame` writes.
 FrameFormat = Literal["csv", "excel", "parquet", "json"]
+
+# The logger of the warning about formula-like text in a CSV file.
+_LOGGER = logging.getLogger("wrapkit.io")
+# Text a spreadsheet runs as a formula when it opens a CSV file: a leading
+# =, +, -, @, tab or carriage return (OWASP's list for CSV injection).
+_FORMULA_START = re.compile(r"[=+\-@\t\r]")
+# Leading-sign text that is only a number, or only dashes (a common "no
+# value" marker), which a spreadsheet does not run as a formula.
+_HARMLESS = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-+")
 
 # The created and modified times in an .xlsx core.xml, as openpyxl writes them.
 _XLSX_TIMES = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
@@ -107,6 +126,7 @@ def write_frame(
     fmt: FrameFormat | None = None,
     *,
     record: bool | Iterable[Retrieval] = False,
+    formula_guard: bool = False,
 ) -> Path:
     """
     This function writes ``frame`` to ``path``, atomically and with reproducible bytes.
@@ -131,6 +151,13 @@ def write_frame(
             and an iterable gives them, such as
             ``session_recorder().since(mark)``. ``False`` writes the data
             file only.
+        formula_guard (bool): For CSV output, write text a spreadsheet would
+            run as a formula (it starts with ``=``, ``+``, ``-``, ``@``, a tab
+            or a carriage return, and is not a number) with a leading ``'``,
+            headers included. Without it such text is written as is and a
+            warning names its columns. Other formats are not affected. The
+            provenance record's :func:`frame_digest` is that of ``frame``,
+            not of the guarded file.
 
     Returns:
         Path: The path written.
@@ -164,6 +191,9 @@ def write_frame(
     )
     digest = None if retrievals is None else frame_digest(frame)
     writer = _WRITERS.get(kind, _write_csv)
+    out = frame
+    if writer is _write_csv:
+        out = _guard_formulas(frame, path, guard=formula_guard)
     if not path.parent.is_dir():
         # The message pandas gave before writes went through a temporary
         # folder; wrappers show it to users and their tests expect it.
@@ -174,7 +204,7 @@ def write_frame(
         # The temporary file has the destination's own name, so pandas infers
         # the same compression and a gzip header names the same file.
         target = folder / path.name
-        writer(frame, target)
+        writer(out, target)
         target.replace(path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -207,6 +237,68 @@ def _compression(path: Path) -> Literal["infer"] | dict[str, Any]:
     if path.suffix.lower() == ".gz":
         return {"method": "gzip", "mtime": 0}
     return "infer"
+
+
+def _is_formula(value: object) -> bool:
+    """
+    This function tells whether a cell is text a spreadsheet would run as a formula.
+
+    Args:
+        value (object): The cell.
+
+    Returns:
+        bool: ``True`` for a string that starts with ``=``, ``+``, ``-``,
+        ``@``, a tab or a carriage return and is neither a number nor only
+        dashes.
+    """
+    return (
+        isinstance(value, str)
+        and _FORMULA_START.match(value) is not None
+        and _HARMLESS.fullmatch(value) is None
+    )
+
+
+def _guard_formulas(frame: pd.DataFrame, path: Path, *, guard: bool) -> pd.DataFrame:
+    """
+    This function finds formula-like text in a frame bound for CSV, and guards it or warns.
+
+    Args:
+        frame (pd.DataFrame): The data.
+        path (Path): The destination, for the warning.
+        guard (bool): Prefix ``'`` to each such cell and header, rather
+            than warn.
+
+    Returns:
+        pd.DataFrame: ``frame`` itself when nothing is changed, else a guarded
+        copy.
+    """
+    texts = [
+        i
+        for i, dtype in enumerate(frame.dtypes)
+        if pd.api.types.is_object_dtype(dtype) or isinstance(dtype, pd.StringDtype)
+    ]
+    flagged = [
+        str(col)
+        for i, col in enumerate(frame.columns)
+        if _is_formula(col) or (i in texts and frame.iloc[:, i].map(_is_formula).any())
+    ]
+    if not flagged:
+        return frame
+    if not guard:
+        _LOGGER.warning(
+            "Columns %s of %s hold text a spreadsheet would run as a formula"
+            " (it starts with =, +, -, @, a tab or a carriage return); it is"
+            " written as is. Pass formula_guard=True to write_frame to prefix"
+            " it with ' for a file meant to be opened in a spreadsheet.",
+            ", ".join(flagged),
+            path.name,
+        )
+        return frame
+    out = frame.copy()
+    for i in texts:
+        out.iloc[:, i] = out.iloc[:, i].map(lambda v: f"'{v}" if _is_formula(v) else v)
+    out.columns = [f"'{c}" if _is_formula(c) else c for c in out.columns]
+    return out
 
 
 def _write_csv(frame: pd.DataFrame, path: Path) -> None:

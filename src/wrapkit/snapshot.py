@@ -44,8 +44,16 @@ already have any API key or token removed. And some providers' terms of use
 forbid redistributing their data: check them before shipping a snapshot
 folder publicly.
 
+Each entry is checked against the digest its own entry file records, which
+catches damage but not a deliberate edit of both files. :meth:`Snapshot.digest`
+is one SHA-256 over every entry (names, status, URL, headers, retrieval time
+and the digest of the answer's bytes); an author publishes it with the paper,
+and a replicator who sets ``WRAPKIT_SNAPSHOT_DIGEST`` (:data:`ENV_DIGEST`) to
+it gets an error, before any answer is used, if the folder no longer matches.
+
 ``python -m wrapkit.snapshot list DIR`` lists a snapshot's entries and
-``python -m wrapkit.snapshot verify DIR`` checks it (see :func:`main`).
+``python -m wrapkit.snapshot verify DIR`` checks it and prints its digest
+(see :func:`main`).
 """
 
 from __future__ import annotations  # For postponed evaluation of annotations
@@ -73,6 +81,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "ENV_DIGEST",
     "ENV_DIR",
     "ENV_MODE",
     "SCHEMA",
@@ -94,6 +103,10 @@ ENV_DIR: str = "WRAPKIT_SNAPSHOT_DIR"
 
 #: Environment variable choosing the mode: ``record``, ``replay`` or ``off``.
 ENV_MODE: str = "WRAPKIT_SNAPSHOT"
+
+#: Environment variable holding the :meth:`Snapshot.digest` a replayed
+#: snapshot must have, such as the one published with a paper.
+ENV_DIGEST: str = "WRAPKIT_SNAPSHOT_DIGEST"
 
 # A SHA-256 digest as it names an object file.
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -314,7 +327,9 @@ class Snapshot:
         mode (Mode): ``"record"`` or ``"replay"``.
     """
 
-    def __init__(self, directory: str | Path, mode: Mode = "replay") -> None:
+    def __init__(
+        self, directory: str | Path, mode: Mode = "replay", *, digest: str | None = None
+    ) -> None:
         """
         This method opens a snapshot folder, creating it in record mode.
 
@@ -322,11 +337,17 @@ class Snapshot:
             directory (str | Path): The snapshot folder.
             mode (Mode): ``"record"`` to store answers (the folder is created
                 if needed) or ``"replay"`` to answer from it (it must exist).
+            digest (str | None): In replay mode, the :meth:`digest` the
+                folder must have, such as the one published with a paper.
+                Every entry and object is read to check it.
 
         Raises:
-            ValueError: If ``mode`` is neither ``"record"`` nor ``"replay"``.
+            ValueError: If ``mode`` is neither ``"record"`` nor ``"replay"``;
+                if ``digest`` is given in record mode or is not a SHA-256
+                digest; or if the folder's digest differs from it, or an
+                entry is damaged (see :meth:`get`).
             FileNotFoundError: In replay mode, if the folder does not exist.
-        """  # ruff: ignore[extraneous-docstring-exception] - _checked_mode raises ValueError
+        """  # ruff: ignore[extraneous-docstring-exception] - _checked_mode and _check_digest raise ValueError
         self.mode: Mode = _checked_mode(mode)
         self.directory = Path(directory)
         if self.mode == "record":
@@ -339,6 +360,37 @@ class Snapshot:
                 " snapshot."
             )
             raise FileNotFoundError(msg)
+        if digest is not None:
+            self._check_digest(digest)
+
+    def _check_digest(self, expected: str) -> None:
+        """
+        This method checks the folder against the digest it must have.
+
+        Args:
+            expected (str): The digest, 64 hex digits in either letter case.
+
+        Raises:
+            ValueError: In record mode (a snapshot being recorded has no
+                fixed digest yet); if ``expected`` is not a SHA-256 digest;
+                or if the folder's digest differs from it.
+        """
+        if self.recording:
+            msg = "A snapshot digest checks a snapshot being replayed; it cannot be given in record mode."
+            raise ValueError(msg)
+        wanted = expected.strip().lower()
+        if not _DIGEST.fullmatch(wanted):
+            msg = f"The snapshot digest must be 64 hex digits; got {expected!r}."
+            raise ValueError(msg)
+        actual = self.digest()
+        if actual != wanted:
+            msg = (
+                f"The snapshot at {str(self.directory)!r} has digest {actual},"
+                f" not the expected {wanted}: its answers differ from the ones"
+                " the digest was published for. Get the snapshot folder again"
+                " from the replication package."
+            )
+            raise ValueError(msg)
 
     def __repr__(self) -> str:
         """
@@ -376,7 +428,9 @@ class Snapshot:
 
         ``WRAPKIT_SNAPSHOT`` (:data:`ENV_MODE`) is ``record``, ``replay`` or
         ``off``, in any letter case; ``WRAPKIT_SNAPSHOT_DIR``
-        (:data:`ENV_DIR`) names the folder.
+        (:data:`ENV_DIR`) names the folder. In replay mode, a non-empty
+        ``WRAPKIT_SNAPSHOT_DIGEST`` (:data:`ENV_DIGEST`) is the digest the
+        folder must have (see :meth:`digest`).
 
         Args:
             environ (Mapping[str, str] | None): The environment; ``os.environ``
@@ -388,7 +442,8 @@ class Snapshot:
 
         Raises:
             ValueError: If ``WRAPKIT_SNAPSHOT`` holds anything else, or names a
-                mode while ``WRAPKIT_SNAPSHOT_DIR`` is unset or empty.
+                mode while ``WRAPKIT_SNAPSHOT_DIR`` is unset or empty; or if
+                the replayed folder does not have ``WRAPKIT_SNAPSHOT_DIGEST``.
             FileNotFoundError: In replay mode, if the folder does not exist.
         """  # ruff: ignore[extraneous-docstring-exception] - the constructor raises FileNotFoundError
         env = os.environ if environ is None else environ
@@ -405,7 +460,9 @@ class Snapshot:
         if not directory:
             msg = f"{ENV_MODE} is {value!r}, but {ENV_DIR} does not name the snapshot folder."
             raise ValueError(msg)
-        return cls(directory, _checked_mode(value))
+        mode = _checked_mode(value)
+        digest = env.get(ENV_DIGEST, "").strip() if mode == "replay" else ""
+        return cls(directory, mode, digest=digest or None)
 
     def get(self, namespace: str, key: str) -> StoredAnswer | None:
         """
@@ -565,6 +622,41 @@ class Snapshot:
             answer = self.get(namespace, key)
             if answer is not None:
                 yield namespace, key, answer
+
+    def digest(self) -> str:
+        """
+        This method returns one SHA-256 digest over every entry, for an author to publish.
+
+        Each entry gives one line, in :meth:`entries` order: the JSON array
+        of its namespace, key, status, URL, headers (sorted by name),
+        retrieval time and the SHA-256 of its answer's bytes, ASCII-only
+        with no spaces, ending in a line feed. The digest covers every byte
+        the snapshot replays, and is the same on every operating system and
+        after a git checkout that changes the entry files' line endings.
+        Entry files :meth:`get` would ignore are left out, so they change
+        the digest too.
+
+        Returns:
+            str: 64 lower-case hex digits.
+
+        Raises:
+            ValueError: If an entry's object is missing or does not match its
+                digest (see :meth:`get`).
+        """  # ruff: ignore[extraneous-docstring-exception] - entries raises ValueError
+        digest = hashlib.sha256()
+        for namespace, key, answer in self.entries():
+            fields = [
+                namespace,
+                key,
+                answer.status,
+                answer.url,
+                sorted(answer.headers.items()),
+                answer.retrieved_at,
+                answer.content_sha256,
+            ]
+            line = json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
+            digest.update(line.encode("ascii") + b"\n")
+        return digest.hexdigest()
 
     def verify(self) -> list[str]:
         """
@@ -803,15 +895,16 @@ def _list(snapshot: Snapshot) -> int:
     return 0
 
 
-def _verify(snapshot: Snapshot) -> int:
+def _verify(snapshot: Snapshot, expected: str | None = None) -> int:
     """
-    This function prints a snapshot's problems, or ``OK`` and its entry count.
+    This function prints a snapshot's problems, or ``OK``, its entry count and its digest.
 
     Args:
         snapshot (Snapshot): The snapshot.
+        expected (str | None): The digest it must have, if any.
 
     Returns:
-        int: ``1`` if there are problems, else ``0``.
+        int: ``1`` if there are problems or the digest differs, else ``0``.
     """
     problems = snapshot.verify()
     for problem in problems:
@@ -819,7 +912,12 @@ def _verify(snapshot: Snapshot) -> int:
     if problems:
         return 1
     count = sum(1 for _ in snapshot.entries())
+    digest = snapshot.digest()
+    if expected is not None and digest != expected.strip().lower():
+        print(f"Digest {digest} differs from the expected {expected.strip()}.")  # ruff: ignore[print]
+        return 1
     print(f"OK: {count} entries")  # ruff: ignore[print]
+    print(f"Digest: {digest}")  # ruff: ignore[print]
     return 0
 
 
@@ -830,7 +928,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ``python -m wrapkit.snapshot list DIR`` prints one tab-separated line per
     entry: namespace, key, status, size in bytes, retrieval time and URL.
     ``python -m wrapkit.snapshot verify DIR`` prints each problem
-    :meth:`Snapshot.verify` finds, or ``OK: N entries``.
+    :meth:`Snapshot.verify` finds, or ``OK: N entries`` and then
+    ``Digest: <hex>`` (:meth:`Snapshot.digest`), the value to publish.
+    ``verify DIR --digest HEX`` also fails when the digest differs from
+    ``HEX``.
 
     Args:
         argv (Sequence[str] | None): The arguments after the program name;
@@ -851,6 +952,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         command = commands.add_parser(name, help=text)
         command.add_argument("directory", help="the snapshot folder")
+        if name == "verify":
+            command.add_argument(
+                "--digest",
+                help="the digest the snapshot must have; exit 1 if it differs",
+            )
     args = parser.parse_args(argv)
     try:
         snapshot = Snapshot(args.directory, "replay")
@@ -859,7 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if args.command == "list":
         return _list(snapshot)
-    return _verify(snapshot)
+    return _verify(snapshot, args.digest)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,23 @@ All notable changes to this project are documented here. The format follows
   error; `_decode_json` did the same at 200 characters. `error_text` takes
   a new `redact` argument, applied before the cut, and `_check` and
   `_decode_json` mask first.
+- `write_frame` logs a warning on the `wrapkit.io` logger when a CSV it
+  writes holds text a spreadsheet would run as a formula: a cell or header
+  starting with `=`, `+`, `-`, `@`, a tab or a carriage return, numbers such
+  as `-1.5` and dash-only cells aside. This covers `update_frame` too. The
+  text is still written as sent, so the bytes and `frame_digest` of a CSV are
+  unchanged. A new `formula_guard=True` option writes those cells with a
+  leading `'` instead, for files meant to be opened in a spreadsheet.
+- A snapshot can be checked against a published value. A snapshot entry was
+  only checked against the hash in its own entry file, so an answer edited
+  together with that hash passed both replay and `verify`.
+  `Snapshot.digest()` is one SHA-256 over every entry (names, status, URL,
+  headers, retrieval time and the hash of the answer's bytes). `Snapshot`
+  takes a new `digest` option, read from the new `WRAPKIT_SNAPSHOT_DIGEST`
+  variable (`ENV_DIGEST`) by `Snapshot.from_env`, and refuses to replay a
+  folder whose digest differs. `python -m wrapkit.snapshot verify` prints a
+  second line, `Digest: <hex>`, after `OK: N entries`, and takes
+  `--digest HEX` to fail on a different digest.
 
 ## [0.11.3] - 2026-12-20
 

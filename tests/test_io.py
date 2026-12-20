@@ -128,6 +128,58 @@ def test_text_output_is_utf8_with_lf(tmp_path: Path, name: str) -> None:
     raw.decode("utf-8")
 
 
+FORMULAS = pd.DataFrame(
+    {
+        "name": ['=HYPERLINK("https://x.test/","x")', "plain", "@SUM(A1)", None],
+        "=total": [1, 2, 3, 4],
+        "note": ["-1.5", "--", "+351 21", "\tTAB"],
+        "value": [-1.0, 2.0, 3.0, 4.0],
+    }
+)
+
+
+def test_csv_warns_about_formula_text_and_keeps_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that formula-like text is written as sent, with a warning naming its columns."""
+    path = tmp_path / "out.csv"
+    with caplog.at_level("WARNING", logger="wrapkit.io"):
+        io.write_frame(FORMULAS, path)
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert message.startswith("Columns name, =total, note of out.csv hold text")
+    assert "formula_guard=True" in message
+    back = pd.read_csv(path)
+    assert list(back.columns) == list(FORMULAS.columns)
+    assert back["name"].iloc[0] == FORMULAS["name"].iloc[0]
+    assert io.frame_digest(back) == io.frame_digest(FORMULAS)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="wrapkit.io"):
+        io.write_frame(pd.DataFrame({"x": ["-1.5", "--", "a"], "y": [-1, 2, 3]}), path)
+        io.write_frame(FORMULAS, tmp_path / "out.xlsx")
+        io.write_frame(FORMULAS, tmp_path / "out.json")
+    assert caplog.records == []
+
+
+def test_csv_formula_guard(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """This function checks that formula_guard prefixes ' to formula-like text and headers, and leaves the frame alone."""
+    before = FORMULAS.copy()
+    path = tmp_path / "out.csv"
+    with caplog.at_level("WARNING", logger="wrapkit.io"):
+        io.write_frame(FORMULAS, path, formula_guard=True, record=True)
+    assert caplog.records == []
+    pd.testing.assert_frame_equal(FORMULAS, before)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "name,'=total,note,value"
+    assert lines[1].startswith("\"'=HYPERLINK(")
+    assert lines[3] == "'@SUM(A1),3,'+351 21,3.0"
+    assert lines[2] == "plain,2,--,2.0"
+    back = pd.read_csv(path)
+    assert back["note"].tolist() == ["-1.5", "--", "'+351 21", "'\tTAB"]
+    strings = pd.DataFrame({"s": pd.array(["=x", "y"], dtype="string")})
+    io.write_frame(strings, path, formula_guard=True)
+    assert path.read_text(encoding="utf-8") == "s\n'=x\ny\n"
+
+
 def test_csv_is_utf8(tmp_path: Path) -> None:
     """This function checks that CSV text is UTF-8, whatever the locale."""
     raw = io.write_frame(_mixed(), tmp_path / "a.csv").read_bytes()
