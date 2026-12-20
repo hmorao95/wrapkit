@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A `ThrottledRetry` without a policy (built by `from_args`, by
+  `adapter_session(retry_args=...)`, by a client's `adapter_retry_args`, or
+  installed by `gate_session`) no longer waits out any `Retry-After` urllib3
+  accepts, up to 6 hours per retry (unbounded on older urllib3). One longer
+  than its new `max_retry_after` (600 s by default) ends the retries, as a
+  policy's `max_retry_after` already did: the answer is returned, or
+  `requests` raises `RetryError` with `raise_on_status`. Pass
+  `max_retry_after` in `retry_args` (or to `gate_session`) to allow longer
+  waits. A `Retry-After` of up to 600 s is still waited out in full.
+- An error answer that quotes the key is masked before its text is cut.
+  `error_text` cut the message to 300 characters first, so a key straddling
+  the cut no longer matched and its first part showed in the client's
+  error; `_decode_json` did the same at 200 characters. `error_text` takes
+  a new `redact` argument, applied before the cut, and `_check` and
+  `_decode_json` mask first.
+
 ## [0.11.3] - 2026-12-20
 
 ### Security

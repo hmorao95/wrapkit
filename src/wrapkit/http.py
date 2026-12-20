@@ -41,7 +41,8 @@ the same rules from :class:`ThrottledRetry`, which also makes every retry wait
 on a :class:`Throttle`; :func:`adapter_session` builds such a session. Built
 with :meth:`ThrottledRetry.from_args` instead, the retry keeps urllib3's own
 rules (its backoff, its ``Retry-After`` handling, ``RetryError`` when retries
-run out) and only adds the throttle; ``refused`` statuses are never retried.
+run out) and only adds the throttle and a cap on ``Retry-After`` (600 s by
+default); ``refused`` statuses are never retried.
 :func:`gate_session` makes the retries of a session someone else built wait
 on a throttle, keeping their settings, and :class:`RedirectGate` makes a
 session wait on it before following a redirect.
@@ -214,6 +215,11 @@ def _jitter() -> float:
 
 #: A number of seconds followed by a unit word, such as ``"30 seconds"``,
 #: ``"21724 sec"`` or ``"5s"``, which some servers send as ``Retry-After``.
+#: The longest server ``Retry-After`` a :class:`ThrottledRetry` without a policy
+#: waits out by default (seconds): long enough for a rate-limit window, where
+#: urllib3 alone would wait up to 6 hours.
+_MAX_RETRY_AFTER = 600.0
+
 _SECONDS_WITH_UNIT = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)", re.IGNORECASE
 )
@@ -1767,22 +1773,26 @@ class ThrottledRetry(Retry):
     ``Retry``'s own arguments), it follows urllib3's rules: no wait before
     the first retry, then ``backoff_factor * 2 ** (n - 1)`` after ``n``
     failures in a row, capped at ``backoff_max``; a ``Retry-After`` (whole
-    seconds or an HTTP date, up to ``retry_after_max``) waited out instead
-    of the backoff on any retried answer, and a 413, 429 or 503 that
+    seconds or an HTTP date) waited out instead of the backoff on any
+    retried answer, except that one longer than ``max_retry_after`` (600 s
+    by default, where urllib3 alone waits up to 6 hours) ends the retries
+    as with a policy, and a 413, 429 or 503 that
     carries one retried even outside ``status_forcelist`` (another value,
     such as ``"30 seconds"``, fails the request with ``requests``'
     ``InvalidHeader``); and, with
     ``raise_on_status`` (urllib3's default), ``requests``'
     ``RetryError`` once retries run out. It differs from a plain ``Retry`` in
-    two ways only: every retry waits on the throttle, and a failed
-    certificate check is raised at once rather than retried.
+    three ways only: every retry waits on the throttle, a failed certificate
+    check is raised at once rather than retried, and a ``Retry-After`` past
+    ``max_retry_after`` is not waited out.
 
     Statuses in ``refused`` are never retried, whatever the policy, urllib3's
     rules or a ``Retry-After`` say: for an API whose rate-limit window
     cannot have reset by the time a retry would go out.
 
     urllib3 copies the object after every attempt through :meth:`new`, which
-    carries ``throttle``, ``policy`` and ``refused`` over. A subclass may
+    carries ``throttle``, ``policy``, ``refused`` and ``max_retry_after``
+    over. A subclass may
     override ``is_retry`` and the like; one with state of its own extends
     :meth:`new` to carry it too.
 
@@ -1790,6 +1800,8 @@ class ThrottledRetry(Retry):
         throttle (Throttle | None): Waited on before every retry.
         policy (RetryPolicy | None): The rules it follows, if built from one.
         refused (frozenset[int]): Statuses that are never retried.
+        max_retry_after (float): Without a policy, the longest
+            ``Retry-After`` waited out.
     """
 
     def __init__(
@@ -1798,10 +1810,11 @@ class ThrottledRetry(Retry):
         throttle: Throttle | None = None,
         policy: RetryPolicy | None = None,
         refused: Collection[int] = frozenset(),
+        max_retry_after: float = _MAX_RETRY_AFTER,
         **kwargs: Any,
     ) -> None:
         """
-        This method stores the throttle, the policy and the refused statuses.
+        This method stores the throttle, the policy, the refused statuses and the longest server wait.
 
         Everything else goes to ``Retry``.
 
@@ -1812,12 +1825,16 @@ class ThrottledRetry(Retry):
                 ``Retry-After`` handling and the statuses retried.
             refused (Collection[int]): Statuses that are never retried, even
                 with a ``Retry-After``.
+            max_retry_after (float): Without a policy, the longest
+                ``Retry-After`` waited out (seconds); a longer one ends the
+                retries. A policy has its own ``max_retry_after``.
             **kwargs (Any): Keyword ``Retry`` arguments.
         """
         super().__init__(*args, **kwargs)
         self.throttle = throttle
         self.policy = policy
         self.refused: frozenset[int] = frozenset(refused)
+        self.max_retry_after = max_retry_after
 
     @classmethod
     def from_policy(
@@ -1884,14 +1901,17 @@ class ThrottledRetry(Retry):
                 allowed_methods={"GET"},
             )
 
-        waits 0, 2 and 4 seconds (or each ``Retry-After``) before the three
-        retries, each time also on ``throttle``, and makes ``requests`` raise
-        ``RetryError`` after a fourth failure.
+        waits 0, 2 and 4 seconds (or each ``Retry-After`` of up to 600 s)
+        before the three retries, each time also on ``throttle``, and makes
+        ``requests`` raise ``RetryError`` after a fourth failure. Pass
+        ``max_retry_after`` among ``retry_kwargs`` to wait out longer
+        ``Retry-After`` values.
 
         Args:
             throttle (Throttle | None): Waited on before every retry.
             refused (Collection[int]): Statuses that are never retried.
-            **retry_kwargs (Any): Keyword arguments of urllib3's ``Retry``.
+            **retry_kwargs (Any): Keyword arguments of urllib3's ``Retry``,
+                and ``max_retry_after``.
 
         Returns:
             Self: The retry, ready for ``HTTPAdapter(max_retries=...)``.
@@ -1915,6 +1935,7 @@ class ThrottledRetry(Retry):
         retry = super().new(**kw)
         retry.throttle, retry.policy = self.throttle, self.policy
         retry.refused = self.refused
+        retry.max_retry_after = self.max_retry_after
         return retry
 
     def is_retry(
@@ -1961,7 +1982,8 @@ class ThrottledRetry(Retry):
         ``retry_certificate_errors``. With a policy, an answer whose
         ``Retry-After`` is longer than ``max_retry_after`` ends the retries:
         the answer is returned (or ``requests`` raises ``RetryError`` when
-        ``raise_on_status`` is set).
+        ``raise_on_status`` is set). Without a policy, the same holds for a
+        ``Retry-After`` longer than ``max_retry_after``.
 
         Args:
             method (str | None): The HTTP method.
@@ -1989,7 +2011,33 @@ class ThrottledRetry(Retry):
             if self.policy.gives_up(response.status, header):
                 reason = ResponseError(f"Retry-After {header}s is too long")
                 raise MaxRetryError(cast("ConnectionPool", _pool), url, reason)
+        elif (
+            response is not None and self._server_wait(response) > self.max_retry_after
+        ):
+            header = response.headers.get("Retry-After")
+            reason = ResponseError(f"Retry-After {header}s is too long")
+            raise MaxRetryError(cast("ConnectionPool", _pool), url, reason)
         return super().increment(method, url, response, error, _pool, _stacktrace)
+
+    def _server_wait(self, response: BaseHTTPResponse) -> float:
+        """
+        This method returns the wait urllib3 would honour from an answer's ``Retry-After``, without a policy.
+
+        Args:
+            response (BaseHTTPResponse): The failed answer.
+
+        Returns:
+            float: Seconds; ``0`` when the header is absent, ignored
+            (``respect_retry_after_header`` is off) or malformed (urllib3
+            raises for that itself when it sleeps).
+        """
+        if not self.respect_retry_after_header:
+            return 0.0
+        try:
+            seconds = super().get_retry_after(response)
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception] - urllib3's InvalidHeader, which requests does not re-export
+            return 0.0
+        return seconds or 0.0
 
     def get_backoff_time(self) -> float:
         """
@@ -2116,6 +2164,7 @@ def gate_session(
     refused: Collection[int] = frozenset(),
     retry_class: type[ThrottledRetry] = ThrottledRetry,
     throttle_redirects: bool = True,
+    max_retry_after: float = _MAX_RETRY_AFTER,
 ) -> None:
     """
     This function makes every retry and redirect of a session someone else built wait on a throttle.
@@ -2140,6 +2189,9 @@ def gate_session(
             as a subclass that overrides ``is_retry``.
         throttle_redirects (bool): Wait on ``throttle`` before each
             redirect too.
+        max_retry_after (float): The longest ``Retry-After`` waited out
+            (seconds, 600 by default); a longer one ends the retries, where
+            urllib3 alone waits up to 6 hours.
     """
     for adapter in getattr(session, "adapters", {}).values():
         old = getattr(adapter, "max_retries", None)
@@ -2149,6 +2201,7 @@ def gate_session(
             gated.policy = None
             gated.throttle = throttle
             gated.refused = frozenset(refused)
+            gated.max_retry_after = max_retry_after
             adapter.max_retries = gated
     _gate_redirects(session, throttle if throttle_redirects else None)
 
