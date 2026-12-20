@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-20
+
 ### Fixed
 
 - `update_frame` on a CSV that holds only a header, in other columns than
@@ -1022,7 +1024,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/hmorao95/wrapkit/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/hmorao95/wrapkit/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/hmorao95/wrapkit/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/hmorao95/wrapkit/compare/v0.10.1...v0.10.2
