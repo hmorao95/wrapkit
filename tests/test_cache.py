@@ -353,3 +353,16 @@ def test_disk_cache_refuses_unsafe_keys(tmp_path: Path, key: str) -> None:
     with pytest.raises(ValueError, match="cache key must be"):
         store.get("e", [], key=key)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("key", ["CON", "nul", "Aux.json", "com1", "LPT9.x.y", "prn"])
+def test_windows_device_names_are_refused(key: str) -> None:
+    """This function checks that a key Windows would open as a device is refused, in any case and with an extension."""
+    with pytest.raises(ValueError, match="Windows device name"):
+        cache._checked_key(key)
+
+
+@pytest.mark.parametrize("key", ["CONSOLE", "nul_rates", "com10", "x.NUL", "LPT"])
+def test_names_near_windows_devices_are_kept(key: str) -> None:
+    """This function checks that names that only contain or extend a device name stay valid."""
+    assert cache._checked_key(key) == key

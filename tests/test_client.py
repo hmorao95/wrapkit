@@ -3988,3 +3988,28 @@ def test_snapshot_masks_a_secret_the_answer_quotes(
     assert json.loads(again.text)["request"]["api_key"] == "***"
     assert again.headers["X-Echo"] == "***"
     assert json.loads(again.text)["data"] == [1]
+
+
+def test_deeply_nested_json_is_the_clients_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This function checks that a RecursionError from decoding too-deep JSON raises error_class, not RecursionError."""
+    resp = _resp(200, "[[[[]]]]")
+
+    def too_deep(**_: object) -> object:
+        """
+        This function fails as Response.json does on JSON nested too deeply.
+
+        Args:
+            **_ (object): The decoding options.
+
+        Raises:
+            RecursionError: Always.
+        """
+        msg = "maximum recursion depth exceeded"
+        raise RecursionError(msg)
+
+    monkeypatch.setattr(resp, "json", too_deep)
+    client = HeaderKey(api_key=KEY, session=_session(resp))
+    with pytest.raises(ExampleError, match="is not JSON"):
+        client._decode_json(client._send("GET", "y"), "y")

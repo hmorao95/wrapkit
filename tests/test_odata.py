@@ -746,3 +746,61 @@ def test_to_frame_all_null_column() -> None:
     """This function checks that a column of nulls is left alone."""
     frame = odata.to_frame([{"A": None, "B": 1}])
     assert frame["A"].isna().all()
+
+
+DEEP = 5000  # past Python's default recursion limit of 1000
+
+
+class _TooDeep:
+    """This class stands for a value nested too deeply for ``str``, whose limit differs between platforms."""
+
+    def __str__(self) -> str:
+        """
+        This method fails as ``str`` does on a too-deep value.
+
+        Raises:
+            RecursionError: Always.
+        """
+        msg = "maximum recursion depth exceeded"
+        raise RecursionError(msg)
+
+
+def test_deeply_nested_json_is_the_callers_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This function checks that a RecursionError from decoding or showing a too-deep answer becomes the caller's error."""
+    with pytest.raises(odata.ODataError, match="nested too deeply to show"):
+        odata.parse_page(_TooDeep(), source="S")
+
+    def too_deep(text: str | bytes) -> object:
+        """
+        This function fails as json.loads does on JSON nested too deeply.
+
+        Args:
+            text (str | bytes): The JSON text.
+
+        Raises:
+            RecursionError: Always.
+        """
+        raise RecursionError(str(text)[:10])
+
+    monkeypatch.setattr(vars(odata)["json"], "loads", too_deep)
+    with pytest.raises(odata.ODataError, match="JSON nested too deeply to read"):
+        odata.parse_page("[[[[]]]]", source="S")
+
+
+def test_metadata_is_stripped_to_a_fixed_depth() -> None:
+    """This function checks that a deeply nested entity is cleaned near the top and kept as sent below the limit."""
+    inner: dict[str, object] = {"x": 1, "@odata.etag": "e"}
+    row = inner
+    for _ in range(DEEP):
+        row = {"child": row, "@odata.etag": "e"}
+    cleaned = odata.strip_metadata(row)
+    assert "@odata.etag" not in cleaned
+    level: object = cleaned
+    for _ in range(DEEP):
+        assert isinstance(level, dict)
+        level = level["child"]
+    assert level == inner  # far below the limit: as sent
+    shallow = odata.strip_metadata({"a": {"b": {"@odata.etag": "e", "c": 1}}})
+    assert shallow == {"a": {"b": {"c": 1}}}

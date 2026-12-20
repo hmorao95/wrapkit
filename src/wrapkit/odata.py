@@ -666,12 +666,16 @@ def _decode(payload: object, source: str, error: type[Exception]) -> object:
         object: The decoded JSON.
 
     Raises:
-        error: If the text is not JSON.
+        error: If the text is not JSON, or nests too deeply for Python's
+            parser.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if not isinstance(payload, str | bytes):
         return payload
     try:
         return json.loads(payload)
+    except RecursionError:
+        msg = f"Unexpected answer from {source} (JSON nested too deeply to read)."
+        raise error(msg) from None
     except ValueError as exc:
         text = (
             payload if isinstance(payload, str) else payload.decode("utf-8", "replace")
@@ -831,7 +835,11 @@ def parse_page(
         rows = data.get("d")
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         shown = data if isinstance(payload, str | bytes) else payload
-        msg = f"Unexpected answer from {source} (not an OData collection): {str(shown)[:200]!r}"
+        try:
+            start = str(shown)[:200]
+        except RecursionError:
+            start = "(nested too deeply to show)"
+        msg = f"Unexpected answer from {source} (not an OData collection): {start!r}"
         raise error(msg)
     next_url = None
     if isinstance(link, str) and link:
@@ -851,6 +859,11 @@ def parse_page(
 # --------------------------------------------------------------------------- #
 # Rows
 # --------------------------------------------------------------------------- #
+# How deep metadata is stripped from expanded entities; deeper values are kept
+# as sent. Real answers nest a few levels; a hostile one could nest hundreds.
+_MAX_DEPTH = 50
+
+
 def _is_metadata(key: str) -> bool:
     """
     This function tells whether a member is metadata rather than a property.
@@ -867,27 +880,32 @@ def _is_metadata(key: str) -> bool:
     return key == "__metadata" or key.startswith("odata.") or "@" in key
 
 
-def _clean(value: object) -> object:
+def _clean(value: object, depth: int = 0) -> object:
     """
     This function strips metadata from a nested value (an expanded entity or collection).
 
     Args:
         value (object): A property value.
+        depth (int): How deep ``value`` is nested; below
+            ``_MAX_DEPTH`` (50) levels a value is kept as it is, so a
+            hostile answer cannot exhaust Python's recursion limit.
 
     Returns:
         object: The value without metadata; an OData 2 expanded collection
         (``{"results": [...]}``) becomes its list of entities.
     """
+    if depth >= _MAX_DEPTH:
+        return value
     if isinstance(value, Mapping):
         if (
             "results" in value
             and set(value) <= _RESULTS_KEYS
             and isinstance(value["results"], list)
         ):
-            return [_clean(v) for v in value["results"]]
-        return strip_metadata(value)
+            return [_clean(v, depth + 1) for v in value["results"]]
+        return _strip(value, depth + 1)
     if isinstance(value, list):
-        return [_clean(v) for v in value]
+        return [_clean(v, depth + 1) for v in value]
     return value
 
 
@@ -907,8 +925,22 @@ def strip_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
     Returns:
         dict[str, Any]: Its properties.
     """
+    return _strip(row, 0)
+
+
+def _strip(row: Mapping[str, Any], depth: int) -> dict[str, Any]:
+    """
+    This function does the work of :func:`strip_metadata` for an entity nested ``depth`` levels deep.
+
+    Args:
+        row (Mapping[str, Any]): One entity.
+        depth (int): How deep it is nested (``0`` for a top-level row).
+
+    Returns:
+        dict[str, Any]: Its properties.
+    """
     return {
-        key: _clean(value)
+        key: _clean(value, depth)
         for key, value in row.items()
         if not _is_metadata(key)
         and not (isinstance(value, Mapping) and "__deferred" in value)

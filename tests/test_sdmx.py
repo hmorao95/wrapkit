@@ -9,7 +9,10 @@ from typing import Any  # For type hints of the synthetic messages
 import pandas as pd  # For timestamps, NA values and the frames
 import pytest  # For parametrized tests and expected exceptions
 
-from wrapkit import sdmx  # For the module under test
+from wrapkit import (
+    sdmx,
+    statsuite,
+)  # For the module under test, and statsuite's URLs built on its keys
 
 
 class _ServiceError(RuntimeError):
@@ -768,3 +771,12 @@ def test_to_wide() -> None:
 def test_public_names() -> None:
     """This function checks that everything in __all__ exists."""
     assert all(hasattr(sdmx, name) for name in sdmx.__all__)
+
+
+@pytest.mark.parametrize("key", [".", "..", "...", " . . "])
+def test_a_key_of_dots_only_is_all(key: str) -> None:
+    """This function checks that an all-wildcard key of dots becomes all, never a dot segment the HTTP library would drop."""
+    assert sdmx.key_text(key) == "all"
+    url = statsuite.data_url("https://x.test/rest", "FLOW", key)
+    assert url.endswith("/data/FLOW/all")
+    assert sdmx.key_text("A..B") == "A..B"

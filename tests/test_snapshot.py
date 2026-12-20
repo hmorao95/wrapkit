@@ -834,3 +834,32 @@ def test_digest_option_errors(tmp_path: Path) -> None:
     _object(tmp_path).write_bytes(b"x")
     with pytest.raises(ValueError, match="damaged"):
         Snapshot(tmp_path, digest="0" * 64)
+
+
+def test_record_never_writes_through_a_symlinked_folder(tmp_path: Path) -> None:
+    """This function checks that put refuses a namespace or object folder that is a symlink, and writes nothing outside."""
+    folder = tmp_path / "snap"
+    snap = _record(folder)
+    (folder / "objects").write_bytes(b"not a folder")
+    with pytest.raises(ValueError, match="symlink or not a folder"):
+        _put(snap)
+    (folder / "objects").unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (folder / "entries").mkdir()
+    _link_or_skip(folder / "entries" / "pkg", outside)
+    with pytest.raises(ValueError, match="symlink or not a folder"):
+        _put(snap)
+    assert list(outside.iterdir()) == []
+
+
+def test_cli_list_escapes_control_characters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """This function checks that list shows control characters in a stored URL escaped, not raw."""
+    _put(_record(tmp_path), url="https://x.test/\x1b[2J\tdata\x9b")
+    assert snapshot.main(["list", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert out.rstrip("\n").endswith("https://x.test/\\x1b[2J\\x09data\\x9b")
+    assert out.count("\t") == 5

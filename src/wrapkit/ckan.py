@@ -90,6 +90,9 @@ _MAX_IDENTIFIER = 63
 # Longest error message kept from a portal's answer.
 _MAX_DETAIL = 500
 
+# How deep an error object is rendered; deeper parts show as "...".
+_MAX_DEPTH = 50
+
 # The columns of the package and resource frames, in order: CKAN's standard
 # fields.
 _PACKAGE_COLUMNS = (
@@ -157,23 +160,45 @@ def action_url(base: str, action: str, *, version: int | None = 3) -> str:
     return f"{base.rstrip('/')}/{api}/action/{action}"
 
 
-def _detail(value: object) -> str:
+def _detail(value: object, depth: int = 0) -> str:
     """
     This function renders a part of an error object as text.
 
     Args:
         value (object): A message, a list of messages (one field's validation
             errors) or a mapping of them.
+        depth (int): How deep ``value`` is nested; past ``_MAX_DEPTH`` levels
+            it is shown as ``...``, so a hostile answer cannot exhaust
+            Python's recursion limit.
 
     Returns:
         str: The text: list items joined by ``; ``, mapping items as
         ``key: text`` joined by ``, ``.
     """
+    if isinstance(value, Mapping | list) and depth >= _MAX_DEPTH:
+        return "..."
     if isinstance(value, Mapping):
-        return ", ".join(f"{k}: {_detail(v)}" for k, v in value.items())
+        return ", ".join(f"{k}: {_detail(v, depth + 1)}" for k, v in value.items())
     if isinstance(value, list):
-        return "; ".join(_detail(v) for v in value)
+        return "; ".join(_detail(v, depth + 1) for v in value)
     return str(value)
+
+
+def _shown(payload: object) -> str:
+    """
+    This function returns the start of an unexpected answer, for an error message.
+
+    Args:
+        payload (object): The decoded answer.
+
+    Returns:
+        str: Its first 200 characters as ``str`` gives them, or a note when it
+        nests too deeply for ``str``.
+    """
+    try:
+        return str(payload)[:200]
+    except RecursionError:
+        return "(nested too deeply to show)"
 
 
 def _error_text(err: object) -> str:
@@ -231,7 +256,7 @@ def unwrap(
             answer.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if not isinstance(payload, Mapping) or "success" not in payload:
-        msg = f"Unexpected answer from {source} (not a CKAN Action API answer): {str(payload)[:200]!r}"
+        msg = f"Unexpected answer from {source} (not a CKAN Action API answer): {_shown(payload)!r}"
         raise error(msg)
     if payload["success"] is not True:
         msg = f"Error from {source}: {_error_text(payload.get('error'))}"

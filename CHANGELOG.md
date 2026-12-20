@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- `publish.yml` builds in one job and uploads in another. Only the upload
+  job, which runs no code from the repository, can request the OIDC token
+  PyPI exchanges for an upload token; the build backend no longer runs where
+  that token can be minted. Neither job reads the setup-uv cache.
+- The Docs workflow and the reusable `wrapper-docs.yml` install with
+  `uv sync --locked --group docs`, so a docs build fails on a lock file that
+  is out of date instead of resolving packages afresh. A wrapper whose
+  `uv.lock` no longer matches its `pyproject.toml` must run `uv lock` before
+  its docs build passes; `wrapper-ci.yml` already required this.
+- The layout checker runs `git ls-files` with `core.fsmonitor` turned off: a
+  repository's own `.git/config` (one unpacked from an archive, say) could
+  name a command for git to run there.
+- A snapshot in record mode refuses to write through a folder inside it
+  (`entries/<namespace>`, `objects/<xx>`) that is a symlink or not a folder,
+  with a `ValueError`; before, `put` followed the link and wrote outside the
+  snapshot.
+- `python -m wrapkit.snapshot list` prints control characters in a stored URL
+  or time escaped (`\x1b`), so a URL cannot move the cursor or recolour the
+  terminal.
+
+### Fixed
+
+- An SDMX key of dots only (`.`, `..`, an all-wildcard key for one to three
+  dimensions) becomes `all`. Sent as is, it was a dot segment that requests
+  and httpx drop from the path, so `.../data/FLOW/..` asked for
+  `.../data/`.
+- JSON nested past Python's recursion limit raises the caller's error
+  rather than `RecursionError`: in `BaseClient._decode_json`, in
+  `odata.parse_page` and in `ckan.unwrap`. `odata.strip_metadata` strips
+  metadata down to 50 levels and keeps deeper values as sent.
+- A cache key (and so a snapshot namespace or key) that is a Windows device
+  name before its first dot, such as `CON`, `nul` or `COM1.json`, is refused
+  with a `ValueError`: on Windows such a file is the device, not a file.
+
 ## [0.11.4] - 2026-12-20
 
 ### Security

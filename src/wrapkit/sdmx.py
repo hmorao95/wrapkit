@@ -407,13 +407,17 @@ def key_text(key: str, *, example: str = "USA.M.LI") -> str:
         example (str): A key shown in the error message.
 
     Returns:
-        str: The key without blanks (``all`` for an empty one).
+        str: The key without blanks (``all`` for an empty one, or one of
+        dots only).
 
     Raises:
         ValueError: If it holds characters a key cannot have.
     """
     text = re.sub(r"\s+", "", str(key))
-    if not text or text.lower() == "all":
+    # Dots alone leave every dimension open, the same as "all". Sent as is,
+    # "." or ".." would be a dot segment, which requests and httpx remove
+    # from the path (".../data/FLOW/.." would ask for ".../data/").
+    if not text or text.lower() == "all" or not text.strip("."):
         return "all"
     if not _KEY_TEXT.match(text):
         msg = f"{key!r} is not a series key (codes joined by dots, such as {example})."

@@ -562,7 +562,10 @@ class Snapshot:
         Raises:
             RuntimeError: In replay mode, which never writes.
             ValueError: If ``namespace`` or ``key`` is not a safe file name,
-                or ``retrieved_at`` is not an ISO 8601 UTC time.
+                or ``retrieved_at`` is not an ISO 8601 UTC time; or if a
+                folder inside the snapshot that the answer goes in is a
+                symlink or not a folder (a write there could land outside
+                the snapshot).
             TypeError: If ``request`` is not JSON-serialisable (nothing is
                 written then).
         """  # ruff: ignore[extraneous-docstring-exception] - the helpers and json.dumps raise them
@@ -598,9 +601,9 @@ class Snapshot:
         data = (text + "\n").encode("utf-8")
         obj = self._object_path(answer.content_sha256)
         if _read_regular(obj) != answer.content:
-            obj.parent.mkdir(parents=True, exist_ok=True)
+            _make_folders(self.directory, obj.parent)
             _write_atomic(obj, answer.content)
-        entry_path.parent.mkdir(parents=True, exist_ok=True)
+        _make_folders(self.directory, entry_path.parent)
         _write_atomic(entry_path, data)
         return answer
 
@@ -831,6 +834,53 @@ class Snapshot:
         return problems
 
 
+def _make_folders(top: Path, folder: Path) -> None:
+    """
+    This function creates the folders from ``top`` down to ``folder``, refusing any that is a symlink.
+
+    Args:
+        top (Path): The snapshot folder, trusted as it is.
+        folder (Path): A folder inside it.
+
+    Raises:
+        ValueError: If a folder between them exists as a symlink or as
+            something other than a folder.
+    """
+    current = top
+    for part in folder.relative_to(top).parts:
+        current /= part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            current.mkdir(exist_ok=True)
+            continue
+        if not stat.S_ISDIR(mode):
+            msg = (
+                f"The snapshot at {str(top)!r} holds {str(current)!r}, which is a"
+                " symlink or not a folder; nothing is written through it."
+            )
+            raise ValueError(msg)
+
+
+# C0 and C1 control characters and DEL, shown escaped by the list command so
+# that a URL cannot move the cursor, recolour the terminal or break the line.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _printable(text: str) -> str:
+    """
+    This function escapes control characters, for printing a stored value.
+
+    Args:
+        text (str): The value.
+
+    Returns:
+        str: The value with each control character as a backslash, ``x`` and
+        two hex digits.
+    """
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def _is_safe(name: str) -> bool:
     """
     This function tells whether a name is a safe namespace or key.
@@ -885,8 +935,8 @@ def _list(snapshot: Snapshot) -> int:
                 key,
                 str(answer.status),
                 str(len(answer.content)),
-                answer.retrieved_at,
-                answer.url,
+                _printable(answer.retrieved_at),
+                _printable(answer.url),
             )
             print("\t".join(fields))  # ruff: ignore[print]
     except ValueError as exc:
