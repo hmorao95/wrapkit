@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-20
+
 ### Security
 
 - `publish.yml` builds in one job and uploads in another. Only the upload
@@ -1127,7 +1129,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.4...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/hmorao95/wrapkit/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/hmorao95/wrapkit/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/hmorao95/wrapkit/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/hmorao95/wrapkit/compare/v0.11.1...v0.11.2
