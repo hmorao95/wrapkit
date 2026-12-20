@@ -451,7 +451,7 @@ public.
 
 Pin the call to a commit, with the release tag in a comment, as with any
 action. `<sha>` is the commit the tag points to, which
-`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.11.2^{}'`
+`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.11.3^{}'`
 prints; Dependabot's `github-actions` updates move the pin and the comment to
 later releases.
 
@@ -470,7 +470,7 @@ permissions:
 
 jobs:
   ci:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.11.2
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.11.3
     with:
       python-versions: '["3.12", "3.13"]'
 ```
@@ -506,7 +506,7 @@ permissions:
 
 jobs:
   docs:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.11.2
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.11.3
     with:
       deploy: true
     permissions:
