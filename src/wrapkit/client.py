@@ -121,7 +121,10 @@ from typing import (
 )
 from urllib.parse import (
     parse_qsl,  # For reading a URL's query parameters
+    quote,  # For the percent-encoded spelling of a secret
+    quote_plus,  # For the form-encoded spelling of a secret
     urlencode,  # For writing a URL's query back
+    urljoin,  # For resolving a redirect's Location
     urlsplit,  # For taking URLs apart
     urlunsplit,  # For putting URLs back together
 )
@@ -131,6 +134,9 @@ import requests  # For the sync session, its answers and its errors
 from requests.adapters import Retry  # For urllib3's default retry methods
 from requests.structures import CaseInsensitiveDict  # For cached answer headers
 
+from wrapkit._urls import (
+    leaves_origin,  # For keeping the key on the origin of a redirect
+)
 from wrapkit.cache import (
     DiskCache,  # For the on-disk answer cache
     cache_key,  # For the default cache key of a request
@@ -527,6 +533,154 @@ def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
         ``Set-Cookie2`` (any case), which belong to one session only.
     """
     return {k: v for k, v in headers if k.lower() not in _UNCACHED_HEADERS}
+
+
+_GUARD_ATTRIBUTE = "_wrapkit_key_guard"
+
+
+class _KeyGuard:
+    """
+    This class keeps a session's credentials from following a redirect to another origin.
+
+    ``requests`` and ``httpx`` drop only ``Authorization`` when a redirect
+    leaves the host; a key sent under another header (``X-API-Key``, say)
+    would go along. One guard is attached to each session, whatever number
+    of clients send through it: on a redirect that leaves the origin (see
+    :func:`wrapkit._urls.leaves_origin`) it removes, from the request just
+    sent and so from the one the library builds next, every header that is
+    one of the clients' key headers or whose value holds one of their
+    registered secrets.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """
+        This method creates an empty guard.
+
+        Args:
+            logger (logging.Logger): Where a removed header is reported.
+        """
+        self.logger = logger
+        self.filters: list[RedactFilter] = []
+        self.names: set[str] = set()
+
+    def add(self, redact: RedactFilter, name: str | None) -> None:
+        """
+        This method makes the guard protect one more client's secrets.
+
+        Args:
+            redact (RedactFilter): The client's filter, whose registered
+                secrets (the key among them) are looked for in header values.
+            name (str | None): The client's key header, removed whatever its
+                value.
+        """
+        if not any(f is redact for f in self.filters):
+            self.filters.append(redact)
+        if name:
+            self.names.add(name.lower())
+
+    def strip(self, headers: Any, old: str, new: str) -> None:  # ruff: ignore[any-type] - requests' and httpx's header mappings
+        """
+        This method removes the credential headers of a request about to be redirected elsewhere.
+
+        Args:
+            headers (Any): The request's headers (``requests`` or ``httpx``).
+            old (str): The URL that answered with the redirect.
+            new (str): The URL the redirect points at.
+        """
+        if not leaves_origin(old, new):
+            return
+        secrets = [secret for f in self.filters for secret in f.secrets]
+        dropped = [
+            name
+            for name, value in list(headers.items())
+            if name.lower() in self.names or any(s in value for s in secrets)
+        ]
+        for name in dropped:
+            del headers[name]
+        if dropped:
+            self.logger.info(
+                "Not sending %s to %s: the redirect from %s leaves its origin",
+                ", ".join(sorted(dropped)),
+                urlsplit(new).netloc,
+                urlsplit(old).netloc,
+            )
+
+    def requests_hook(self, resp: requests.Response, *args: Any, **kwargs: Any) -> None:
+        """
+        This method is the ``requests`` response hook that applies the guard to a redirect.
+
+        Args:
+            resp (requests.Response): An answer, one hop of a redirect or not.
+            *args (Any): Ignored hook arguments.
+            **kwargs (Any): Ignored hook arguments.
+        """
+        del args, kwargs
+        location = resp.headers.get("location") if resp.is_redirect else None
+        if location:
+            self.strip(resp.request.headers, resp.url, urljoin(resp.url, location))
+
+    async def httpx_hook(self, resp: httpx.Response) -> None:
+        """
+        This method is the ``httpx`` response event hook that applies the guard to a redirect.
+
+        Args:
+            resp (httpx.Response): An answer, one hop of a redirect or not.
+        """
+        if resp.has_redirect_location:
+            old = resp.request.url
+            new = old.join(resp.headers["location"])
+            self.strip(resp.request.headers, str(old), str(new))
+
+
+def _guard(session: object, logger: logging.Logger) -> _KeyGuard | None:
+    """
+    This function returns the redirect guard of a session, attaching one first if it has none.
+
+    Only real ``requests`` sessions and ``httpx`` clients get one; a test
+    double, which follows no redirects, is left as it is.
+
+    Args:
+        session (object): The session a client sends through.
+        logger (logging.Logger): Where the guard reports, if it is new.
+
+    Returns:
+        _KeyGuard | None: The guard, or ``None`` for another kind of object.
+    """
+    guard = getattr(session, _GUARD_ATTRIBUTE, None)
+    if isinstance(guard, _KeyGuard):
+        return guard
+    if isinstance(session, requests.Session):
+        guard = _KeyGuard(logger)
+        session.hooks["response"].append(guard.requests_hook)
+    elif isinstance(session, httpx.AsyncClient):
+        guard = _KeyGuard(logger)
+        hooks = session.event_hooks
+        session.event_hooks = {
+            **hooks,
+            "response": [*hooks["response"], guard.httpx_hook],
+        }
+    else:
+        return None
+    setattr(session, _GUARD_ATTRIBUTE, guard)
+    return guard
+
+
+def _secret_spellings(secrets: Iterable[str]) -> list[bytes]:
+    """
+    This function returns the byte strings a secret can appear as in an answer, longest first.
+
+    Args:
+        secrets (Iterable[str]): The registered secrets.
+
+    Returns:
+        list[bytes]: Each secret as UTF-8, percent-encoded and form-encoded.
+    """
+    spelled = {
+        form.encode("utf-8")
+        for secret in secrets
+        for form in (secret, quote(secret, safe=""), quote_plus(secret))
+    }
+    return sorted(spelled, key=len, reverse=True)
 
 
 def _without_params(url: str, names: Iterable[str]) -> str:
@@ -1606,6 +1760,49 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         if value:
             self._redact.register(value)
 
+    def _guard_session(self, session: object) -> None:
+        """
+        This method keeps the client's key and secrets on the origin when ``session`` follows a redirect.
+
+        Args:
+            session (object): The session the client sends through.
+        """
+        guard = _guard(session, self.logger)
+        if guard is not None:
+            guard.add(self._redact, self.key_header)
+
+    def _secret_free(
+        self, content: bytes, headers: Mapping[str, str]
+    ) -> tuple[bytes, dict[str, str], bool]:
+        """
+        This method masks the client's secrets in an answer about to be stored in a snapshot.
+
+        A snapshot is meant to be published with a replication package, so an
+        answer that quotes the key (an error message, or an API that echoes
+        its request) is stored with each registered secret, as sent or
+        percent-encoded, replaced by ``***``.
+
+        Args:
+            content (bytes): The answer's body.
+            headers (Mapping[str, str]): The headers to store.
+
+        Returns:
+            tuple[bytes, dict[str, str], bool]: The body, the headers and
+            whether anything was masked.
+        """
+        spellings = _secret_spellings(self._redact.secrets)
+        masked = content
+        for secret in spellings:
+            masked = masked.replace(secret, b"***")
+        kept = {}
+        for name, value in headers.items():
+            text = self._mask(value)
+            for secret in spellings:
+                text = text.replace(secret.decode("utf-8"), "***")
+            kept[name] = text
+        changed = masked != content or kept != dict(headers)
+        return masked, kept, changed
+
     def _key_header_for(self, path_or_url: str) -> str | None:
         """
         This method returns the header that carries the key on a request.
@@ -1979,6 +2176,15 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             retrieved_at (str): When it arrived.
         """
         assert self._snapshot is not None  # ruff: ignore[assert] - only called while recording
+        content, headers, masked = self._secret_free(
+            resp.content, _kept_headers(resp.headers.items())
+        )
+        if masked:
+            self.logger.warning(
+                "The answer for %s quotes the API key or another secret: it is"
+                " stored in the snapshot with the secret replaced by ***",
+                self._mask(prepared.name),
+            )
         request = self._retrieval(
             prepared,
             resp.status_code,
@@ -1991,9 +2197,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             self.distribution,
             self._snapshot_key(prepared),
             status=resp.status_code,
-            headers=_kept_headers(resp.headers.items()),
+            headers=headers,
             url=self._mask(url),
-            content=resp.content,
+            content=content,
             retrieved_at=retrieved_at,
             request={
                 "method": request.method,
@@ -2450,6 +2656,7 @@ class BaseClient(_ClientCore[requests.Response]):
         self._session: requests.Session = (
             requests.Session() if session is None else session
         )
+        self._guard_session(self._session)
         if session is None and self.session_headers:
             self._session.headers.update(self.session_headers)
         if self._owns_session and self.session_user_agent:
@@ -2552,6 +2759,7 @@ class BaseClient(_ClientCore[requests.Response]):
             self._session.close()
         self._session = session
         self._owns_session = False
+        self._guard_session(session)
         if self.retries == "adapter":
             self._gate_caller_session(session)
 
@@ -3000,6 +3208,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         self._session: httpx.AsyncClient = (
             httpx.AsyncClient(follow_redirects=True) if session is None else session
         )
+        self._guard_session(self._session)
         if session is None and self.session_headers:
             self._session.headers.update(self.session_headers)
         if self._owns_session and self.session_user_agent:
@@ -3057,6 +3266,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             raise RuntimeError(msg)
         self._session = session
         self._owns_session = False
+        self._guard_session(session)
 
     async def aclose(self) -> None:
         """This method closes the ``httpx`` client if this client created it."""

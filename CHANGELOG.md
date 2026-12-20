@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A key sent in a header no longer follows a redirect to another origin.
+  `requests` and `httpx` drop only `Authorization` when a redirect leaves the
+  host, so a key under `X-API-Key` or any other `key_header` went on to the
+  new host. Each client now attaches a response hook to its session (a
+  `requests` hook, or an `httpx` event hook) that removes the key header, and
+  any header whose value holds a registered secret, when a redirect leaves the
+  origin: another host or port, or `https` to `http`. An info line names the
+  headers and hosts. A session passed in or assigned gets this hook too;
+  nothing else about it changes.
+- `odata.parse_page` and `ckan.parse_datastore` refuse a next-page link on
+  another host than the one requested (with `error`), since a wrapper sends
+  the next request with its key. A link on the same host that drops `https`
+  for `http` is moved back to `https`.
+- An answer stored in a snapshot no longer keeps the API key or another
+  registered secret it quotes, in its body or headers: each one, as sent or
+  percent-encoded, is replaced by `***`, with a warning. Snapshots are meant
+  to be published, and error answers (stored before the status is checked)
+  or APIs that echo their request could quote the key.
+
+### Fixed
+
+- `statsuite.error_text` searched an HTML error page for its title with a
+  pattern that took quadratic time on unclosed `<title>` tags: a few hundred
+  KB of them hung the call for minutes. The search is now bounded (a title of
+  up to 500 characters) and linear.
+
 ## [0.11.2] - 2026-12-20
 
 ### Fixed

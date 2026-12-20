@@ -113,6 +113,19 @@ def _gates(session: requests.Session) -> list[RedirectGate]:
 # --------------------------------------------------------------------------- #
 
 
+def _guard_hook(session: requests.Session) -> object:
+    """
+    This function returns the response hook of the redirect guard wrapkit attaches to a session.
+
+    Args:
+        session (requests.Session): The session.
+
+    Returns:
+        object: The guard's ``requests`` hook.
+    """
+    return vars(session)["_wrapkit_key_guard"].requests_hook
+
+
 def test_from_args_follows_urllib3_backoff(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
@@ -496,17 +509,17 @@ def test_adapter_mode_policy_hook_keeps_its_count() -> None:
 
 
 def test_adapter_mode_leaves_a_callers_session_by_default() -> None:
-    """This function checks that a session passed in or assigned keeps its adapters and hooks."""
+    """This function checks that a session passed in or assigned keeps its adapters, and gets no hook but the redirect guard."""
     cls = _client_for_api(throttle_redirects=True, refused_statuses=frozenset({429}))
     given = requests.Session()
     before = _retry_of(given)
     with cls(retries="adapter", session=given) as client:
         assert _retry_of(client.session) is before
-        assert given.hooks["response"] == []
+        assert given.hooks["response"] == [_guard_hook(given)]
         later = requests.Session()
         client.session = later
         assert not isinstance(_retry_of(later), ThrottledRetry)
-        assert later.hooks["response"] == []
+        assert later.hooks["response"] == [_guard_hook(later)]
     given.close()
     later.close()
 
@@ -653,7 +666,7 @@ def test_session_mode_unchanged() -> None:
         retry = _retry_of(client.session)
         assert not isinstance(retry, ThrottledRetry)
         assert retry.total == 0
-        assert client.session.hooks["response"] == []
+        assert client.session.hooks["response"] == [_guard_hook(client.session)]
         assert client._policy.max_retries == 0
     with _client_for_api()(retries="wrapkit") as client:
         assert client._policy.max_retries == RetryPolicy().max_retries

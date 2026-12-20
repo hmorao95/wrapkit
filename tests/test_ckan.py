@@ -790,6 +790,19 @@ def test_parse_datastore_total_and_links() -> None:
     assert len(frame) == 2
 
 
+def test_parse_datastore_keeps_the_next_link_on_the_portal() -> None:
+    """This function checks that a next link to another host is refused and an http one on the portal goes back to https."""
+    base = "https://ckan.example.org/"
+    links = {"next": "https://elsewhere.example/api/3/action/datastore_search?offset=2"}
+    with pytest.raises(ckan.CKANError, match=r"another host \(elsewhere.example\)"):
+        ckan.parse_datastore(_result(_links=links), base=base)
+    links = {"next": "http://ckan.example.org/api/3/action/datastore_search?offset=2"}
+    page = ckan.parse_datastore(_result(_links=links), base=base)
+    assert (
+        page.next == "https://ckan.example.org/api/3/action/datastore_search?offset=2"
+    )
+
+
 def test_parse_datastore_without_total_or_links() -> None:
     """This function checks that ``include_total=false`` and a result without links give ``None``."""
     result = _result(total=None, _links="none")

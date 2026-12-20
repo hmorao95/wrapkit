@@ -26,6 +26,7 @@ from typing import (
     cast,  # For passing fakes where real types are expected
     override,  # For marking the hook overrides
 )
+from urllib.parse import quote  # For the percent-encoded key an answer may quote
 
 import httpx  # For the async clients' answers, errors and transports
 import pytest  # For fixtures, raises, marks and log capture
@@ -51,10 +52,13 @@ from wrapkit.snapshot import (
     Snapshot,  # For recording and replaying answers
     SnapshotMiss,  # For a request the snapshot does not hold
 )
+from wrapkit.testing import ScriptedServer  # For a second local server to redirect to
 
 if TYPE_CHECKING:
     from collections.abc import Mapping  # For the rate_limits table hints
     from pathlib import Path  # For the tmp_path and home argument hints
+
+pytest_plugins = ["wrapkit.testing"]
 
 KEY = "sekret-key-123456"
 LOGGER = "wrapkit_client_test"
@@ -3837,3 +3841,132 @@ def test_test_double_without_a_body_is_answered_but_not_recorded() -> None:
     assert cast("object", client._send("GET", "x")) is double
     assert client.recorder is not None
     assert len(client.recorder) == 0
+
+
+SECOND = "second-secret-7890"
+
+
+def _redirect_pair(origin: ScriptedServer, other: ScriptedServer) -> None:
+    """
+    This function scripts ``origin`` to redirect once within itself, then to ``other`` under another host name.
+
+    Args:
+        origin (ScriptedServer): The server the client is pointed at.
+        other (ScriptedServer): The server on another origin.
+    """
+    port = other.url.rsplit(":", 1)[1]
+    origin.reply(302, headers={"Location": "/v1/moved"})
+    origin.reply(302, headers={"Location": f"http://localhost:{port}/elsewhere"})
+    other.reply(200, "ok")
+
+
+def _credentials(server: ScriptedServer) -> list[tuple[str | None, str | None]]:
+    """
+    This function returns the key header and the second secret's header of every request a server got.
+
+    Args:
+        server (ScriptedServer): The server.
+
+    Returns:
+        list[tuple[str | None, str | None]]: ``(X-ClientId, X-Second)`` per request.
+    """
+    return [
+        (r.headers.get("X-ClientId"), r.headers.get("X-Second"))
+        for r in server.requests
+    ]
+
+
+def test_key_header_stays_on_the_origin_of_a_redirect(
+    wrapkit_http_server: ScriptedServer,
+    wrapkit_sleeps: list[float],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a redirect within the origin keeps the key header and one to another host drops it."""
+    del wrapkit_sleeps
+    other = ScriptedServer()
+    try:
+        _redirect_pair(wrapkit_http_server, other)
+        client = HeaderKey(api_key=KEY, base_url=wrapkit_http_server.url + "/v1")
+        client._register_secret(SECOND)
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            resp = client._send(
+                "GET", "start", headers={"X-Second": f"Bearer {SECOND}"}
+            )
+        assert resp.text == "ok"
+        assert _credentials(wrapkit_http_server) == [(KEY, f"Bearer {SECOND}")] * 2
+        assert _credentials(other) == [(None, None)]
+        assert "Not sending X-ClientId, X-Second to localhost:" in caplog.text
+        assert KEY not in caplog.text
+        assert SECOND not in caplog.text
+    finally:
+        other.close()
+
+
+def test_async_key_header_stays_on_the_origin_of_a_redirect(
+    wrapkit_http_server: ScriptedServer,
+    wrapkit_sleeps: list[float],
+) -> None:
+    """This function checks the async twin: the key header goes no further than the origin."""
+    del wrapkit_sleeps
+    other = ScriptedServer()
+
+    async def _run() -> str:
+        """
+        This function sends one request through a redirect chain.
+
+        Returns:
+            str: The final body.
+        """
+        async with AsyncHeaderKey(
+            api_key=KEY, base_url=wrapkit_http_server.url + "/v1"
+        ) as client:
+            return (await client._send("GET", "start")).text
+
+    try:
+        _redirect_pair(wrapkit_http_server, other)
+        assert asyncio.run(_run()) == "ok"
+        assert [k for k, _ in _credentials(wrapkit_http_server)] == [KEY, KEY]
+        assert [k for k, _ in _credentials(other)] == [None]
+    finally:
+        other.close()
+
+
+def test_one_guard_per_session_and_none_for_a_test_double() -> None:
+    """This function checks that clients sharing a session share one guard, and that a stand-in session gets none."""
+    shared = requests.Session()
+    first = HeaderKey(api_key=KEY, session=shared)
+    HeaderKey(api_key=KEY, session=shared)
+    assert shared.hooks["response"] == [
+        vars(shared)["_wrapkit_key_guard"].requests_hook
+    ]
+    later = requests.Session()
+    first.session = later
+    assert len(later.hooks["response"]) == 1
+    assert wk._guard(object(), first.logger) is None
+
+
+def test_snapshot_masks_a_secret_the_answer_quotes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that an answer quoting the key is archived with the key masked, and still replays."""
+    directory = tmp_path / "snap"
+    quoted = quote(KEY, safe="")
+    body = json.dumps(
+        {"request": {"api_key": KEY}, "url": f"x?k={quoted}", "data": [1]}
+    )
+    recording = KeyedExample(
+        session=_session(_resp(200, body, headers={"X-Echo": KEY})),
+        api_key=KEY,
+        snapshot=Snapshot(directory, "record"),
+    )
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        recording.series("A")
+    assert "quotes the API key or another secret" in caplog.text
+    stored = b"".join(p.read_bytes() for p in directory.rglob("*") if p.is_file())
+    assert KEY.encode() not in stored
+    assert quoted.encode() not in stored
+    replaying = KeyedExample(session=_session(), snapshot=Snapshot(directory, "replay"))
+    again = replaying.series("A")
+    assert json.loads(again.text)["request"]["api_key"] == "***"
+    assert again.headers["X-Echo"] == "***"
+    assert json.loads(again.text)["data"] == [1]

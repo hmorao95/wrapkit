@@ -4,6 +4,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import datetime as dt  # For the dates and times given as bounds and updatedAfter
 import json  # For writing the SDMX-JSON text read back by parse_json
+import time  # For timing the error-page title search
 from typing import Any  # For type hints
 
 import pandas as pd  # For the fixed "now" of the constraint tests
@@ -275,6 +276,17 @@ def test_too_large() -> None:
     """This function checks that a 413 is a query too large."""
     assert statsuite.too_large(413)
     assert not statsuite.too_large(404)
+
+
+def test_error_text_reads_unclosed_titles_in_linear_time() -> None:
+    """This function checks that a page of unclosed <title> tags is read at once, and a real title still is."""
+    started = time.perf_counter()
+    assert statsuite.error_text("<title>" * 200_000, "Bad Gateway") == (
+        "Bad Gateway (an HTML error page)"
+    )
+    assert time.perf_counter() - started < 2
+    page = '<html><head><TITLE lang="en">\n 503 Service\n Unavailable </TITLE>'
+    assert statsuite.error_text(page) == "503 Service Unavailable"
 
 
 def test_error_text_plain() -> None:

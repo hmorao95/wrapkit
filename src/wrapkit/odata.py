@@ -47,9 +47,14 @@ import re  # For the property-path and verbose-date patterns
 import uuid  # For GUID literals
 from collections.abc import Iterable, Mapping  # For spotting lists and JSON objects
 from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and the Page tuple
-from urllib.parse import urljoin  # For resolving the next-page link
+from urllib.parse import (
+    urljoin,  # For resolving the next-page link
+    urlsplit,  # For naming the host of a refused link
+)
 
 import pandas as pd  # For the entity frames and verbose dates
+
+from wrapkit._urls import same_origin_link  # For checking the next link's host
 
 if TYPE_CHECKING:
     from collections.abc import Sequence  # For type hints of option lists
@@ -783,7 +788,10 @@ def parse_page(
 
     A relative next link is resolved as the OData 4 JSON format says: against
     the payload's context URL (``@odata.context``, ``odata.metadata``) if
-    there is one, else against ``url``.
+    there is one, else against ``url``. The link must stay on the host and
+    port of ``url``, since a wrapper sends the next request with its key; one
+    on the same host that drops ``https`` for ``http`` is moved back to
+    ``https``.
 
     Args:
         payload (object): The answer: JSON text or decoded JSON.
@@ -796,8 +804,8 @@ def parse_page(
         Page: The rows, the next page's URL and the total count.
 
     Raises:
-        error: If the answer is an OData error, is not JSON, or is not a
-            collection of objects.
+        error: If the answer is an OData error, is not JSON, is not a
+            collection of objects, or links its next page on another host.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     data = _decode(payload, source, error)
     if (message := error_message(data)) is not None:
@@ -828,7 +836,15 @@ def parse_page(
     next_url = None
     if isinstance(link, str) and link:
         base = urljoin(url or "", context) if isinstance(context, str) else url or ""
-        next_url = urljoin(base, link)
+        next_url = same_origin_link(urljoin(base, link), url)
+        if next_url is None:
+            # A wrapper sends the next request with its key: never to a host
+            # the server names.
+            msg = (
+                f"{source} sent a next-page link to another host "
+                f"({urlsplit(urljoin(base, link)).netloc}); it is not followed."
+            )
+            raise error(msg)
     return Page(rows, next_url, _total(total))
 
 
