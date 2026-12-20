@@ -911,13 +911,27 @@ def test_parse_datastore_rejects_other_answers(result: Any, match: str) -> None:
 DEEP = 5000  # past Python's default recursion limit of 1000
 
 
+class _TooDeep:
+    """This class stands for a value nested too deeply for ``str``, whose limit differs between platforms."""
+
+    def __str__(self) -> str:
+        """
+        This method fails as ``str`` does on a too-deep value.
+
+        Raises:
+            RecursionError: Always.
+        """
+        msg = "maximum recursion depth exceeded"
+        raise RecursionError(msg)
+
+
 def test_deeply_nested_answers_are_the_callers_error() -> None:
-    """This function checks that a deeply nested answer or error object raises the caller's error, not RecursionError."""
+    """This function checks that a too-deep answer or error object raises the caller's error, not RecursionError."""
+    with pytest.raises(ckan.CKANError, match="nested too deeply to show"):
+        ckan.unwrap(_TooDeep(), source="S")
     nested: object = "boom"
     for _ in range(DEEP):
         nested = [nested]
-    with pytest.raises(ckan.CKANError, match="nested too deeply to show"):
-        ckan.unwrap(nested, source="S")
     error = {"__type": "Validation Error", "field": nested}
     with pytest.raises(ckan.CKANError, match=r"Validation Error: field: \.\.\.$"):
         ckan.unwrap({"success": False, "error": error}, source="S")

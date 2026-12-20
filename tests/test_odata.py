@@ -751,16 +751,42 @@ def test_to_frame_all_null_column() -> None:
 DEEP = 5000  # past Python's default recursion limit of 1000
 
 
-def test_deeply_nested_json_is_the_callers_error() -> None:
-    """This function checks that JSON nested past the recursion limit raises the caller's error, not RecursionError."""
-    text = "[" * DEEP + "]" * DEEP
-    with pytest.raises(odata.ODataError, match="nested too deeply"):
-        odata.parse_page(text, source="S")
-    nested: object = 1
-    for _ in range(DEEP):
-        nested = [nested]
+class _TooDeep:
+    """This class stands for a value nested too deeply for ``str``, whose limit differs between platforms."""
+
+    def __str__(self) -> str:
+        """
+        This method fails as ``str`` does on a too-deep value.
+
+        Raises:
+            RecursionError: Always.
+        """
+        msg = "maximum recursion depth exceeded"
+        raise RecursionError(msg)
+
+
+def test_deeply_nested_json_is_the_callers_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This function checks that a RecursionError from decoding or showing a too-deep answer becomes the caller's error."""
     with pytest.raises(odata.ODataError, match="nested too deeply to show"):
-        odata.parse_page({"value": nested}, source="S")
+        odata.parse_page(_TooDeep(), source="S")
+
+    def too_deep(text: str | bytes) -> object:
+        """
+        This function fails as json.loads does on JSON nested too deeply.
+
+        Args:
+            text (str | bytes): The JSON text.
+
+        Raises:
+            RecursionError: Always.
+        """
+        raise RecursionError(str(text)[:10])
+
+    monkeypatch.setattr(vars(odata)["json"], "loads", too_deep)
+    with pytest.raises(odata.ODataError, match="JSON nested too deeply to read"):
+        odata.parse_page("[[[[]]]]", source="S")
 
 
 def test_metadata_is_stripped_to_a_fixed_depth() -> None:
