@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `update_frame` on a CSV that holds only a header, in other columns than
+  the fresh rows, raised `KeyError` (on the first key column) instead of
+  `SchemaChangeError`. A header-only file counted as a first run, which
+  skipped the column check. The check now runs on it too, so the call raises
+  `SchemaChangeError` and leaves the file as it is; with
+  `allow_schema_change=True` the fresh rows are written, with the header's
+  other columns kept empty.
+
 ## [0.11.1] - 2026-12-19
 
 ### Fixed

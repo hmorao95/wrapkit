@@ -971,8 +971,16 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
     stamp = _vintage_text(vintage) if keep else None
     stored = read_existing(path, fresh, number_cols, text_cols=text_cols)
     created = stored.empty
-    if not created and not allow_schema_change:
+    if not allow_schema_change:
+        # A header-only file holds no rows but still names its columns: check
+        # them too. A missing or zero-byte file reads as fresh's own columns.
         _check_schema(path, stored, fresh, vintage_col)
+    if created:
+        # Columns only fresh has (its keys among them, after an allowed
+        # schema change) are added to the empty stored frame.
+        stored = stored.reindex(
+            columns=list(dict.fromkeys([*fresh.columns, *stored.columns]))
+        )
     changes = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
     known = set(_group_labels(key_strings(stored, key_cols, date_cols=dates)))
     fresh_new = ~_group_labels(key_strings(changes, key_cols, date_cols=dates)).isin(
