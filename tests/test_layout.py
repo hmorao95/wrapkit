@@ -1835,3 +1835,13 @@ def test_python_m(
             runpy.run_module("wrapkit.layout", run_name="__main__")
     assert raised.value.code == 0
     assert capsys.readouterr().out == "All layout checks passed.\n"
+
+
+def test_git_never_runs_the_repositorys_fsmonitor(tmp_path: Path) -> None:
+    """This function checks that a core.fsmonitor command in the checked repository's own config is not run."""
+    build(tmp_path)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "config", "core.fsmonitor", "echo ran > fsmonitor-ran.txt; false")
+    layout.check(tmp_path)
+    assert not (tmp_path / "fsmonitor-ran.txt").exists()

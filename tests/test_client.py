@@ -3988,3 +3988,11 @@ def test_snapshot_masks_a_secret_the_answer_quotes(
     assert json.loads(again.text)["request"]["api_key"] == "***"
     assert again.headers["X-Echo"] == "***"
     assert json.loads(again.text)["data"] == [1]
+
+
+def test_deeply_nested_json_is_the_clients_error() -> None:
+    """This function checks that JSON nested past the recursion limit raises error_class, not RecursionError."""
+    body = "[" * 5000 + "]" * 5000
+    client = HeaderKey(api_key=KEY, session=_session(_resp(200, body)))
+    with pytest.raises(ExampleError, match="is not JSON"):
+        client._decode_json(client._send("GET", "y"), "y")

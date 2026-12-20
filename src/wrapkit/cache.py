@@ -73,6 +73,13 @@ CacheDir = str | Path | DefaultCacheDir | None
 # What a cache key may look like: it becomes a file name in the directory.
 _KEY_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}")
 
+# Device names Windows reserves in any folder, with or without an extension:
+# a file named "NUL.json" there is the null device, not a file.
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in "123456789"}
+)
+
 
 def resolve_cache_dir(value: CacheDir, package: str) -> Path | None:
     """
@@ -135,13 +142,18 @@ def _checked_key(key: str) -> str:
     Raises:
         ValueError: If the key is empty, longer than 200 characters, starts
             with a dot or holds anything but ASCII letters, digits, ``.``,
-            ``_`` and ``-`` (it could then leave the cache directory).
+            ``_`` and ``-`` (it could then leave the cache directory); or if
+            its part before the first dot is a Windows device name (``CON``,
+            ``NUL``, ``COM1`` and the like, in any letter case).
     """
     if not _KEY_PATTERN.fullmatch(key):
         msg = (
             "A cache key must be 1 to 200 ASCII letters, digits, '.', '_' or '-',"
             f" not starting with '.'; got {key!r}."
         )
+        raise ValueError(msg)
+    if key.split(".", 1)[0].upper() in _WINDOWS_DEVICES:
+        msg = f"A cache key cannot be a Windows device name such as CON or NUL; got {key!r}."
         raise ValueError(msg)
     return key
 

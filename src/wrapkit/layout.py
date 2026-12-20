@@ -990,7 +990,10 @@ def _git_files(root: Path) -> list[str]:
         msg = "git is not on PATH; pass --no-git to walk the tree instead."
         raise LayoutError(msg)
     done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed arguments, no shell
-        [git, "-C", str(root), "ls-files", "-z"],
+        # core.fsmonitor names a command git runs to list changed files; a
+        # repository's own .git/config (one unpacked from an archive, say)
+        # could set it, so it is turned off for this call.
+        [git, "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z"],
         capture_output=True,
         check=False,
     )

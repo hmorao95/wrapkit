@@ -906,3 +906,18 @@ def test_parse_datastore_rejects_other_answers(result: Any, match: str) -> None:
     """This function checks that results without field and record lists are the portal's error."""
     with pytest.raises(ckan.CKANError, match=match):
         ckan.parse_datastore(result)
+
+
+DEEP = 5000  # past Python's default recursion limit of 1000
+
+
+def test_deeply_nested_answers_are_the_callers_error() -> None:
+    """This function checks that a deeply nested answer or error object raises the caller's error, not RecursionError."""
+    nested: object = "boom"
+    for _ in range(DEEP):
+        nested = [nested]
+    with pytest.raises(ckan.CKANError, match="nested too deeply to show"):
+        ckan.unwrap(nested, source="S")
+    error = {"__type": "Validation Error", "field": nested}
+    with pytest.raises(ckan.CKANError, match=r"Validation Error: field: \.\.\.$"):
+        ckan.unwrap({"success": False, "error": error}, source="S")

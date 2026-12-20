@@ -122,8 +122,10 @@ those.
   `git tag -a vX.Y.Z` and `gh release create vX.Y.Z`. Wrappers then bump their
   pin, one PR each.
 - Publishing: a published GitHub release triggers
-  `.github/workflows/publish.yml` (uv build + `uv publish` via PyPI Trusted
-  Publishing, environment `pypi`, no token). It checks that the tag,
-  `pyproject.toml` and `__version__` agree before uploading. wrapkit is on PyPI
+  `.github/workflows/publish.yml`: a `build` job checks that the tag,
+  `pyproject.toml` and `__version__` agree and runs `uv build`, and a `pypi`
+  job (environment `pypi`, the only one with `id-token: write`) uploads the
+  built files with `uv publish` via PyPI Trusted Publishing, no token. Keep
+  the build out of the job that can mint the upload token. wrapkit is on PyPI
   from 0.4.0; wrappers may depend on `wrapkit>=X.Y,<X.(Y+1)` instead of a git
   tag, which is what lets a wrapper itself go on PyPI.

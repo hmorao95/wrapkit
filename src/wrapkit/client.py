@@ -2454,11 +2454,15 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             Any: The decoded JSON.
 
         Raises:
-            Exception: ``error_class``, when the answer is not JSON.
+            Exception: ``error_class``, when the answer is not JSON or nests
+                too deeply for Python's parser.
         """  # ruff: ignore[extraneous-docstring-exception] - raises the class's own `error_class`
         try:
             return resp.json()
-        except ValueError:
+        except (
+            ValueError,
+            RecursionError,
+        ):  # RecursionError: JSON nested too deeply to parse
             # Masked before it is cut, so no part of a quoted key shows.
             shown = _squash(self._redact.redact(resp.text), 200)
             msg = f"Answer for {label} is not JSON: {shown}"

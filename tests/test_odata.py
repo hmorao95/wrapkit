@@ -746,3 +746,35 @@ def test_to_frame_all_null_column() -> None:
     """This function checks that a column of nulls is left alone."""
     frame = odata.to_frame([{"A": None, "B": 1}])
     assert frame["A"].isna().all()
+
+
+DEEP = 5000  # past Python's default recursion limit of 1000
+
+
+def test_deeply_nested_json_is_the_callers_error() -> None:
+    """This function checks that JSON nested past the recursion limit raises the caller's error, not RecursionError."""
+    text = "[" * DEEP + "]" * DEEP
+    with pytest.raises(odata.ODataError, match="nested too deeply"):
+        odata.parse_page(text, source="S")
+    nested: object = 1
+    for _ in range(DEEP):
+        nested = [nested]
+    with pytest.raises(odata.ODataError, match="nested too deeply to show"):
+        odata.parse_page({"value": nested}, source="S")
+
+
+def test_metadata_is_stripped_to_a_fixed_depth() -> None:
+    """This function checks that a deeply nested entity is cleaned near the top and kept as sent below the limit."""
+    inner: dict[str, object] = {"x": 1, "@odata.etag": "e"}
+    row = inner
+    for _ in range(DEEP):
+        row = {"child": row, "@odata.etag": "e"}
+    cleaned = odata.strip_metadata(row)
+    assert "@odata.etag" not in cleaned
+    level: object = cleaned
+    for _ in range(DEEP):
+        assert isinstance(level, dict)
+        level = level["child"]
+    assert level == inner  # far below the limit: as sent
+    shallow = odata.strip_metadata({"a": {"b": {"@odata.etag": "e", "c": 1}}})
+    assert shallow == {"a": {"b": {"c": 1}}}
