@@ -674,6 +674,20 @@ def test_update_frame_guards_the_columns(tmp_path: Path) -> None:
     assert merged.revised == 2
 
 
+def test_update_frame_guards_the_columns_of_a_header_only_file(tmp_path: Path) -> None:
+    """This function checks a file with a header and no rows, in other columns than fresh."""
+    path = tmp_path / "gdp.csv"
+    path.write_text("period,country,obs\n", encoding="utf-8")
+    with pytest.raises(incremental.SchemaChangeError, match=r"lack \['period'"):
+        _update(path, _gdp([1.0, 2.0]))
+    assert path.read_text(encoding="utf-8") == "period,country,obs\n"
+    result = _update(path, _gdp([1.0, 2.0]), allow_schema_change=True)
+    assert (result.created, result.new, result.rows) == (True, 2, 2)
+    stored = pd.read_csv(path)
+    assert set(stored.columns) == {"date", "code", "value", "period", "country", "obs"}
+    assert sorted(stored["value"].tolist()) == [1.0, 2.0]
+
+
 def test_update_frame_options(tmp_path: Path) -> None:
     """This function checks a log in replace mode, a provenance record and the CSV-only rule."""
     path = tmp_path / "gdp.csv"
