@@ -283,7 +283,7 @@ def literal(value: object, *, version: int = 4) -> str:
             day, a numpy bool).
         ValueError: If the version is unknown, the number is not finite, the
             date is ``NaT``, or a naive datetime is given for OData 4.
-    """  # ruff: ignore[docstring-extraneous-exception] - ValueError comes from the helpers it calls
+    """  # ruff: ignore[extraneous-docstring-exception] - ValueError comes from the helpers it calls
     version = _version(version)
     if value is None:
         return "null"
@@ -517,10 +517,10 @@ def _order_item(text: str) -> str:
     return f"{path(name)} {direction}" if direction else path(name)
 
 
-def query(  # ruff: ignore[too-many-arguments] - one argument per OData query option
+def query(  # ruff: ignore[too-many-parameters] - one argument per OData query option
     *,
     version: int = 4,
-    filter: str | None = None,  # ruff: ignore[builtin-argument-shadowing] - mirrors the OData $filter option
+    filter: str | None = None,  # ruff: ignore[builtin-parameter-shadowing] - mirrors the OData $filter option
     select: str | Sequence[str] | None = None,
     expand: str | Sequence[str] | None = None,
     orderby: str | Sequence[str] | None = None,
@@ -528,7 +528,7 @@ def query(  # ruff: ignore[too-many-arguments] - one argument per OData query op
     skip: int | None = None,
     count: bool = False,
     apply: str | None = None,
-    format: str | None = None,  # ruff: ignore[builtin-argument-shadowing] - mirrors the OData $format option
+    format: str | None = None,  # ruff: ignore[builtin-parameter-shadowing] - mirrors the OData $format option
 ) -> list[tuple[str, str]]:
     """
     This function builds the system query options of a request, as (name, value) pairs.
@@ -662,7 +662,7 @@ def _decode(payload: object, source: str, error: type[Exception]) -> object:
 
     Raises:
         error: If the text is not JSON.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if not isinstance(payload, str | bytes):
         return payload
     try:
@@ -798,7 +798,7 @@ def parse_page(
     Raises:
         error: If the answer is an OData error, is not JSON, or is not a
             collection of objects.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     data = _decode(payload, source, error)
     if (message := error_message(data)) is not None:
         msg = f"Error from {source}: {message}"

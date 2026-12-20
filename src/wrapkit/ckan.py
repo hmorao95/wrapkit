@@ -224,7 +224,7 @@ def unwrap(
         error: If the call failed (the message gives CKAN's error type, its
             message and any field errors), or the body is not an Action API
             answer.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if not isinstance(payload, Mapping) or "success" not in payload:
         msg = f"Unexpected answer from {source} (not a CKAN Action API answer): {str(payload)[:200]!r}"
         raise error(msg)
@@ -298,7 +298,7 @@ def package_search_params(
     Raises:
         TypeError: If ``rows`` or ``start`` is not an int.
         ValueError: If ``rows`` is over ``max_rows``, or either is negative.
-    """  # ruff: ignore[docstring-extraneous-exception] - _check_count raises them
+    """  # ruff: ignore[extraneous-docstring-exception] - _check_count raises them
     _check_count("rows", rows, most=max_rows)
     _check_count("start", start)
     given = {"q": q, "fq": fq, "rows": rows, "start": start, "sort": sort}
@@ -340,7 +340,7 @@ def _metadata_frame(
 
     Raises:
         error: If an item is not a JSON object.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     rows = []
     for item in items:
         if not isinstance(item, Mapping):
@@ -384,7 +384,7 @@ def packages_frame(
 
     Raises:
         error: If a package is not a JSON object.
-    """  # ruff: ignore[docstring-extraneous-exception] - _metadata_frame raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - _metadata_frame raises the caller's class, `error`
     return _metadata_frame(packages, _PACKAGE_COLUMNS, "package", source, error)
 
 
@@ -413,7 +413,7 @@ def resources_frame(
 
     Raises:
         error: If a package's ``resources`` is not a list.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     items = [packages] if isinstance(packages, Mapping) else packages
     resources: list[Any] = []
     for package in items:
@@ -497,7 +497,7 @@ def _names(value: str | Iterable[str], what: str) -> str:
     return ",".join(names)
 
 
-def datastore_params(  # ruff: ignore[too-many-arguments] - one keyword per datastore_search parameter
+def datastore_params(  # ruff: ignore[too-many-parameters] - one keyword per datastore_search parameter
     resource_id: str,
     *,
     filters: Mapping[str, Any] | None = None,
@@ -541,7 +541,7 @@ def datastore_params(  # ruff: ignore[too-many-arguments] - one keyword per data
             ``filters``, ``limit`` and ``offset``).
         ValueError: If ``resource_id`` is empty, a name in ``fields`` or
             ``sort`` is empty, or ``limit`` or ``offset`` is out of range.
-    """  # ruff: ignore[docstring-extraneous-exception] - the helpers raise TypeError
+    """  # ruff: ignore[extraneous-docstring-exception] - the helpers raise TypeError
     if not isinstance(resource_id, str) or not resource_id.strip():
         msg = f"resource_id must be a resource's id, not {resource_id!r}."
         raise ValueError(msg)
@@ -586,7 +586,7 @@ def page_offsets(total: int, *, limit: int, offset: int = 0) -> list[int]:
         TypeError: If an argument is not an int.
         ValueError: If ``limit`` is below 1, or ``total`` or ``offset`` is
             negative.
-    """  # ruff: ignore[docstring-extraneous-exception] - _check_count raises TypeError
+    """  # ruff: ignore[extraneous-docstring-exception] - _check_count raises TypeError
     _check_count("total", total, required=True)
     _check_count("offset", offset, required=True)
     _check_count("limit", limit, required=True)
@@ -820,7 +820,7 @@ def parse_datastore(
     Raises:
         error: If the result has no field list or record list, or a value
             does not fit its column's declared type.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     fields = result.get("fields") if isinstance(result, Mapping) else None
     records = result.get("records") if isinstance(result, Mapping) else None
     if not isinstance(fields, list) or not isinstance(records, list):

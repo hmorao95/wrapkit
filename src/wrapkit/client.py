@@ -549,7 +549,7 @@ def _without_params(url: str, names: Iterable[str]) -> str:
     return urlunsplit(parts._replace(query=kept))
 
 
-class TransportCause(Exception):  # ruff: ignore[error-suffix-on-exception-name] - names a cause, not an error of its own
+class TransportCause(Exception):  # ruff: ignore[exception-class-without-error-suffix] - names a cause, not an error of its own
     """
     This class is a masked copy of one cause of a transport error.
 
@@ -1079,7 +1079,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Raises:
             Exception: ``error_class``, with ``missing_key_message``.
-        """  # ruff: ignore[docstring-extraneous-exception] - raises the class's own `error_class`
+        """  # ruff: ignore[extraneous-docstring-exception] - raises the class's own `error_class`
         if self._api_key is None and self._replaying:
             return REPLAY_KEY
         if self._api_key is None:
@@ -1379,7 +1379,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         return self._retry_options(self.retry_policy)
 
-    def _retry_answer(self, resp: RespT, attempt: int) -> float | AnswerRetry | None:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _retry_answer(self, resp: RespT, attempt: int) -> float | AnswerRetry | None:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method tells whether to retry an answer the status rules would return.
 
@@ -1404,7 +1404,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         del resp, attempt  # no answer is retried beyond the policy's statuses
         return None
 
-    def _retry_error(self, exc: BaseException, attempt: int) -> bool:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _retry_error(self, exc: BaseException, attempt: int) -> bool:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method tells whether to retry a transport error the policy's types would retry.
 
@@ -1472,7 +1472,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             event.retry_after,
         )
 
-    def _on_answer(self, resp: RespT, attempt: int) -> None:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _on_answer(self, resp: RespT, attempt: int) -> None:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method sees every answer from the network, retried ones included.
 
@@ -1488,7 +1488,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         del resp, attempt  # nothing to do by default
 
-    def _describe_answer(self, resp: RespT, label: str, seconds: float) -> str | None:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _describe_answer(self, resp: RespT, label: str, seconds: float) -> str | None:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method returns the DEBUG line logged for an answer from the network.
 
@@ -1509,7 +1509,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         return f"HTTP {resp.status_code} for {label} in {seconds:.2f}s"
 
-    def _no_attempts(self, label: str) -> Exception | None:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _no_attempts(self, label: str) -> Exception | None:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method returns the error to raise when the policy allows no attempt at all.
 
@@ -1546,7 +1546,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Raises:
             Exception: The error ``_no_attempts`` returns, when the rules'
                 ``max_retries`` is negative.
-        """  # ruff: ignore[docstring-extraneous-exception] - raises what the hook returns
+        """  # ruff: ignore[extraneous-docstring-exception] - raises what the hook returns
         if retry_policy is not None:
             policy = self._retry_options(retry_policy)
         elif self.live_retry_policy:
@@ -1769,7 +1769,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Raises:
             ValueError: If the body is not bytes, str or JSON-serialisable.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _body_signature
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _body_signature
         if method == "GET":
             return cache_key(url, pairs, hidden=self.key_params)
         skip = set(self.key_params)
@@ -1780,7 +1780,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
-    def _cacheable(self, resp: RespT) -> bool:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _cacheable(self, resp: RespT) -> bool:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method tells whether an answer may be cached.
 
@@ -2018,7 +2018,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Raises:
             SnapshotMiss: If the snapshot holds no answer to the request;
                 nothing is sent.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by Snapshot.require
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by Snapshot.require
         if self._snapshot is None or not self._snapshot.replaying:
             return None
         answer = self._snapshot.require(
@@ -2046,7 +2046,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Raises:
             SnapshotMiss: If the client replays a snapshot that holds no
                 answer to the request.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _replayed
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _replayed
         replayed = self._replayed(prepared)
         if replayed is not None:
             return replayed, "snapshot"
@@ -2225,7 +2225,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         Raises:
             Exception: ``error_class``, for a status of 400 or more, with
                 :func:`error_text` as the message.
-        """  # ruff: ignore[docstring-extraneous-exception] - raises the class's own `error_class`
+        """  # ruff: ignore[extraneous-docstring-exception] - raises the class's own `error_class`
         if resp.status_code >= _FIRST_ERROR_STATUS:
             msg = f"HTTP {resp.status_code} for {label}: {error_text(resp)}"
             raise self.error_class(self._redact.redact(msg))
@@ -2243,7 +2243,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         Raises:
             Exception: ``error_class``, when the answer is not JSON.
-        """  # ruff: ignore[docstring-extraneous-exception] - raises the class's own `error_class`
+        """  # ruff: ignore[extraneous-docstring-exception] - raises the class's own `error_class`
         try:
             return resp.json()
         except ValueError:
@@ -2443,7 +2443,7 @@ class BaseClient(_ClientCore[requests.Response]):
                 different limits.
             Exception: ``error_class``, from ``_require_key``, when
                 ``key_required`` is set and there is no key.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by the helpers it calls
         self._configure(options, ClientOptions.__optional_keys__)
         session = options.get("session")
         self._owns_session = session is None
@@ -2585,7 +2585,7 @@ class BaseClient(_ClientCore[requests.Response]):
         """
         self.close()
 
-    def _attempt_guard(self) -> contextlib.AbstractContextManager[object]:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _attempt_guard(self) -> contextlib.AbstractContextManager[object]:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method returns a context manager held around each attempt's send.
 
@@ -2639,7 +2639,7 @@ class BaseClient(_ClientCore[requests.Response]):
 
         Raises:
             KeyError: If there is no entry of that name.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _endpoint_spec
         throttle = self._endpoint_throttles.get(name)
         if throttle is None:
             spec, rate = self._endpoint_spec(name)
@@ -2652,7 +2652,7 @@ class BaseClient(_ClientCore[requests.Response]):
             )
         return throttle
 
-    def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
+    def _send(  # ruff: ignore[too-many-parameters] - keyword-only request options
         self,
         method: str,
         path_or_url: str,
@@ -2733,7 +2733,7 @@ class BaseClient(_ClientCore[requests.Response]):
                 masked copy of the original's causes instead
                 (:class:`TransportCause`). A subclass may raise another
                 error instead (``_transport_error``).
-        """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
+        """  # ruff: ignore[extraneous-docstring-exception] - raised as a masked copy
         if stream and cache:
             msg = "stream=True cannot be combined with cache=True."
             raise ValueError(msg)
@@ -2993,7 +2993,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 throttle key but state different limits.
             Exception: ``error_class``, from ``_require_key``, when
                 ``key_required`` is set and there is no key.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by the helpers it calls
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by the helpers it calls
         self._configure(options, AsyncClientOptions.__optional_keys__)
         session = options.get("session")
         self._owns_session = session is None
@@ -3088,7 +3088,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         """
         await self.aclose()
 
-    def _attempt_guard(self) -> contextlib.AbstractAsyncContextManager[object]:  # ruff: ignore[no-self-use] - a hook subclasses override
+    def _attempt_guard(self) -> contextlib.AbstractAsyncContextManager[object]:  # ruff: ignore[unused-self] - a hook subclasses override
         """
         This method returns an async context manager held around each attempt's send.
 
@@ -3133,7 +3133,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
 
         Raises:
             KeyError: If there is no entry of that name.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _endpoint_spec
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _endpoint_spec
         throttle = self._endpoint_throttles.get(name)
         if not isinstance(throttle, AsyncThrottle):  # not built yet
             spec, rate = self._endpoint_spec(name)
@@ -3146,7 +3146,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             )
         return throttle
 
-    async def _send(  # ruff: ignore[too-many-arguments] - keyword-only request options
+    async def _send(  # ruff: ignore[too-many-parameters] - keyword-only request options
         self,
         method: str,
         path_or_url: str,
@@ -3214,7 +3214,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
                 ``chain_transport_cause``, from a masked copy of its
                 causes). A subclass may raise another error instead
                 (``_transport_error``).
-        """  # ruff: ignore[docstring-extraneous-exception] - raised as a masked copy
+        """  # ruff: ignore[extraneous-docstring-exception] - raised as a masked copy
         if isinstance(throttle, str):
             throttle = self._endpoint_throttle(throttle)
         policy = self._policy_for(retry_policy, path_or_url if label is None else label)

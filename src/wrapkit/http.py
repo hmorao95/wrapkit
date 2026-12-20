@@ -425,7 +425,7 @@ class RateLimitError(ValueError):
     """This class is raised when a caller asks for a faster rate than the provider's limit allows."""
 
 
-class QuotaExhausted(RuntimeError):  # ruff: ignore[error-suffix-on-exception-name] - reads as a state, like StopIteration
+class QuotaExhausted(RuntimeError):  # ruff: ignore[exception-class-without-error-suffix] - reads as a state, like StopIteration
     """This class is raised when a provider's daily request quota is used up; no request was sent."""
 
 
@@ -805,7 +805,7 @@ class Throttle:
 
         Raises:
             QuotaExhausted: If a daily quota on the chain is used up.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by the ledger
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by the ledger
         if self._ledger is not None:
             with self._state.lock:
                 self._ledger.check()
@@ -1257,7 +1257,7 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
     return _Verdict("status", policy.wait(tally.spent + 1, resp.status_code, header))
 
 
-def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request options
+def request_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only request options
     session: requests.Session,
     method: str,
     url: str,
@@ -1432,7 +1432,7 @@ def request_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only req
         time.sleep(event.wait)
 
 
-def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request options
+def get_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only request options
     session: requests.Session,
     url: str,
     *,
@@ -1524,7 +1524,7 @@ def get_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request
     )
 
 
-async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request options
+async def arequest_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only request options
     client: httpx.AsyncClient,
     method: str,
     url: str,
@@ -1657,7 +1657,7 @@ async def arequest_with_retries(  # ruff: ignore[too-many-arguments] - keyword-o
         await asyncio.sleep(event.wait)
 
 
-async def aget_with_retries(  # ruff: ignore[too-many-arguments] - keyword-only request options
+async def aget_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only request options
     client: httpx.AsyncClient,
     url: str,
     *,
@@ -2153,7 +2153,7 @@ def gate_session(
     _gate_redirects(session, throttle if throttle_redirects else None)
 
 
-def adapter_session(  # ruff: ignore[too-many-arguments] - keyword-only session options
+def adapter_session(  # ruff: ignore[too-many-parameters] - keyword-only session options
     throttle: Throttle | None,
     policy: RetryPolicy | None = None,
     *,

@@ -676,7 +676,7 @@ def raise_for_error(
     Raises:
         error: If the answer is an error message or the status is 400 or
             more.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     detail = _error_text(data)
     http = f" HTTP {status}" if status is not None else ""
     if detail is not None:
@@ -761,7 +761,7 @@ def parse_records(
     Raises:
         error: If the answer is an error message or not a records page, or a
             declared type does not fit the values.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     total, rows = _page(data, source, error)
     return total, _frame(rows, types, source, error)
 
@@ -789,7 +789,7 @@ def parse_export(
     Raises:
         error: If the answer is an error message or not a list of records, or
             a declared type does not fit the values.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     raise_for_error(data, source=source, error=error)
     if not isinstance(data, list):
         msg = f"Unexpected answer from {source} (not a list of records): {str(data)[:200]!r}"
@@ -825,7 +825,7 @@ def parse_catalog(
 
     Raises:
         error: If the answer is an error message or not a catalog page.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     total, items = _page(data, source, error)
     if not all(isinstance(item, dict) and "dataset_id" in item for item in items):
         msg = f"Unexpected answer from {source} (a dataset without a dataset_id)."
@@ -862,7 +862,7 @@ def field_types(
 
     Raises:
         error: If the answer is an error message or has no list of fields.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     raise_for_error(dataset, source=source, error=error)
     fields = dataset.get("fields") if isinstance(dataset, dict) else None
     if not isinstance(fields, list) or not all(
@@ -887,7 +887,7 @@ def _page(data: object, source: str, error: type[Exception]) -> tuple[int, list[
 
     Raises:
         error: If the answer is an error message or not a page.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     raise_for_error(data, source=source, error=error)
     if (
         not isinstance(data, dict)
@@ -919,7 +919,7 @@ def _frame(
 
     Raises:
         error: If a record is not an object or a declared type does not fit.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if not all(isinstance(row, dict) for row in rows):
         msg = f"Unexpected answer from {source} (a record is not a JSON object)."
         raise error(msg)

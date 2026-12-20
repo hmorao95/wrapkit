@@ -201,7 +201,7 @@ def utc_now() -> str:
     return datetime.now(UTC).strftime(_TIME_FORMAT)
 
 
-def retrieval(  # ruff: ignore[too-many-arguments] - mirrors one request and its answer
+def retrieval(  # ruff: ignore[too-many-parameters] - mirrors one request and its answer
     method: str,
     url: str,
     params: Iterable[tuple[str, Any]] | None,
@@ -253,7 +253,7 @@ def retrieval(  # ruff: ignore[too-many-arguments] - mirrors one request and its
     Raises:
         ValueError: When ``retrieved_at`` is not in the format of
             :func:`utc_now`, or ``body`` cannot be encoded as JSON.
-    """  # ruff: ignore[docstring-extraneous-exception] - _check_time and _body_sha256 raise it
+    """  # ruff: ignore[extraneous-docstring-exception] - _check_time and _body_sha256 raise it
     skip = set(hidden)
     when = (
         utc_now() if retrieved_at is None else _check_time(retrieved_at, "retrieved_at")
@@ -867,7 +867,7 @@ def _maybe_count(data: Mapping[str, Any], name: str, where: str) -> int | None:
 
     Raises:
         ValueError: When the field is missing or neither a whole number nor ``null``.
-    """  # ruff: ignore[docstring-extraneous-exception] - _value and _count raise it
+    """  # ruff: ignore[extraneous-docstring-exception] - _value and _count raise it
     if _value(data, name, where) is None:
         return None
     return _count(data, name, where)

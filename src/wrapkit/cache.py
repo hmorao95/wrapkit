@@ -246,7 +246,7 @@ class DiskCache:
             ValueError: If ``key`` is not a safe file name (ASCII letters,
                 digits, ``.``, ``_`` and ``-``, not starting with a dot, at
                 most 200 characters).
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _checked_key
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _checked_key
         if key is None:
             return cache_path(self.directory, endpoint, params, hidden=self.hidden)
         name = _checked_key(key)

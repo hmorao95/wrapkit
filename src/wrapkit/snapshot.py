@@ -102,7 +102,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _RETRIEVED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
-class SnapshotMiss(LookupError):  # ruff: ignore[error-suffix-on-exception-name] - names a replay miss, the public name the client relies on
+class SnapshotMiss(LookupError):  # ruff: ignore[exception-class-without-error-suffix] - names a replay miss, the public name the client relies on
     """This class is the error raised when replay finds no archived answer for a request."""
 
 
@@ -326,7 +326,7 @@ class Snapshot:
         Raises:
             ValueError: If ``mode`` is neither ``"record"`` nor ``"replay"``.
             FileNotFoundError: In replay mode, if the folder does not exist.
-        """  # ruff: ignore[docstring-extraneous-exception] - _checked_mode raises ValueError
+        """  # ruff: ignore[extraneous-docstring-exception] - _checked_mode raises ValueError
         self.mode: Mode = _checked_mode(mode)
         self.directory = Path(directory)
         if self.mode == "record":
@@ -390,7 +390,7 @@ class Snapshot:
             ValueError: If ``WRAPKIT_SNAPSHOT`` holds anything else, or names a
                 mode while ``WRAPKIT_SNAPSHOT_DIR`` is unset or empty.
             FileNotFoundError: In replay mode, if the folder does not exist.
-        """  # ruff: ignore[docstring-extraneous-exception] - the constructor raises FileNotFoundError
+        """  # ruff: ignore[extraneous-docstring-exception] - the constructor raises FileNotFoundError
         env = os.environ if environ is None else environ
         value = env.get(ENV_MODE, "").strip().lower()
         if value in {"", "off"}:
@@ -429,7 +429,7 @@ class Snapshot:
                 entry was written in another format version. A damaged
                 snapshot is never silently treated as a miss, which would let
                 a fresh download replace the archived answer.
-        """  # ruff: ignore[docstring-extraneous-exception] - _checked_name and _load raise ValueError
+        """  # ruff: ignore[extraneous-docstring-exception] - _checked_name and _load raise ValueError
         path = self._entry_path(namespace, key)
         try:
             return self._load(namespace, key, path)
@@ -508,7 +508,7 @@ class Snapshot:
                 or ``retrieved_at`` is not an ISO 8601 UTC time.
             TypeError: If ``request`` is not JSON-serialisable (nothing is
                 written then).
-        """  # ruff: ignore[docstring-extraneous-exception] - the helpers and json.dumps raise them
+        """  # ruff: ignore[extraneous-docstring-exception] - the helpers and json.dumps raise them
         if self.replaying:
             msg = (
                 f"The snapshot at {str(self.directory)!r} is open in replay"
@@ -560,7 +560,7 @@ class Snapshot:
         Raises:
             ValueError: If an entry's object is missing or does not match its
                 digest (see :meth:`get`).
-        """  # ruff: ignore[docstring-extraneous-exception] - get raises ValueError
+        """  # ruff: ignore[extraneous-docstring-exception] - get raises ValueError
         for namespace, key, _ in self._entry_files():
             answer = self.get(namespace, key)
             if answer is not None:
@@ -603,7 +603,7 @@ class Snapshot:
 
         Raises:
             ValueError: If either is not a safe file name.
-        """  # ruff: ignore[docstring-extraneous-exception] - _checked_name raises ValueError
+        """  # ruff: ignore[extraneous-docstring-exception] - _checked_name raises ValueError
         folder = _checked_name(namespace, "namespace")
         name = _checked_name(key, "key")
         return self.directory / "entries" / folder / f"{name}.json"
