@@ -101,7 +101,10 @@ limit.
 ### Keys, retries and caching
 
 An API key comes from an argument or an environment variable and is masked
-in log lines, in `repr` and in error messages. Rate-limit (429), server (5xx)
+in log lines, in `repr` and in error messages. A key sent in a header stays on
+the host it was sent to: when a redirect leaves that host (or drops `https`
+for `http`), the header is not sent on, and a next-page link that an OData or
+CKAN service points at another host is refused. Rate-limit (429), server (5xx)
 and network errors are retried with a growing backoff, honouring
 `Retry-After`. Answers are cached on disk only when you pass a `cache_dir`.
 
@@ -148,7 +151,9 @@ WRAPKIT_SNAPSHOT=record WRAPKIT_SNAPSHOT_DIR=snapshot python build_data.py
 and every answer is fetched afresh (the cache is not read) and stored in
 `snapshot/`. With `WRAPKIT_SNAPSHOT=replay` the same script runs with no
 network and no API key, gets byte-identical answers, and stops with
-`SnapshotMiss` at a request the snapshot does not hold. A client also takes
+`SnapshotMiss` at a request the snapshot does not hold. The one exception: an
+answer that quotes the API key (an error message, or an API that echoes its
+request) is stored with the key replaced by `***`, and a warning says so. A client also takes
 a `snapshot=Snapshot(directory, mode)` option, and
 `python -m wrapkit.snapshot verify snapshot` checks every stored answer
 against its hash. Check the provider's terms before publishing a snapshot:

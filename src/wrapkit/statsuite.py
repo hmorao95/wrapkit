@@ -151,7 +151,8 @@ _NOT_FOUND = 404
 _TOO_LARGE = 413
 _ERROR = 400
 _DETAIL_CHARS = 300
-_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+# Bounded, so a page of unclosed <title> tags is searched in linear time.
+_TITLE = re.compile(r"<title[^>]{0,200}>([^<]{0,500})</title>", re.IGNORECASE)
 _SPACES = re.compile(r"\s+")
 _TOO_LARGE_HINT = (
     "The query is too large for the service: narrow the key or the period, "

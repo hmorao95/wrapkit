@@ -40,9 +40,14 @@ import math  # For rejecting non-finite floats
 import re  # For the pattern that checks action names
 from collections.abc import Mapping  # For recognising JSON objects in answers
 from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and DatastorePage
-from urllib.parse import urljoin  # For resolving a relative next-page link
+from urllib.parse import (
+    urljoin,  # For resolving a relative next-page link
+    urlsplit,  # For naming the host of a refused link
+)
 
 import pandas as pd  # For the metadata and DataStore frames
+
+from wrapkit._urls import same_origin_link  # For checking the next link's host
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence  # For type hints
@@ -809,7 +814,9 @@ def parse_datastore(
     Args:
         result (Mapping[str, Any]): The call's result (see :func:`unwrap`).
         base (str | None): The portal's root URL, to make ``_links.next``
-            absolute; ``None`` keeps it as sent (a path).
+            absolute; ``None`` keeps it as sent (a path). The link must stay
+            on this URL's host and port; one on the same host that drops
+            ``https`` for ``http`` is moved back to ``https``.
         source (str): The portal, for error messages.
         error (type[Exception]): The exception class to raise.
 
@@ -818,8 +825,9 @@ def parse_datastore(
         nothing matched), the next link and the SQL truncation flag.
 
     Raises:
-        error: If the result has no field list or record list, or a value
-            does not fit its column's declared type.
+        error: If the result has no field list or record list, a value
+            does not fit its column's declared type, or the next link points
+            at another host.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     fields = result.get("fields") if isinstance(result, Mapping) else None
     records = result.get("records") if isinstance(result, Mapping) else None
@@ -852,7 +860,16 @@ def parse_datastore(
     links = result.get("_links")
     link = links.get("next") if isinstance(links, Mapping) else None
     if isinstance(link, str) and base is not None:
-        link = urljoin(base.rstrip("/") + "/", link)
+        joined = urljoin(base.rstrip("/") + "/", link)
+        link = same_origin_link(joined, base)
+        if link is None:
+            # A wrapper sends the next request with its key: never to a host
+            # the portal names.
+            msg = (
+                f"{source} sent a next-page link to another host "
+                f"({urlsplit(joined).netloc}); it is not followed."
+            )
+            raise error(msg)
     return DatastorePage(
         total=total if isinstance(total, int) and not isinstance(total, bool) else None,
         frame=frame,

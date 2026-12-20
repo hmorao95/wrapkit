@@ -409,6 +409,30 @@ def test_parse_page_v4() -> None:
     assert page.total == 3
 
 
+def test_parse_page_keeps_the_next_link_on_the_requested_host() -> None:
+    """This function checks that a next link to another host is refused and an http one on the same host goes back to https."""
+    url = "https://example.test/svc/Things?$top=2"
+    for link in ("https://elsewhere.test/Things?$skip=2", "//elsewhere.test/x"):
+        with pytest.raises(odata.ODataError, match=r"another host \(elsewhere.test\)"):
+            odata.parse_page({"value": [], "@odata.nextLink": link}, url=url)
+    context = {
+        "value": [],
+        "@odata.context": "http://elsewhere.test/$metadata",
+        "@odata.nextLink": "Things",
+    }
+    with pytest.raises(odata.ODataError, match="another host"):
+        odata.parse_page(context, url=url)
+    page = odata.parse_page(
+        {"value": [], "@odata.nextLink": "http://example.test/svc/Things?$skip=2"},
+        url=url,
+    )
+    assert page.next_url == "https://example.test/svc/Things?$skip=2"
+    page = odata.parse_page(
+        {"value": [], "@odata.nextLink": "https://elsewhere.test/x"}
+    )
+    assert page.next_url == "https://elsewhere.test/x"
+
+
 def test_parse_page_v4_text_and_bytes() -> None:
     """This function checks that JSON text and bytes are decoded first."""
     text = json.dumps(_V4_PAGE)
