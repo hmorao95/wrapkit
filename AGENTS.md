@@ -126,6 +126,11 @@ those.
   `pyproject.toml` and `__version__` agree and runs `uv build`, and a `pypi`
   job (environment `pypi`, the only one with `id-token: write`) uploads the
   built files with `uv publish` via PyPI Trusted Publishing, no token. Keep
-  the build out of the job that can mint the upload token. wrapkit is on PyPI
+  the build out of the job that can mint the upload token. The `pypi`
+  environment requires the repo owner's approval: the `pypi` job waits until
+  the owner approves the deployment in the Actions run, so ask them to, and
+  nothing is on PyPI until then. `v*` tags are protected by a ruleset: once
+  pushed, a release tag cannot be moved or deleted, so check the version
+  before tagging. wrapkit is on PyPI
   from 0.4.0; wrappers may depend on `wrapkit>=X.Y,<X.(Y+1)` instead of a git
   tag, which is what lets a wrapper itself go on PyPI.
