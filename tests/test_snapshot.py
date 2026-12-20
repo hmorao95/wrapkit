@@ -684,7 +684,14 @@ def test_cli_verify_ok(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     _put(snap, key="a")
     _put(snap, key="b")
     assert snapshot.main(["verify", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == "OK: 2 entries\n"
+    digest = snap.digest()
+    assert capsys.readouterr().out == f"OK: 2 entries\nDigest: {digest}\n"
+    assert snapshot.main(["verify", str(tmp_path), "--digest", digest.upper()]) == 0
+    capsys.readouterr()
+    assert snapshot.main(["verify", str(tmp_path), "--digest", "0" * 64]) == 1
+    assert capsys.readouterr().out == (
+        f"Digest {digest} differs from the expected {'0' * 64}.\n"
+    )
 
 
 def test_cli_verify_problems(
@@ -722,7 +729,9 @@ def test_public_names() -> None:
     assert snapshot.SCHEMA == 1
     assert snapshot.ENV_DIR == "WRAPKIT_SNAPSHOT_DIR"
     assert snapshot.ENV_MODE == "WRAPKIT_SNAPSHOT"
+    assert snapshot.ENV_DIGEST == "WRAPKIT_SNAPSHOT_DIGEST"
     assert set(snapshot.__all__) == {
+        "ENV_DIGEST",
         "ENV_DIR",
         "ENV_MODE",
         "SCHEMA",
@@ -740,3 +749,88 @@ def test_verify_reports_an_object_that_is_not_a_file(tmp_path: Path) -> None:
     _object(tmp_path).mkdir(parents=True)
     problems = snap.verify()
     assert problems == [f"Object {_object(tmp_path)} is not a regular file."]
+
+
+def test_digest_is_fixed_and_covers_every_replayed_field(tmp_path: Path) -> None:
+    """This function checks the digest's canonical form, and that each field an edit could touch changes it."""
+    snap = _record(tmp_path)
+    _put(snap, key="b")
+    _put(snap, key="a", content=b"other")
+    lines = b"".join(
+        json.dumps(
+            [
+                "pkg",
+                key,
+                200,
+                answer.url,
+                sorted(answer.headers.items()),
+                WHEN,
+                answer.content_sha256,
+            ],
+            separators=(",", ":"),
+        ).encode()
+        + b"\n"
+        for key, answer in (("a", snap.get("pkg", "a")), ("b", snap.get("pkg", "b")))
+        if answer is not None
+    )
+    digest = snap.digest()
+    assert digest == hashlib.sha256(lines).hexdigest()
+    assert Snapshot(tmp_path).digest() == digest
+    assert Snapshot(tmp_path, digest=digest.upper()).replaying
+    assert (
+        Snapshot(tmp_path / "x", "record").digest() == hashlib.sha256(b"").hexdigest()
+    )
+    for change in (
+        {"status": 404},
+        {"url": "https://api.example.org/data?series=B"},
+        {"headers": {"Content-Type": "text/csv"}},
+        {"retrieved_at": "2026-12-19T10:15:31Z"},
+    ):
+        entry = tmp_path / "entries" / "pkg" / "b.json"
+        kept = entry.read_bytes()
+        data = json.loads(kept)
+        data.update(change)
+        entry.write_text(json.dumps(data), encoding="utf-8")
+        assert snap.digest() != digest, change
+        entry.write_bytes(kept)
+    assert snap.digest() == digest
+
+
+def test_a_consistent_edit_passes_verify_but_not_the_digest(tmp_path: Path) -> None:
+    """This function checks that an object edited with its entry is caught by the published digest only."""
+    snap = _record(tmp_path)
+    _put(snap)
+    published = snap.digest()
+    forged = b'{"value": [9, 9, 9]}'
+    _put(
+        snap, content=forged
+    )  # the object and the entry's digest and size, both updated
+    assert snap.verify() == []
+    with pytest.raises(ValueError, match="not the expected") as raised:
+        Snapshot(tmp_path, digest=published)
+    assert snap.digest() in str(raised.value)
+    env = {
+        "WRAPKIT_SNAPSHOT": "replay",
+        "WRAPKIT_SNAPSHOT_DIR": str(tmp_path),
+        "WRAPKIT_SNAPSHOT_DIGEST": f" {published} ",
+    }
+    with pytest.raises(ValueError, match="not the expected"):
+        Snapshot.from_env(env)
+    env["WRAPKIT_SNAPSHOT_DIGEST"] = snap.digest()
+    replay = Snapshot.from_env(env)
+    assert replay is not None
+    assert replay.require("pkg", "k1", "x").content == forged
+    env["WRAPKIT_SNAPSHOT"] = "record"  # the digest is for replay only
+    assert Snapshot.from_env(env) is not None
+
+
+def test_digest_option_errors(tmp_path: Path) -> None:
+    """This function checks that a digest is refused in record mode or when it is not 64 hex digits."""
+    with pytest.raises(ValueError, match="record mode"):
+        Snapshot(tmp_path, "record", digest="0" * 64)
+    with pytest.raises(ValueError, match="64 hex digits"):
+        Snapshot(tmp_path, digest="abc")
+    _put(_record(tmp_path))
+    _object(tmp_path).write_bytes(b"x")
+    with pytest.raises(ValueError, match="damaged"):
+        Snapshot(tmp_path, digest="0" * 64)

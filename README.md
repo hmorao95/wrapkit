@@ -140,6 +140,15 @@ fixed timestamps inside Excel files). Parquet and Excel bytes also depend on
 the pyarrow and openpyxl versions, which is why the record keeps
 `frame_digest`.
 
+A CSV file holds text exactly as the API sent it. A spreadsheet that opens
+the file runs a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage
+return as a formula, so `write_frame` logs a warning on the `wrapkit.io`
+logger naming the columns that hold such text. For a file meant to be opened
+in a spreadsheet, `write_frame(frame, path, formula_guard=True)` writes those
+cells with a leading `'`, which spreadsheets show as text; that file no
+longer holds the data exactly as sent. Excel output always stores such text
+as text.
+
 ### Replaying a build offline
 
 A snapshot keeps the raw answers themselves. Build the data once with
@@ -156,7 +165,12 @@ answer that quotes the API key (an error message, or an API that echoes its
 request) is stored with the key replaced by `***`, and a warning says so. A client also takes
 a `snapshot=Snapshot(directory, mode)` option, and
 `python -m wrapkit.snapshot verify snapshot` checks every stored answer
-against its hash. Check the provider's terms before publishing a snapshot:
+against its hash and prints the snapshot's digest, one SHA-256 over every
+entry. Publish that digest with the paper: an entry edited together with its
+hash still passes `verify`, but not
+`verify snapshot --digest <published digest>`, and a replay run with
+`WRAPKIT_SNAPSHOT_DIGEST=<published digest>` stops before it uses any answer
+if the folder no longer matches. Check the provider's terms before publishing a snapshot:
 some forbid redistributing their data. Then ship only the provenance
 records, so that a replicator who fetches the data again can check it
 against the hashes.
