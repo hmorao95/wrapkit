@@ -197,7 +197,7 @@ such as ALFRED, `import_vintages` merges them in by publication date.
 
 <!-- docs-wrappers-start -->
 
-These are the 57 wrappers. All but `worldbank-commodities-client` depend
+These are the 67 wrappers. All but `worldbank-commodities-client` depend
 on wrapkit, and that one follows the same layout. The linked ones are
 public, each with a documentation site and a release on PyPI; the others are
 private repositories for now.
@@ -205,6 +205,7 @@ private repositories for now.
 ### Energy
 
 - [`dgeg-fuel-api`](https://github.com/hmorao95/dgeg-fuel-api) ([docs](https://hmorao95.github.io/dgeg-fuel-api/), [PyPI](https://pypi.org/project/dgeg-fuel-api/)): DGEG fuel prices (Portugal)
+- `dgeg-plants-client`: DGEG registries of power plants (Portugal)
 - `mobie-api`: MOBI.E EV charging stations, status and prices (Portugal's
   National Access Point)
 - [`pyeia-client`](https://github.com/hmorao95/pyeia-client) ([docs](https://hmorao95.github.io/pyeia-client/), [PyPI](https://pypi.org/project/pyeia-client/)): U.S. Energy Information Administration, API v2
@@ -213,11 +214,11 @@ private repositories for now.
 - [`pyentsoe-client`](https://github.com/hmorao95/pyentsoe-client) ([docs](https://hmorao95.github.io/pyentsoe-client/), [PyPI](https://pypi.org/project/pyentsoe-client/)): ENTSO-E Transparency Platform (European electricity)
 - [`pyentsog-client`](https://github.com/hmorao95/pyentsog-client) ([docs](https://hmorao95.github.io/pyentsog-client/), [PyPI](https://pypi.org/project/pyentsog-client/)): ENTSOG Transparency Platform (European gas)
 - [`pyesios-client`](https://github.com/hmorao95/pyesios-client) ([docs](https://hmorao95.github.io/pyesios-client/), [PyPI](https://pypi.org/project/pyesios-client/)): ESIOS, Red Eléctrica (Spanish electricity)
-- `pygie-client`: GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
+- [`pygie-client`](https://github.com/hmorao95/pygie-client) ([docs](https://hmorao95.github.io/pygie-client/), [PyPI](https://pypi.org/project/pygie-client/)): GIE AGSI+ and ALSI (EU gas storage and LNG terminals)
 - `pyomie-client`: OMIE (Iberian electricity market)
-- `pysmard-client`: SMARD, Bundesnetzagentur (German electricity market)
+- [`pysmard-client`](https://github.com/hmorao95/pysmard-client) ([docs](https://hmorao95.github.io/pysmard-client/), [PyPI](https://pypi.org/project/pysmard-client/)): SMARD, Bundesnetzagentur (German electricity market)
 - `ree-apidatos-api`: REE apidatos (Spanish power system)
-- `ren-datahub-api`: REN Data Hub (Portuguese electricity and gas)
+- `ren-datahub-client`: REN Data Hub (Portuguese electricity and gas)
 - `tankerkoenig-api`: Tankerkönig fuel prices (Germany)
 
 ### Official statistics
@@ -225,6 +226,7 @@ private repositories for now.
 - `cbs-odata-client`: CBS StatLine (Statistics Netherlands)
 - [`cso-client`](https://github.com/hmorao95/cso-client) ([docs](https://hmorao95.github.io/cso-client/), [PyPI](https://pypi.org/project/cso-client/)): CSO PxStat (Central Statistics Office Ireland)
 - `datagovsg-client`: data.gov.sg (Singapore)
+- `dadosgov-client`: dados.gov.pt, the Portuguese open data portal
 - `destatis-genesis-client`: Destatis GENESIS-Online (Germany)
 - [`dst-client`](https://github.com/hmorao95/dst-client) ([docs](https://hmorao95.github.io/dst-client/), [PyPI](https://pypi.org/project/dst-client/)): StatBank (Statistics Denmark)
 - [`eurostat-client`](https://github.com/hmorao95/eurostat-client) ([docs](https://hmorao95.github.io/eurostat-client/), [PyPI](https://pypi.org/project/eurostat-client/)): Eurostat
@@ -233,13 +235,17 @@ private repositories for now.
 - [`ine-pt-client`](https://github.com/hmorao95/ine-pt-client) ([docs](https://hmorao95.github.io/ine-pt-client/), [PyPI](https://pypi.org/project/ine-pt-client/)): Statistics Portugal
 - [`insee-client`](https://github.com/hmorao95/insee-client) ([docs](https://hmorao95.github.io/insee-client/), [PyPI](https://pypi.org/project/insee-client/)): INSEE BDM macro-economic series, SDMX (France)
 - [`istat-client`](https://github.com/hmorao95/istat-client) ([docs](https://hmorao95.github.io/istat-client/), [PyPI](https://pypi.org/project/istat-client/)): IstatData, SDMX (Italy)
+- `justica-client`: DGPJ justice statistics (Portugal)
 - `landesdatenbank-nrw-api`: Landesdatenbank NRW (North Rhine-Westphalia)
 - [`pxweb-client`](https://github.com/hmorao95/pxweb-client) ([docs](https://hmorao95.github.io/pxweb-client/), [PyPI: `pxweb-api-client`](https://pypi.org/project/pxweb-api-client/)): PxWeb databases, with presets for the Nordic statistics offices
-- `pyabs-client`: Australian Bureau of Statistics
-- `pybea-client`: U.S. Bureau of Economic Analysis
+- [`pyabs-client`](https://github.com/hmorao95/pyabs-client) ([docs](https://hmorao95.github.io/pyabs-client/), [PyPI](https://pypi.org/project/pyabs-client/)): Australian Bureau of Statistics
+- [`pybea-client`](https://github.com/hmorao95/pybea-client) ([docs](https://hmorao95.github.io/pybea-client/), [PyPI](https://pypi.org/project/pybea-client/)): U.S. Bureau of Economic Analysis
 - `pybls-client`: U.S. Bureau of Labor Statistics
 - [`pyoecd-client`](https://github.com/hmorao95/pyoecd-client) ([docs](https://hmorao95.github.io/pyoecd-client/), [PyPI](https://pypi.org/project/pyoecd-client/)): OECD Data Explorer
-- `pystatcan-client`: Statistics Canada (Web Data Service)
+- [`pystatcan-client`](https://github.com/hmorao95/pystatcan-client) ([docs](https://hmorao95.github.io/pystatcan-client/), [PyPI](https://pypi.org/project/pystatcan-client/)): Statistics Canada (Web Data Service)
+- `rnal-client`: Turismo de Portugal registries of local accommodation and hotels
+- `sgmai-client`: SGMAI election results (Portugal)
+- `sns-client`: SNS Transparency portal (Portuguese National Health Service)
 - `ssb-api-client`: Statistics Norway (SSB)
 
 ### Central banks and markets
@@ -249,7 +255,7 @@ private repositories for now.
 - [`bpstat-client`](https://github.com/hmorao95/bpstat-client) ([docs](https://hmorao95.github.io/bpstat-client/), [PyPI](https://pypi.org/project/bpstat-client/)): Banco de Portugal BPstat
 - [`bundesbank-client`](https://github.com/hmorao95/bundesbank-client) ([docs](https://hmorao95.github.io/bundesbank-client/), [PyPI](https://pypi.org/project/bundesbank-client/)): Deutsche Bundesbank time-series database, SDMX
 - [`norgesbank-client`](https://github.com/hmorao95/norgesbank-client) ([docs](https://hmorao95.github.io/norgesbank-client/), [PyPI](https://pypi.org/project/norgesbank-client/)): Norges Bank open data, SDMX
-- `pybis-client`: Bank for International Settlements
+- [`pybis-client`](https://github.com/hmorao95/pybis-client) ([docs](https://hmorao95.github.io/pybis-client/), [PyPI](https://pypi.org/project/pybis-client/)): Bank for International Settlements
 - [`pycftc-client`](https://github.com/hmorao95/pycftc-client) ([docs](https://hmorao95.github.io/pycftc-client/), [PyPI](https://pypi.org/project/pycftc-client/)): CFTC Commitments of Traders
 - [`pyecb-client`](https://github.com/hmorao95/pyecb-client) ([docs](https://hmorao95.github.io/pyecb-client/), [PyPI](https://pypi.org/project/pyecb-client/)): ECB Data Portal
 - [`pyfred-client`](https://github.com/hmorao95/pyfred-client) ([docs](https://hmorao95.github.io/pyfred-client/), [PyPI](https://pypi.org/project/pyfred-client/)): FRED and ALFRED (St. Louis Fed)
@@ -262,7 +268,7 @@ private repositories for now.
 - `comtrade-api`: UN Comtrade
 - `imf-commodities-api`: IMF Primary Commodity Prices
 - `pegelonline-client`: PEGELONLINE (German river gauge levels)
-- `portwatch-api`: IMF PortWatch (port calls and chokepoint transits)
+- `pyportwatch-client`: IMF PortWatch (port calls and chokepoint transits)
 - `unctadstat-client`: UNCTADstat
 - `usda-grain-freight-api`: USDA AgTransport grain freight rates
 - `wits-api`: World Bank WITS (tariffs)
@@ -273,6 +279,13 @@ private repositories for now.
 - `pyagrifood-client`: European Commission Agri-food Data Portal
 - `pynass-client`: USDA NASS Quick Stats
 - `pypsd-client`: USDA FAS PSD (supply and use balances)
+- `sima-client`: SIMA agricultural market prices, GPP (Portugal)
+
+### Environment
+
+- `icnf-client`: ICNF rural fires (Portugal)
+- `sniamb-client`: SNIAmb, APA environmental datasets (Portugal)
+- `snirh-client`: SNIRH water resources, APA (Portugal)
 
 ### Web archives
 
