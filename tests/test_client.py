@@ -682,6 +682,24 @@ def test_error_text_limits_and_fallbacks() -> None:
     assert wk.error_text(reply) == "Bad Gateway"
 
 
+def test_error_text_masks_before_cutting() -> None:
+    """This function checks that a key straddling the cut is masked whole, not left half visible."""
+    body = "a" * 290 + KEY + " tail"
+    assert "sekret" in wk.error_text(_resp(401, body))
+    masked = wk.error_text(_resp(401, body), redact=lambda t: t.replace(KEY, "***"))
+    assert masked == "a" * 290 + "*** tail"
+    client = HeaderKey(api_key=KEY, session=_session(_resp(401, body)))
+    with pytest.raises(ExampleError) as raised:
+        client._send("GET", "x")
+    assert "sekret" not in str(raised.value)
+    assert str(raised.value).endswith("*** tail")
+    client = HeaderKey(api_key=KEY, session=_session(_resp(200, "b" * 190 + KEY)))
+    with pytest.raises(ExampleError) as raised:
+        client._decode_json(client._send("GET", "y"), "y")
+    assert "sekret" not in str(raised.value)
+    assert str(raised.value).endswith("b" * 190 + "***")
+
+
 def test_is_challenge() -> None:
     """This function checks that a challenge is flagged by header, or by HTML words on 403/429/503."""
     html = {"Content-Type": "text/html; charset=utf-8"}

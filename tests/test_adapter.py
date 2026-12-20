@@ -180,6 +180,55 @@ def test_from_args_reads_retry_after_as_urllib3_does(
         assert wrapkit_sleeps == []
 
 
+def test_from_args_ends_retries_on_a_retry_after_past_its_cap(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that a Retry-After over max_retry_after (600 s by default), in seconds or as a date, is not waited out."""
+    server = wrapkit_http_server
+    url = f"{server.url}/data"
+    now = vars(http)["time"].time()  # the fake wall clock
+    later = email.utils.formatdate(now + 3600, usegmt=True)
+    with http.adapter_session(None, retry_args=ARGS) as session:
+        for header in ("3600", later):
+            server.reply(503, headers={"Retry-After": header})
+            with pytest.raises(requests.exceptions.RetryError, match="too long"):
+                session.get(url)
+        assert wrapkit_sleeps == []
+        assert len(server.requests) == 2
+    args = {**ARGS, "max_retry_after": 7200}
+    with http.adapter_session(None, retry_args=args) as session:
+        server.reply(503, headers={"Retry-After": "3600"})
+        server.reply(200)
+        assert session.get(url).status_code == 200
+        assert wrapkit_sleeps == [3600.0]
+    wrapkit_sleeps.clear()
+    args = {**ARGS, "respect_retry_after_header": False}
+    with http.adapter_session(None, retry_args=args) as session:
+        server.reply(503, headers={"Retry-After": "3600"})
+        server.reply(200)
+        assert session.get(url).status_code == 200
+        assert wrapkit_sleeps == []  # ignored: urllib3's first backoff is 0
+
+
+def test_gate_session_caps_the_callers_retry_after(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that a gated session ends its retries on a Retry-After past max_retry_after."""
+    server = wrapkit_http_server
+    session = requests.Session()
+    own = Retry(total=2, status_forcelist=(503,), raise_on_status=False)
+    session.mount("http://", HTTPAdapter(max_retries=own))
+    http.gate_session(session, Throttle(None), max_retry_after=60)
+    server.reply(503, headers={"Retry-After": "61"})
+    assert session.get(f"{server.url}/data").status_code == 503
+    assert wrapkit_sleeps == []
+    server.reply(503, headers={"Retry-After": "60"})
+    server.reply(200)
+    assert session.get(f"{server.url}/data").status_code == 200
+    assert wrapkit_sleeps == [60.0]
+    session.close()
+
+
 def test_from_args_never_retries_refused_statuses(
     wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
 ) -> None:
@@ -303,6 +352,8 @@ def test_gate_session_keeps_the_callers_retry_settings() -> None:
         None,
         frozenset({429}),
     )
+    assert retry.max_retry_after == 600.0
+    assert retry.new().max_retry_after == 600.0
     assert not retry.is_retry("GET", 429, has_retry_after=True)
     assert retry.is_retry("GET", 500)
     http.gate_session(session, throttle, refused={429})

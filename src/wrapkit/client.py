@@ -338,6 +338,7 @@ def error_text(
     *,
     keys: Sequence[str] = ("message", "detail", "title", "error", "errorCode"),
     limit: int = 300,
+    redact: Callable[[str], str] | None = None,
 ) -> str:
     """
     This function returns a short message for an error answer, for an exception.
@@ -346,24 +347,28 @@ def error_text(
     object under a key, such as ``{"error": {"message": ...}}``, gives its
     ``message``), else the answer's text, else its reason phrase, else
     ``"no details"``; whitespace is collapsed and the result cut to
-    ``limit`` characters. Redact it before showing it if the answer may quote
-    a key.
+    ``limit`` characters. An answer may quote the key: pass ``redact`` (a
+    client's ``_redact.redact``) to mask it before the text is cut, since a
+    key cut in two no longer matches and its first part would show.
 
     Args:
         resp (requests.Response | httpx.Response): The answer.
         keys (Sequence[str]): JSON fields that may hold the message, in order.
         limit (int): Most characters returned.
+        redact (Callable[[str], str] | None): Masks secrets in the message
+            before it is cut.
 
     Returns:
         str: The message.
     """
+    clean = redact or (lambda text: text)
     try:
         found = _message(resp.json(), keys)
     except ValueError:
         found = None
     if found is not None:
-        return _squash(found, limit)
-    text = _squash(resp.text, limit)
+        return _squash(clean(found), limit)
+    text = _squash(clean(resp.text), limit)
     if text:
         return text
     reason = getattr(resp, "reason", None) or getattr(resp, "reason_phrase", None)
@@ -2433,7 +2438,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
                 :func:`error_text` as the message.
         """  # ruff: ignore[extraneous-docstring-exception] - raises the class's own `error_class`
         if resp.status_code >= _FIRST_ERROR_STATUS:
-            msg = f"HTTP {resp.status_code} for {label}: {error_text(resp)}"
+            detail = error_text(resp, redact=self._redact.redact)
+            msg = f"HTTP {resp.status_code} for {label}: {detail}"
             raise self.error_class(self._redact.redact(msg))
 
     def _decode_json(self, resp: RespT, label: str) -> Any:  # ruff: ignore[any-type] - whatever the API answers
@@ -2453,7 +2459,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         try:
             return resp.json()
         except ValueError:
-            msg = f"Answer for {label} is not JSON: {_squash(resp.text, 200)}"
+            # Masked before it is cut, so no part of a quoted key shows.
+            shown = _squash(self._redact.redact(resp.text), 200)
+            msg = f"Answer for {label} is not JSON: {shown}"
             raise self.error_class(self._redact.redact(msg)) from None
 
 
