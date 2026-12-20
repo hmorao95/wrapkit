@@ -547,7 +547,7 @@ def test_endpoint_limit_defaults() -> None:
         True,
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
-        setattr(entry, "key", "x")  # ruff: ignore[set-attr-with-constant] - assigning the frozen field directly fails type checking
+        setattr(entry, "key", "x")  # ruff: ignore[setattr-with-constant] - assigning the frozen field directly fails type checking
 
 
 def test_throttle_within_waits_on_its_own_budget_first(clock: dict[str, Any]) -> None:
@@ -1351,7 +1351,7 @@ def test_retry_event_is_public() -> None:
     event = http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 503", 503)
     assert event.error is None
     with pytest.raises(dataclasses.FrozenInstanceError):
-        setattr(event, "wait", 2.0)  # ruff: ignore[set-attr-with-constant] - assigning the frozen field directly fails type checking
+        setattr(event, "wait", 2.0)  # ruff: ignore[setattr-with-constant] - assigning the frozen field directly fails type checking
 
 
 def test_on_retry_replaces_the_log_line(
@@ -1562,7 +1562,7 @@ def test_answer_retry_is_public() -> None:
     retry = http.AnswerRetry(2.0)
     assert not retry.restart
     with pytest.raises(dataclasses.FrozenInstanceError):
-        setattr(retry, "wait", 3.0)  # ruff: ignore[set-attr-with-constant] - assigning the frozen field directly fails type checking
+        setattr(retry, "wait", 3.0)  # ruff: ignore[setattr-with-constant] - assigning the frozen field directly fails type checking
     event = http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 200", 200, kind="answer")
     assert event == http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 200", 200)
     assert http.RetryEvent("GET", "x", 1.0, 2, 5, "HTTP 503").kind == "status"

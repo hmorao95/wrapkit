@@ -586,7 +586,7 @@ def parse_xml(
 
     Raises:
         error: If the text is not XML.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     try:
         return ET.fromstring(text)  # ruff: ignore[suspicious-xml-element-tree-usage] - see docstring
     except ET.ParseError as exc:
@@ -751,7 +751,7 @@ def parse_structure_xml(
     Raises:
         error: If the message has no such dataflow or no data structure.
         ValueError: If a bare id matches dataflows of several agencies.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     root = parse_xml(text, source=source, error=error)
     flows = [
         d
@@ -824,7 +824,7 @@ def parse_json(
 
     Raises:
         error: If the text is not an SDMX-JSON message.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     try:
         message = json.loads(text)
     except ValueError as exc:
@@ -1009,7 +1009,7 @@ def parse_structure_json(
 
     Raises:
         error: If the message has no such dataflow or no data structure.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     data = parse_json(text, source=source, error=error)
     flows = [
         d
@@ -1164,7 +1164,7 @@ def csv_columns(
 
     Raises:
         error: If the header is not SDMX-CSV.
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     cells = [str(c).strip() for c in header]
     if not cells or cells[0] not in {_LEAD[0], _LEAD_V1} or "TIME_PERIOD" not in cells:
         msg = (

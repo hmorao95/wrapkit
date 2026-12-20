@@ -425,7 +425,7 @@ def _period_params(
     return [(n, v) for n, v in (("startPeriod", lo), ("endPeriod", hi)) if v]
 
 
-def data_params(  # ruff: ignore[too-many-arguments] - one keyword per data query parameter
+def data_params(  # ruff: ignore[too-many-parameters] - one keyword per data query parameter
     *,
     labels: bool | None = None,
     start: str | dt.date | None = None,
@@ -671,7 +671,7 @@ def answer_text(
     Raises:
         error: For a status of 400 or more (a 413 with advice on narrowing
             the query).
-    """  # ruff: ignore[docstring-extraneous-exception] - raises the caller's class, `error`
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     if status < _ERROR:
         return _decode(body)
     if missing_ok and no_data(status, body):

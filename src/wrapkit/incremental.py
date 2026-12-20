@@ -296,7 +296,7 @@ def _to_number(text: pd.Series) -> pd.Series:
     return numbers
 
 
-def upsert(  # ruff: ignore[too-many-arguments] - keyword-only options
+def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     existing: pd.DataFrame,
     fresh: pd.DataFrame,
     key_cols: Sequence[str],
@@ -775,7 +775,7 @@ def as_of(
 
     Raises:
         ValueError: If ``when`` is not a date or time.
-    """  # ruff: ignore[docstring-extraneous-exception] - raised by _vintage_text
+    """  # ruff: ignore[extraneous-docstring-exception] - raised by _vintage_text
     times = _vintage_times(frame[vintage_col], tz)
     known = frame
     if when is not None:
@@ -892,7 +892,7 @@ class UpdateResult:
         )
 
 
-def update_frame(  # ruff: ignore[too-many-arguments,too-many-locals] - keyword-only options of one update
+def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword-only options of one update
     path: str | Path,
     fresh: pd.DataFrame,
     key_cols: Sequence[str],
@@ -961,7 +961,7 @@ def update_frame(  # ruff: ignore[too-many-arguments,too-many-locals] - keyword-
             ``fresh`` (vintage columns aside) and ``allow_schema_change`` is
             false.
         ValueError: If ``path`` is not a CSV, or as :func:`upsert` does.
-    """  # ruff: ignore[docstring-extraneous-exception] - raised by _check_schema
+    """  # ruff: ignore[extraneous-docstring-exception] - raised by _check_schema
     path = Path(path)
     if frame_format(path) != "csv":
         msg = f"update_frame updates CSV files, got {path}."

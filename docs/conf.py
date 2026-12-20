@@ -59,7 +59,7 @@ html_theme_options = {
 }
 
 
-def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # ruff: ignore[unused-function-argument] - Sphinx passes the app
+def _layout_reference(app: object, docname: str, source: list[str]) -> None:  # ruff: ignore[unused-function-parameter] - Sphinx passes the app
     """
     This function replaces the ``<!-- layout-reference -->`` marker on the ``layout`` page.
 
