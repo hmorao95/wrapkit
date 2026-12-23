@@ -5,7 +5,12 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import datetime as dt  # For date vintages
 import hashlib  # For checking the run log's file hash
 import warnings  # For turning pandas warnings into errors
-from typing import TYPE_CHECKING, Any, cast  # For type hints and the invalid-mode cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    cast,
+)  # For type hints and the invalid-mode cast
 
 import numpy as np  # For NaN and the random floats
 import pandas as pd  # For the fetched and stored frames
@@ -867,3 +872,53 @@ def test_last_date_takes_the_series_that_lags_most(tmp_path: Path) -> None:
     )
     assert incremental.last_date(path) == pd.Timestamp("2024-06-01")
     assert incremental.last_date(path, by=["series_id"]) == pd.Timestamp("2024-04-01")
+
+
+@pytest.mark.parametrize("unit", ["ns", "us"])
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_update_frame_reads_dates_nanoseconds_cannot_hold(
+    tmp_path: Path, unit: Literal["ns", "us"], zone: str | None
+) -> None:
+    """This test updates a CSV whose first date is before 1677 with recent rows."""
+    path = tmp_path / "old.csv"
+    old = pd.DataFrame(
+        {
+            "code": "A",
+            "date": pd.Series(
+                [dt.datetime(1209, 1, 1), dt.datetime(2015, 1, 1), None],  # ruff: ignore[call-datetime-without-tzinfo] - naive on purpose
+                dtype="datetime64[us]",
+            ),
+            "v": [1.0, 2.0, 0.0],
+        }
+    )
+    recent = pd.DataFrame(
+        {
+            "code": "A",
+            "date": pd.to_datetime(["2015-01-01", "2016-01-01"]).as_unit(unit),
+            "v": [2.5, 3.0],
+        }
+    )
+    if zone:
+        old["date"] = old["date"].dt.tz_localize(zone)
+        recent["date"] = recent["date"].dt.tz_localize(zone)
+    keys = ["code", "date"]
+    incremental.update_frame(path, old, keys, number_cols=["v"])
+    result = incremental.update_frame(path, recent, keys, number_cols=["v"])
+    assert (result.new, result.revised, result.rows) == (1, 1, 4)
+    stored = pd.read_csv(path)
+    assert sorted(stored["v"]) == [0.0, 1.0, 2.5, 3.0]
+    dated = stored.dropna(subset=["date"])
+    assert [text[:4] for text in dated["date"]] == ["1209", "2015", "2016"]
+    # A second run finds nothing new, and the last date can be read.
+    again = incremental.update_frame(path, recent, keys, number_cols=["v"])
+    assert not again.written
+    last = incremental.last_date(path)
+    assert last is not None
+    assert last.year == 2016
+
+
+def test_dates_nanoseconds_cannot_hold_must_be_valid() -> None:
+    """This test checks that an invalid date still raises next to an early one."""
+    frame = pd.DataFrame({"date": ["1209-01-01", "not a date"]})
+    with pytest.raises(ValueError, match="not a date"):
+        incremental.key_strings(frame, ["date"])
