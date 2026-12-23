@@ -6,16 +6,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- Updates can keep codes such as `12`, `12.0` and `12.00` apart. The functions
-  of `wrapkit.incremental` that compare keys take `code_cols`, the columns that
-  hold text codes: their text is compared as spelled. Without it, the three
-  codes count as one key, as before, so an update of a table that holds them
-  (Statistics Norway's table 12910, for one) deletes rows. The default is
-  unchanged because a numeric key does read `110` in one run and `110.0` in the
-  next; a wrapper whose source has such codes must pass `code_cols`.
-
 ## [0.11.6] - 2026-12-23
 
 ### Security
