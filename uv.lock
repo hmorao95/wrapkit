@@ -1695,7 +1695,7 @@ wheels = [
 
 [[package]]
 name = "wrapkit"
-version = "0.11.5"
+version = "0.11.6"
 source = { editable = "." }
 default-groups = ["dev", "typing"]
 dependencies = [
