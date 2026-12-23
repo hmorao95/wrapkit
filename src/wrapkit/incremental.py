@@ -6,7 +6,8 @@ read what is already stored (:func:`read_existing`), pick the fresh rows that
 are new or revised (:func:`select_new`), and merge them in
 (:func:`upsert`). Keys are compared as text, so a CSV round-trip that changed
 their dtypes (``"01"`` read back as ``1``, a date read back as text) does not
-defeat the match, and two missing values count as equal.
+defeat the match, and two missing values count as equal. Name the columns that
+hold text codes in ``code_cols`` when a source tells ``"12"`` from ``"12.0"``.
 
 By default a revised value replaces the stored one. For research that needs
 the data as it was known at the time (real-time or vintage datasets: GDP,
@@ -108,27 +109,36 @@ def key_strings(
     key_cols: Sequence[str],
     *,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
     This function renders a frame's key columns as comparable strings.
 
     Date columns are normalised to one ISO format first, in UTC when they carry
     a time zone (so the two 02:00 hours of a DST change stay apart) and with
-    any fraction of a second kept; missing values become ``""``. A whole number spelled as a decimal (``"110.0"``) is written as an
-    integer (``"110"``): pandas spells a number by its column's dtype, and a
-    key column turns float when a fetch has a gap in it, so the same key would
-    otherwise read ``110`` in one run and ``110.0`` in the next (or in the
-    stored CSV). Codes without a decimal point, such as ``"01"``, are kept.
+    any fraction of a second kept; missing values become ``""``. A whole number
+    spelled as a decimal (``"110.0"``) is written as an integer (``"110"``):
+    pandas spells a number by its column's dtype, and a key column turns float
+    when a fetch has a gap in it, so the same key would otherwise read ``110``
+    in one run and ``110.0`` in the next (or in the stored CSV). Codes without
+    a decimal point, such as ``"01"``, are kept.
+
+    That rule makes one key of the codes ``"12"``, ``"12.0"`` and ``"12.00"``.
+    Where a source uses them for different things (levels of an industry
+    classification, for example), name the column in ``code_cols``: its text
+    is then kept as spelled, and only its numbers follow the rule.
 
     Args:
         frame (pd.DataFrame): A fetched or stored frame.
         key_cols (Sequence[str]): The identifying columns.
         date_cols (Iterable[str]): Key columns holding dates.
+        code_cols (Iterable[str]): Key columns holding text codes, whose text
+            is kept as spelled.
 
     Returns:
         pd.DataFrame: The key columns as plain strings, same index as ``frame``.
     """
-    dates = set(date_cols)
+    dates, codes = set(date_cols), set(code_cols)
     columns: dict[str, pd.Series] = {}
     for col in key_cols:
         series = frame[col]
@@ -136,7 +146,11 @@ def key_strings(
             series = _date_text(series)
         text = series.astype("string").fillna("")
         if col not in dates:
-            text = text.str.replace(_WHOLE_DECIMAL, r"\1", regex=True)
+            whole = text.str.replace(_WHOLE_DECIMAL, r"\1", regex=True)
+            if col in codes:
+                spelled = series.map(lambda value: isinstance(value, str))
+                whole = whole.mask(spelled.astype(bool), text)
+            text = whole
         columns[col] = text.astype(str)
     # Built in one go: adding many columns one by one fragments the frame.
     return pd.DataFrame(columns, index=frame.index)
@@ -174,6 +188,7 @@ def select_new(
     *,
     include_revisions: bool = True,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
     This function returns the rows of ``fresh`` that are new (or revised) versus ``existing``.
@@ -189,6 +204,8 @@ def select_new(
         value_cols (list[str]): The value columns compared for revisions.
         include_revisions (bool): Also select rows whose stored value changed.
         date_cols (Iterable[str]): Key columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
 
     Returns:
         pd.DataFrame: The subset of ``fresh`` to add or upsert, with ``fresh``'s
@@ -196,15 +213,15 @@ def select_new(
     """
     if existing.empty:
         return fresh
-    dates = tuple(date_cols)
+    named = {"date_cols": tuple(date_cols), "code_cols": tuple(code_cols)}
     prior_cols = [c for c in value_cols if c in existing.columns]
     renamed = {c: f"_prev_{c}" for c in prior_cols}
-    columns = dict(key_strings(fresh, key_cols, date_cols=dates).items())
+    columns = dict(key_strings(fresh, key_cols, **named).items())
     columns.update((col, fresh[col]) for col in prior_cols)
     # Built in one go: wide frames have hundreds of value columns, and adding
     # them one by one makes pandas warn about a fragmented frame.
     left = pd.DataFrame(columns, index=fresh.index)
-    stored = dict(key_strings(existing, key_cols, date_cols=dates).items())
+    stored = dict(key_strings(existing, key_cols, **named).items())
     stored.update((renamed[col], existing[col]) for col in prior_cols)
     prior = pd.DataFrame(stored, index=existing.index).drop_duplicates(
         subset=key_cols, keep="last"
@@ -303,6 +320,7 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     sort_cols: Sequence[str] | None = None,
     *,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
     numeric_cols: Iterable[str] = (),
     revisions: Literal["replace", "keep"] = "replace",
     value_cols: Sequence[str] | None = None,
@@ -340,6 +358,8 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
         sort_cols (Sequence[str] | None): Sort order; ``key_cols`` when
             ``None``.
         date_cols (Iterable[str]): Columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
         numeric_cols (Iterable[str]): Sort columns compared as numbers; values
             that are not numbers sort last.
         revisions (Literal["replace", "keep"]): ``"replace"`` (the default)
@@ -367,13 +387,13 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     if revisions not in {"replace", "keep"}:
         msg = f"revisions must be 'replace' or 'keep', got {revisions!r}."
         raise ValueError(msg)
-    dates = tuple(date_cols)
+    dates, codes = tuple(date_cols), tuple(code_cols)
     order_cols = list(key_cols if sort_cols is None else sort_cols)
     if revisions == "replace":
         combined = pd.concat([existing, fresh], ignore_index=True)
-        keys = key_strings(combined, key_cols, date_cols=dates)
+        keys = key_strings(combined, key_cols, date_cols=dates, code_cols=codes)
         combined = combined[~keys.duplicated(keep="last").to_numpy()]
-        return _sorted(combined, fresh, order_cols, dates, numeric_cols)
+        return _sorted(combined, fresh, order_cols, dates, numeric_cols, codes)
     _check_vintage_col(vintage_col, key_cols)
     stamp = _vintage_text(vintage)
     stored = _with_vintage_cols(existing, vintage_col)
@@ -386,20 +406,25 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
             "provider vintages with import_vintages)."
         )
         raise ValueError(msg)
-    added = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
+    added = _changed_rows(
+        stored, fresh, key_cols, dates, vintage_col, value_cols, codes
+    )
     added[vintage_col] = stamp
     added[vintage_col + _KIND_SUFFIX] = "backfilled" if stored.empty else "fetched"
     combined = pd.concat([stored, added], ignore_index=True)
-    return _sorted(combined, fresh, [*order_cols, vintage_col], dates, numeric_cols)
+    return _sorted(
+        combined, fresh, [*order_cols, vintage_col], dates, numeric_cols, codes
+    )
 
 
-def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
+def import_vintages(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword-only options; one merge, step by step
     existing: pd.DataFrame,
     vintages: pd.DataFrame,
     key_cols: Sequence[str],
     sort_cols: Sequence[str] | None = None,
     *,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
     numeric_cols: Iterable[str] = (),
     value_cols: Sequence[str] | None = None,
     vintage_col: str = VINTAGE,
@@ -425,6 +450,8 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
         sort_cols (Sequence[str] | None): Sort order; ``key_cols`` when
             ``None``.
         date_cols (Iterable[str]): Columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
         numeric_cols (Iterable[str]): Sort columns compared as numbers.
         value_cols (Sequence[str] | None): The columns whose change makes a
             revision; every column but the keys when ``None``.
@@ -442,7 +469,7 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     if vintage_col not in vintages.columns:
         msg = f"vintages has no {vintage_col!r} column."
         raise ValueError(msg)
-    dates = tuple(date_cols)
+    dates, codes = tuple(date_cols), tuple(code_cols)
     order_cols = list(key_cols if sort_cols is None else sort_cols)
     kind_col = vintage_col + _KIND_SUFFIX
     imported = vintages.copy()
@@ -451,20 +478,24 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     combined = pd.concat(
         [_with_vintage_cols(existing, vintage_col), imported], ignore_index=True
     )
-    keys = key_strings(combined, key_cols, date_cols=dates)
+    keys = key_strings(combined, key_cols, date_cols=dates, code_cols=codes)
     stamps = combined[vintage_col].astype("string").fillna("")
     combined = combined[~keys.assign(_v=stamps).duplicated(keep="last").to_numpy()]
     order = _vintage_times(combined[vintage_col]).sort_values(
         na_position="first", kind="stable"
     )
     ordered = combined.loc[order.index]
-    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates))
+    group = _group_labels(
+        key_strings(ordered, key_cols, date_cols=dates, code_cols=codes)
+    )
     compared = _compared_cols(ordered, key_cols, vintage_col, value_cols)
-    text = key_strings(ordered, compared, date_cols=dates)
+    text = key_strings(ordered, compared, date_cols=dates, code_cols=codes)
     previous = text.groupby(group).shift()
     repeated = (text == previous).all(axis=1) & previous.notna().all(axis=1)
     kept = ordered[~repeated.to_numpy()]
-    return _sorted(kept, vintages, [*order_cols, vintage_col], dates, numeric_cols)
+    return _sorted(
+        kept, vintages, [*order_cols, vintage_col], dates, numeric_cols, codes
+    )
 
 
 def _check_vintage_col(vintage_col: str, key_cols: Sequence[str]) -> None:
@@ -643,6 +674,7 @@ def _changed_rows(
     dates: tuple[str, ...],
     vintage_col: str,
     value_cols: Sequence[str] | None = None,
+    codes: tuple[str, ...] = (),
 ) -> pd.DataFrame:
     """
     This function returns the fresh rows whose key is new or whose values differ from the latest stored ones.
@@ -656,6 +688,7 @@ def _changed_rows(
         vintage_col (str): The vintage column, never compared (nor its kind).
         value_cols (Sequence[str] | None): The columns compared; every other
             column of ``fresh`` when ``None``.
+        codes (tuple[str, ...]): Columns whose text is compared as spelled.
 
     Returns:
         pd.DataFrame: A copy of the rows to add, without the vintage columns.
@@ -663,7 +696,7 @@ def _changed_rows(
     fresh = fresh.drop(
         columns=[vintage_col, vintage_col + _KIND_SUFFIX], errors="ignore"
     )
-    fresh_keys = key_strings(fresh, key_cols, date_cols=dates)
+    fresh_keys = key_strings(fresh, key_cols, date_cols=dates, code_cols=codes)
     fresh = fresh[~fresh_keys.duplicated(keep="last").to_numpy()]
     if stored.empty:
         return fresh.copy()
@@ -673,7 +706,7 @@ def _changed_rows(
             na_position="first", kind="stable"
         )
         ordered = stored.loc[order.index]
-    latest_keys = key_strings(ordered, key_cols, date_cols=dates)
+    latest_keys = key_strings(ordered, key_cols, date_cols=dates, code_cols=codes)
     latest = ordered[~latest_keys.duplicated(keep="last").to_numpy()]
     compared_values = _compared_cols(fresh, key_cols, vintage_col, value_cols)
     compared = [*key_cols, *compared_values]
@@ -687,8 +720,8 @@ def _changed_rows(
         latest = pd.concat([latest, blank], axis=1)
     # Values are compared as text, like keys: 110 and 110.0, or a date and
     # its ISO text after a CSV round trip, are the same value.
-    now = key_strings(fresh, compared, date_cols=dates)
-    then = key_strings(latest, compared, date_cols=dates)
+    now = key_strings(fresh, compared, date_cols=dates, code_cols=codes)
+    then = key_strings(latest, compared, date_cols=dates, code_cols=codes)
     then = then.rename(columns={c: f"_then_{c}" for c in compared_values})
     merged = now.reset_index().merge(
         then, on=list(key_cols), how="left", indicator=True
@@ -705,6 +738,7 @@ def _sorted(
     order_cols: Sequence[str],
     dates: tuple[str, ...],
     numeric_cols: Iterable[str],
+    codes: tuple[str, ...] = (),
 ) -> pd.DataFrame:
     """
     This function unifies the date columns of merged rows and sorts them.
@@ -716,6 +750,7 @@ def _sorted(
         order_cols (Sequence[str]): Sort columns, compared as text.
         dates (tuple[str, ...]): Columns holding dates.
         numeric_cols (Iterable[str]): Sort columns compared as numbers.
+        codes (tuple[str, ...]): Columns whose text is compared as spelled.
 
     Returns:
         pd.DataFrame: The rows, sorted, with a fresh index.
@@ -731,7 +766,7 @@ def _sorted(
                 # as UTC, then put it back into the fresh column's zone.
                 stamps = pd.to_datetime(combined[col], format="ISO8601", utc=True)
                 combined[col] = stamps.dt.tz_convert(zone)
-    sort_keys = key_strings(combined, order_cols, date_cols=dates)
+    sort_keys = key_strings(combined, order_cols, date_cols=dates, code_cols=codes)
     for col in set(numeric_cols).intersection(order_cols):
         sort_keys[col] = pd.to_numeric(combined[col], errors="coerce")
     order = sort_keys.sort_values(list(order_cols), kind="stable").index
@@ -745,6 +780,7 @@ def as_of(
     *,
     vintage_col: str = VINTAGE,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
     tz: str = "UTC",
 ) -> pd.DataFrame:
     """
@@ -766,6 +802,8 @@ def as_of(
             latest vintage of every key when ``None``.
         vintage_col (str): The column holding the vintage.
         date_cols (Iterable[str]): Key columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
         tz (str): The time zone of dates, in ``when`` and in date-only
             vintages.
 
@@ -782,7 +820,9 @@ def as_of(
         known = frame[_known_by(times, when, tz).to_numpy()]
         times = times[known.index]
     order = times.sort_values(na_position="first", kind="stable").index
-    keys = key_strings(known.loc[order], key_cols, date_cols=date_cols)
+    keys = key_strings(
+        known.loc[order], key_cols, date_cols=date_cols, code_cols=code_cols
+    )
     latest = keys.index[~keys.duplicated(keep="last").to_numpy()]
     return known.loc[known.index.isin(latest)].reset_index(drop=True)
 
@@ -794,6 +834,7 @@ def revision_report(
     *,
     vintage_col: str = VINTAGE,
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
     This function lists every revision of ``value_col``: each later vintage of a key whose value differs.
@@ -804,6 +845,8 @@ def revision_report(
         value_col (str): The column whose revisions are listed.
         vintage_col (str): The column holding the vintage.
         date_cols (Iterable[str]): Key columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
 
     Returns:
         pd.DataFrame: The key columns, ``vintage_col`` (when the revised value
@@ -813,12 +856,16 @@ def revision_report(
         those columns when nothing was revised. A row that changed only in
         other columns is not listed.
     """
-    dates = tuple(date_cols)
+    dates, codes = tuple(date_cols), tuple(code_cols)
     times = _vintage_times(frame[vintage_col])
     order = times.sort_values(na_position="first", kind="stable").index
     ordered = frame.loc[order]
-    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates)).to_numpy()
-    text = key_strings(ordered, [value_col], date_cols=dates)[value_col]
+    group = _group_labels(
+        key_strings(ordered, key_cols, date_cols=dates, code_cols=codes)
+    ).to_numpy()
+    text = key_strings(ordered, [value_col], date_cols=dates, code_cols=codes)[
+        value_col
+    ]
     previous_text = text.groupby(group).shift()
     revised = previous_text.notna() & (text != previous_text)
     previous = ordered[value_col].groupby(group).shift()
@@ -828,7 +875,9 @@ def revision_report(
     before = pd.to_numeric(report["previous"], errors="coerce")
     after = pd.to_numeric(report["revised"], errors="coerce")
     report["change"] = after - before
-    sort = key_strings(report, [*key_cols, vintage_col], date_cols=dates)
+    sort = key_strings(
+        report, [*key_cols, vintage_col], date_cols=dates, code_cols=codes
+    )
     return report.loc[
         sort.sort_values(list(sort.columns), kind="stable").index
     ].reset_index(drop=True)
@@ -902,6 +951,7 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
     number_cols: Sequence[str] = (),
     text_cols: Iterable[str] = (),
     date_cols: Iterable[str] = ("date",),
+    code_cols: Iterable[str] = (),
     numeric_cols: Iterable[str] = (),
     revisions: Literal["replace", "keep"] = "replace",
     vintage: Vintage | None = None,
@@ -937,6 +987,8 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
             the CSV is read (such as ``"value"``).
         text_cols (Iterable[str]): Columns read as text either way.
         date_cols (Iterable[str]): Columns holding dates.
+        code_cols (Iterable[str]): Columns holding text codes, compared as
+            spelled (see :func:`key_strings`).
         numeric_cols (Iterable[str]): Sort columns compared as numbers.
         revisions (Literal["replace", "keep"]): ``"replace"`` overwrites a
             revised row; ``"keep"`` keeps every vintage (see :func:`upsert`).
@@ -966,7 +1018,7 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
     if frame_format(path) != "csv":
         msg = f"update_frame updates CSV files, got {path}."
         raise ValueError(msg)
-    dates = tuple(date_cols)
+    dates, codes = tuple(date_cols), tuple(code_cols)
     keep = revisions == "keep"
     stamp = _vintage_text(vintage) if keep else None
     stored = read_existing(path, fresh, number_cols, text_cols=text_cols)
@@ -981,11 +1033,15 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
         stored = stored.reindex(
             columns=list(dict.fromkeys([*fresh.columns, *stored.columns]))
         )
-    changes = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
-    known = set(_group_labels(key_strings(stored, key_cols, date_cols=dates)))
-    fresh_new = ~_group_labels(key_strings(changes, key_cols, date_cols=dates)).isin(
-        known
+    changes = _changed_rows(
+        stored, fresh, key_cols, dates, vintage_col, value_cols, codes
     )
+    known = set(
+        _group_labels(key_strings(stored, key_cols, date_cols=dates, code_cols=codes))
+    )
+    fresh_new = ~_group_labels(
+        key_strings(changes, key_cols, date_cols=dates, code_cols=codes)
+    ).isin(known)
     new = int(fresh_new.sum())
     revised = len(changes) - new
     rows = len(stored) + (len(changes) if keep else new)
@@ -997,6 +1053,7 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
             key_cols,
             sort_cols,
             date_cols=dates,
+            code_cols=codes,
             numeric_cols=numeric_cols,
             revisions=revisions,
             value_cols=value_cols,
