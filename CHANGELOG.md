@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-23
+
 ### Fixed
 
 - Updating a file no longer deletes rows whose text codes differ only in

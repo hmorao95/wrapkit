@@ -45,6 +45,6 @@ with :mod:`wrapkit.http`.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
-__version__ = "0.11.6"
+__version__ = "0.11.7"
 
 __all__ = ["__version__"]
