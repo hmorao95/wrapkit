@@ -205,11 +205,6 @@ real_time = incremental.as_of(stored, keys, "2025-03-31")
 revisions = incremental.revision_report(stored, keys)
 ```
 
-Keys are compared as text, with `110.0` read as `110`, since a numeric key
-changes its spelling with the column's dtype. If a source tells the codes `12`,
-`12.0` and `12.00` apart, pass those columns in `code_cols`, here and in the
-other functions that take `key_cols`; without it their rows overwrite each other.
-
 `as_of` returns each key's latest row as of a date (a date covers the whole
 day, in the time zone `tz`), and `revision_report` lists each revision with
 its previous value, the revised value and the change. Each update is also
