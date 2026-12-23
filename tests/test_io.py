@@ -160,6 +160,17 @@ def test_csv_warns_about_formula_text_and_keeps_it(
     assert caplog.records == []
 
 
+@pytest.mark.parametrize("dtype", ["str", "object"])
+@pytest.mark.parametrize("guard", [False, True])
+def test_csv_of_an_empty_table(tmp_path: Path, dtype: str, *, guard: bool) -> None:
+    """This function checks that a table with a text column and no rows is written, header only."""
+    empty = pd.DataFrame({"name": pd.Series([], dtype=dtype), "=v": []})
+    path = tmp_path / "empty.csv"
+    io.write_frame(empty, path, formula_guard=guard)
+    header = "name,'=v" if guard else "name,=v"
+    assert path.read_text(encoding="utf-8-sig").splitlines() == [header]
+
+
 def test_csv_formula_guard(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """This function checks that formula_guard prefixes ' to formula-like text and headers, and leaves the frame alone."""
     before = FORMULAS.copy()

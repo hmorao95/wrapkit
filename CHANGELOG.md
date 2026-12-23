@@ -41,6 +41,12 @@ All notable changes to this project are documented here. The format follows
 - JSON nested past Python's recursion limit no longer raises `RecursionError`
   in `client.error_text` (and so in `_check`), `statsuite.error_text` and
   `sdmx.parse_json`.
+- `io.write_frame` writes a CSV of a table with a text column and no rows
+  again. Since 0.11.4 it raised `TypeError: Cannot perform reduction 'any' with
+  string dtype` with pandas 3.
+- A client can be built while a test replaces `requests.Session` or
+  `httpx.AsyncClient` with a function that returns a stand-in. Since 0.11.3 it
+  raised `TypeError: isinstance() arg 2 must be a type`.
 
 ## [0.11.5] - 2026-12-20
 

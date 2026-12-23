@@ -548,6 +548,12 @@ def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 _GUARD_ATTRIBUTE = "_wrapkit_key_guard"
 
+# The session classes the guard knows, kept from import time: a test may later
+# replace requests.Session or httpx.AsyncClient with a function that builds a
+# stand-in, which isinstance() refuses.
+_SESSION = requests.Session
+_ASYNC_SESSION = httpx.AsyncClient
+
 # Whether the request being sent follows redirects. The guard's hooks see every
 # answer but not that option; without it they would refuse a redirect the
 # caller asked to be handed instead.
@@ -806,10 +812,10 @@ def _guard(session: object, logger: logging.Logger) -> _KeyGuard | None:
     guard = getattr(session, _GUARD_ATTRIBUTE, None)
     if isinstance(guard, _KeyGuard):
         return guard
-    if isinstance(session, requests.Session):
+    if isinstance(session, _SESSION):
         guard = _KeyGuard(logger)
         session.hooks["response"].append(guard.requests_hook)
-    elif isinstance(session, httpx.AsyncClient):
+    elif isinstance(session, _ASYNC_SESSION):
         guard = _KeyGuard(logger)
         hooks = session.event_hooks
         session.event_hooks = {

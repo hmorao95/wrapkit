@@ -5,6 +5,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import asyncio  # For running the async clients and recording their sleeps
 import contextlib  # For the attempt guards' context managers
 import dataclasses  # For copying give-up events and retry policies
+import functools  # For a stand-in session factory
 import gc  # For checking that a masked copy holds no original error
 import hashlib  # For the digests a provenance record holds
 import io  # For the raw bodies of the fake answers
@@ -4255,6 +4256,22 @@ def test_one_guard_per_session_and_none_for_a_test_double() -> None:
     first.session = later
     assert len(later.hooks["response"]) == 1
     assert wk._guard(object(), first.logger) is None
+
+
+def test_client_is_built_while_a_test_replaces_the_session_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This function checks that a function put in place of a session class does not stop the client."""
+    stand_in = _session(_resp(200, "[]"))
+    monkeypatch.setattr(requests, "Session", lambda: stand_in)
+    client = HeaderKey(api_key=KEY)
+    assert client.session is stand_in
+    assert client._send("GET", "x").text == "[]"
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", functools.partial(real))
+    twin = AsyncHeaderKey(api_key=KEY)
+    assert isinstance(vars(twin.session)["_wrapkit_key_guard"], wk._KeyGuard)
+    asyncio.run(twin.aclose())
 
 
 def test_snapshot_masks_a_secret_the_answer_quotes(
