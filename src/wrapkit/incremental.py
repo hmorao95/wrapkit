@@ -5,8 +5,9 @@ Each wrapper's ``new_observations`` and ``update_csv`` reduce to three steps:
 read what is already stored (:func:`read_existing`), pick the fresh rows that
 are new or revised (:func:`select_new`), and merge them in
 (:func:`upsert`). Keys are compared as text, so a CSV round-trip that changed
-their dtypes (``"01"`` read back as ``1``, a date read back as text) does not
-defeat the match, and two missing values count as equal.
+their dtypes (``110`` read back as ``"110.0"``, a date read back as text) does
+not defeat the match, and two missing values count as equal. Text codes are
+compared as they are spelled: ``"12"`` and ``"12.0"`` are two codes.
 
 By default a revised value replaces the stored one. For research that needs
 the data as it was known at the time (real-time or vintage datasets: GDP,
@@ -108,6 +109,7 @@ def key_strings(
     key_cols: Sequence[str],
     *,
     date_cols: Iterable[str] = ("date",),
+    text_cols: Iterable[str] = (),
 ) -> pd.DataFrame:
     """
     This function renders a frame's key columns as comparable strings.
@@ -120,26 +122,98 @@ def key_strings(
     otherwise read ``110`` in one run and ``110.0`` in the next (or in the
     stored CSV). Codes without a decimal point, such as ``"01"``, are kept.
 
+    In a classification whose codes have decimals, ``"12"`` and ``"12.0"`` are
+    two codes. Name such columns in ``text_cols``. The other functions of this
+    module find them by themselves: a key column is text when neither the
+    fresh nor the stored rows hold a number in it.
+
     Args:
         frame (pd.DataFrame): A fetched or stored frame.
         key_cols (Sequence[str]): The identifying columns.
         date_cols (Iterable[str]): Key columns holding dates.
+        text_cols (Iterable[str]): Key columns of text codes, kept exactly as
+            they are spelled.
 
     Returns:
         pd.DataFrame: The key columns as plain strings, same index as ``frame``.
     """
     dates = set(date_cols)
+    exact = dates.union(text_cols)
     columns: dict[str, pd.Series] = {}
     for col in key_cols:
         series = frame[col]
         if col in dates:
             series = _date_text(series)
         text = series.astype("string").fillna("")
-        if col not in dates:
+        if col not in exact:
             text = text.str.replace(_WHOLE_DECIMAL, r"\1", regex=True)
         columns[col] = text.astype(str)
     # Built in one go: adding many columns one by one fragments the frame.
     return pd.DataFrame(columns, index=frame.index)
+
+
+def _holds_numbers(series: pd.Series) -> bool:
+    """
+    This function tells whether a column holds a number, alone or among text.
+
+    Args:
+        series (pd.Series): A column.
+
+    Returns:
+        bool: False when every value is text or missing.
+    """
+    values = series.dropna()
+    if isinstance(values.dtype, pd.CategoricalDtype):
+        values = values.cat.remove_unused_categories().cat.categories.to_series()
+    return not values.empty and pd.api.types.infer_dtype(values) != "string"
+
+
+def _text_keys(key_cols: Iterable[str], *frames: pd.DataFrame) -> list[str]:
+    """
+    This function lists the key columns that hold text codes, to be compared as spelled.
+
+    A number read back from a CSV is text too, so all the frames compared
+    must be given: the column is one of numbers if any of them says so.
+
+    Args:
+        key_cols (Iterable[str]): The identifying columns.
+        *frames (pd.DataFrame): The frames whose keys are compared.
+
+    Returns:
+        list[str]: The columns in which no frame holds a number.
+    """
+    return [
+        col
+        for col in key_cols
+        if not any(col in frame and _holds_numbers(frame[col]) for frame in frames)
+    ]
+
+
+def _one_spelling(
+    combined: pd.DataFrame, key_cols: Sequence[str], dates: tuple[str, ...]
+) -> pd.DataFrame:
+    """
+    This function spells a number key one way where stored text and fresh numbers meet.
+
+    Kept vintages are later read from the CSV alone, where nothing says that
+    ``"110"`` and ``"110.0"`` were numbers.
+
+    Args:
+        combined (pd.DataFrame): Stored and added rows; changed in place.
+        key_cols (Sequence[str]): The identifying columns.
+        dates (tuple[str, ...]): Columns holding dates, left as they are.
+
+    Returns:
+        pd.DataFrame: ``combined``.
+    """
+    for col in key_cols:
+        values = combined[col]
+        if col in dates or not pd.api.types.is_object_dtype(values):
+            continue
+        if _holds_numbers(values):
+            text = key_strings(combined, [col], date_cols=())[col]
+            combined[col] = text.astype(object).where(values.notna(), None)
+    return combined
 
 
 def _date_text(series: pd.Series) -> pd.Series:
@@ -199,12 +273,17 @@ def select_new(
     dates = tuple(date_cols)
     prior_cols = [c for c in value_cols if c in existing.columns]
     renamed = {c: f"_prev_{c}" for c in prior_cols}
-    columns = dict(key_strings(fresh, key_cols, date_cols=dates).items())
+    text = _text_keys(key_cols, fresh, existing)
+    columns = dict(
+        key_strings(fresh, key_cols, date_cols=dates, text_cols=text).items()
+    )
     columns.update((col, fresh[col]) for col in prior_cols)
     # Built in one go: wide frames have hundreds of value columns, and adding
     # them one by one makes pandas warn about a fragmented frame.
     left = pd.DataFrame(columns, index=fresh.index)
-    stored = dict(key_strings(existing, key_cols, date_cols=dates).items())
+    stored = dict(
+        key_strings(existing, key_cols, date_cols=dates, text_cols=text).items()
+    )
     stored.update((renamed[col], existing[col]) for col in prior_cols)
     prior = pd.DataFrame(stored, index=existing.index).drop_duplicates(
         subset=key_cols, keep="last"
@@ -371,7 +450,8 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     order_cols = list(key_cols if sort_cols is None else sort_cols)
     if revisions == "replace":
         combined = pd.concat([existing, fresh], ignore_index=True)
-        keys = key_strings(combined, key_cols, date_cols=dates)
+        text = _text_keys(key_cols, existing, fresh)
+        keys = key_strings(combined, key_cols, date_cols=dates, text_cols=text)
         combined = combined[~keys.duplicated(keep="last").to_numpy()]
         return _sorted(combined, fresh, order_cols, dates, numeric_cols)
     _check_vintage_col(vintage_col, key_cols)
@@ -390,6 +470,7 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     added[vintage_col] = stamp
     added[vintage_col + _KIND_SUFFIX] = "backfilled" if stored.empty else "fetched"
     combined = pd.concat([stored, added], ignore_index=True)
+    combined = _one_spelling(combined, key_cols, dates)
     return _sorted(combined, fresh, [*order_cols, vintage_col], dates, numeric_cols)
 
 
@@ -451,19 +532,22 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     combined = pd.concat(
         [_with_vintage_cols(existing, vintage_col), imported], ignore_index=True
     )
-    keys = key_strings(combined, key_cols, date_cols=dates)
+    exact = _text_keys(key_cols, existing, vintages)
+    keys = key_strings(combined, key_cols, date_cols=dates, text_cols=exact)
     stamps = combined[vintage_col].astype("string").fillna("")
     combined = combined[~keys.assign(_v=stamps).duplicated(keep="last").to_numpy()]
     order = _vintage_times(combined[vintage_col]).sort_values(
         na_position="first", kind="stable"
     )
     ordered = combined.loc[order.index]
-    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates))
+    group = _group_labels(
+        key_strings(ordered, key_cols, date_cols=dates, text_cols=exact)
+    )
     compared = _compared_cols(ordered, key_cols, vintage_col, value_cols)
     text = key_strings(ordered, compared, date_cols=dates)
     previous = text.groupby(group).shift()
     repeated = (text == previous).all(axis=1) & previous.notna().all(axis=1)
-    kept = ordered[~repeated.to_numpy()]
+    kept = _one_spelling(ordered[~repeated.to_numpy()].copy(), key_cols, dates)
     return _sorted(kept, vintages, [*order_cols, vintage_col], dates, numeric_cols)
 
 
@@ -663,7 +747,8 @@ def _changed_rows(
     fresh = fresh.drop(
         columns=[vintage_col, vintage_col + _KIND_SUFFIX], errors="ignore"
     )
-    fresh_keys = key_strings(fresh, key_cols, date_cols=dates)
+    text = _text_keys(key_cols, fresh, stored)
+    fresh_keys = key_strings(fresh, key_cols, date_cols=dates, text_cols=text)
     fresh = fresh[~fresh_keys.duplicated(keep="last").to_numpy()]
     if stored.empty:
         return fresh.copy()
@@ -673,7 +758,7 @@ def _changed_rows(
             na_position="first", kind="stable"
         )
         ordered = stored.loc[order.index]
-    latest_keys = key_strings(ordered, key_cols, date_cols=dates)
+    latest_keys = key_strings(ordered, key_cols, date_cols=dates, text_cols=text)
     latest = ordered[~latest_keys.duplicated(keep="last").to_numpy()]
     compared_values = _compared_cols(fresh, key_cols, vintage_col, value_cols)
     compared = [*key_cols, *compared_values]
@@ -685,10 +770,10 @@ def _changed_rows(
             {c: pd.Series(pd.NA, index=latest.index, dtype="string") for c in missing}
         )
         latest = pd.concat([latest, blank], axis=1)
-    # Values are compared as text, like keys: 110 and 110.0, or a date and
-    # its ISO text after a CSV round trip, are the same value.
-    now = key_strings(fresh, compared, date_cols=dates)
-    then = key_strings(latest, compared, date_cols=dates)
+    # Values are compared as text: 110 and 110.0, or a date and its ISO text
+    # after a CSV round trip, are the same value.
+    now = key_strings(fresh, compared, date_cols=dates, text_cols=text)
+    then = key_strings(latest, compared, date_cols=dates, text_cols=text)
     then = then.rename(columns={c: f"_then_{c}" for c in compared_values})
     merged = now.reset_index().merge(
         then, on=list(key_cols), how="left", indicator=True
@@ -731,7 +816,8 @@ def _sorted(
                 # as UTC, then put it back into the fresh column's zone.
                 stamps = pd.to_datetime(combined[col], format="ISO8601", utc=True)
                 combined[col] = stamps.dt.tz_convert(zone)
-    sort_keys = key_strings(combined, order_cols, date_cols=dates)
+    text = _text_keys(order_cols, combined)
+    sort_keys = key_strings(combined, order_cols, date_cols=dates, text_cols=text)
     for col in set(numeric_cols).intersection(order_cols):
         sort_keys[col] = pd.to_numeric(combined[col], errors="coerce")
     order = sort_keys.sort_values(list(order_cols), kind="stable").index
@@ -782,7 +868,8 @@ def as_of(
         known = frame[_known_by(times, when, tz).to_numpy()]
         times = times[known.index]
     order = times.sort_values(na_position="first", kind="stable").index
-    keys = key_strings(known.loc[order], key_cols, date_cols=date_cols)
+    text = _text_keys(key_cols, frame)
+    keys = key_strings(known.loc[order], key_cols, date_cols=date_cols, text_cols=text)
     latest = keys.index[~keys.duplicated(keep="last").to_numpy()]
     return known.loc[known.index.isin(latest)].reset_index(drop=True)
 
@@ -817,7 +904,10 @@ def revision_report(
     times = _vintage_times(frame[vintage_col])
     order = times.sort_values(na_position="first", kind="stable").index
     ordered = frame.loc[order]
-    group = _group_labels(key_strings(ordered, key_cols, date_cols=dates)).to_numpy()
+    exact = _text_keys(key_cols, frame)
+    group = _group_labels(
+        key_strings(ordered, key_cols, date_cols=dates, text_cols=exact)
+    ).to_numpy()
     text = key_strings(ordered, [value_col], date_cols=dates)[value_col]
     previous_text = text.groupby(group).shift()
     revised = previous_text.notna() & (text != previous_text)
@@ -828,7 +918,9 @@ def revision_report(
     before = pd.to_numeric(report["previous"], errors="coerce")
     after = pd.to_numeric(report["revised"], errors="coerce")
     report["change"] = after - before
-    sort = key_strings(report, [*key_cols, vintage_col], date_cols=dates)
+    sort = key_strings(
+        report, [*key_cols, vintage_col], date_cols=dates, text_cols=exact
+    )
     return report.loc[
         sort.sort_values(list(sort.columns), kind="stable").index
     ].reset_index(drop=True)
@@ -982,10 +1074,13 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
             columns=list(dict.fromkeys([*fresh.columns, *stored.columns]))
         )
     changes = _changed_rows(stored, fresh, key_cols, dates, vintage_col, value_cols)
-    known = set(_group_labels(key_strings(stored, key_cols, date_cols=dates)))
-    fresh_new = ~_group_labels(key_strings(changes, key_cols, date_cols=dates)).isin(
-        known
+    text = _text_keys(key_cols, stored, fresh)
+    known = set(
+        _group_labels(key_strings(stored, key_cols, date_cols=dates, text_cols=text))
     )
+    fresh_new = ~_group_labels(
+        key_strings(changes, key_cols, date_cols=dates, text_cols=text)
+    ).isin(known)
     new = int(fresh_new.sum())
     revised = len(changes) - new
     rows = len(stored) + (len(changes) if keep else new)

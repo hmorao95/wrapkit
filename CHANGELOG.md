@@ -6,6 +6,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Updating a file no longer deletes rows whose text codes differ only in
+  trailing zeros. Some classifications use such codes for their levels (`12`,
+  `12.0` and `12.00` in Statistics Norway's industry tables), but
+  `update_frame`, `upsert` and `select_new` took them for one key and kept the
+  last row only. So did `as_of`, `revision_report` and `import_vintages`. A key
+  column that holds only text, in the fresh and in the stored rows, is now
+  compared exactly as it is spelled. One that holds numbers still matches `110`
+  with `110.0`. **Files already written may lack rows:** if a key column has
+  such codes, delete the file and fetch it again.
+- A key fetched as the number `110.0` in one run and as the text `"110"` in the
+  next no longer matches: the stored row stays next to the new one. A column
+  read as integers in one run and as decimals in the next matches as before.
+  A wrapper that turns number keys into text before calling `update_frame`
+  should name them in `number_cols`, so that a file written with `110.0` still
+  matches.
+- With `revisions="keep"`, a number key is written with one spelling (`110`)
+  when the stored rows and the fresh ones spell it differently, so `as_of`
+  finds one key when the CSV is read back as text.
+
+### Added
+
+- `key_strings(..., text_cols=[...])` keeps the named columns as they are
+  spelled. Without it, the function writes `"12.0"` as `"12"`, as before.
+
 ## [0.11.6] - 2026-12-23
 
 ### Security

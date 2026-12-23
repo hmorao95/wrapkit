@@ -78,6 +78,131 @@ def test_int_and_float_keys_match_across_runs(tmp_path: Path) -> None:
     assert sorted(merged["v"].tolist()) == [2.0, 5.0]
 
 
+def test_key_strings_keeps_text_columns_as_spelled() -> None:
+    """This function checks that ``text_cols`` keep ``12``, ``12.0`` and ``12.00`` apart."""
+    frame = pd.DataFrame({"k": ["12", "12.0", "12.00", None], "n": [1.0, 2.0, 3.0, 4]})
+    out = incremental.key_strings(frame, ["k", "n"], text_cols=["k"])
+    assert out["k"].tolist() == ["12", "12.0", "12.00", ""]
+    assert out["n"].tolist() == ["1", "2", "3", "4"]
+
+
+_LEVELS = ("12", "12.0", "12.00", "12.000", "13")
+
+
+def _industries(values: list[float], codes: tuple[str, ...] = _LEVELS) -> pd.DataFrame:
+    """
+    This function returns one value per industry code of a classification with decimal levels.
+
+    Args:
+        values (list[float]): One value per code, for 2024-01-01.
+        codes (tuple[str, ...]): The codes.
+
+    Returns:
+        pd.DataFrame: ``date``, ``code``, ``value``.
+    """
+    return pd.DataFrame({"date": "2024-01-01", "code": codes, "value": values})
+
+
+@pytest.mark.parametrize("dtype", ["object", "string", "category"])
+def test_update_frame_keeps_codes_that_differ_in_trailing_zeros(
+    tmp_path: Path, dtype: str
+) -> None:
+    """This function checks that no level of a classification replaces another, on the first run or later."""
+    path = tmp_path / "s.csv"
+    keys = ["code", "date"]
+    first = _industries([1.0, 2.0, 3.0, 4.0, 5.0]).astype({"code": dtype})
+    created = incremental.update_frame(path, first, keys, number_cols=["value"])
+    assert (created.new, created.rows) == (5, 5)
+    again = incremental.update_frame(path, first, keys, number_cols=["value"])
+    assert not again.written
+
+    # One level alone is revised, and one the file lacks is added.
+    later = _industries([9.0, 6.0], ("12.0", "13.0")).astype({"code": dtype})
+    result = incremental.update_frame(path, later, keys, number_cols=["value"])
+    assert (result.new, result.revised, result.rows) == (1, 1, 6)
+    stored = pd.read_csv(path, dtype={"code": str})
+    assert dict(zip(stored["code"], stored["value"], strict=True)) == {
+        "12": 1.0,
+        "12.0": 9.0,
+        "12.00": 3.0,
+        "12.000": 4.0,
+        "13": 5.0,
+        "13.0": 6.0,
+    }
+
+
+def test_select_new_and_upsert_keep_text_codes_apart() -> None:
+    """This function checks that a new code is not taken for a stored one with fewer zeros."""
+    stored = _industries([1.0], ("12",))
+    fresh = _industries([1.0, 2.0], ("12", "12.0"))
+    new = incremental.select_new(fresh, stored, ["code", "date"], ["value"])
+    assert new["code"].tolist() == ["12.0"]
+    merged = incremental.upsert(stored, new, ["code", "date"])
+    assert merged["code"].tolist() == ["12", "12.0"]
+
+
+def test_vintages_keep_text_codes_apart() -> None:
+    """This function checks that kept and published vintages, ``as_of`` and the report hold every code."""
+    keys = ["code", "date"]
+    codes = ("12", "12.0")
+    kept = incremental.upsert(
+        _industries([], ()),
+        _industries([1.0, 2.0], codes),
+        keys,
+        revisions="keep",
+        vintage="2024-04-30",
+    )
+    kept = incremental.upsert(
+        kept,
+        _industries([1.0, 2.5], codes),
+        keys,
+        revisions="keep",
+        vintage="2024-05-31",
+    )
+    assert kept["value"].tolist() == [1.0, 2.0, 2.5]
+    assert incremental.as_of(kept, keys)["value"].tolist() == [1.0, 2.5]
+    report = incremental.revision_report(kept, keys)
+    assert report[["code", "previous", "revised"]].to_numpy().tolist() == [
+        ["12.0", 2.0, 2.5]
+    ]
+    published = _industries([0.5, 0.6], codes).assign(vintage="2024-03-31")
+    merged = incremental.import_vintages(kept, published, keys)
+    assert merged["value"].tolist() == [0.5, 1.0, 0.6, 2.0, 2.5]
+
+
+def test_mixed_number_and_text_keys_match_across_runs(tmp_path: Path) -> None:
+    """This function checks that numbers among text still match their stored spelling."""
+    path = tmp_path / "s.csv"
+    pd.DataFrame({"k": [110.0, np.nan], "v": [1.0, 2.0]}).to_csv(path, index=False)
+    fresh = pd.DataFrame({"k": [110, "A"], "v": [5.0, 6.0]})
+    result = incremental.update_frame(path, fresh, ["k"], number_cols=["v"])
+    assert (result.new, result.revised, result.rows) == (1, 1, 3)
+
+
+def test_kept_vintages_spell_a_number_key_one_way(tmp_path: Path) -> None:
+    """This function checks that ``as_of`` on the stored text finds one key when its dtype flipped between runs."""
+    path = tmp_path / "s.csv"
+    runs = [
+        (pd.DataFrame({"k": [110.0, np.nan], "v": [1.0, 2.0]}), "2024-04-30"),
+        (pd.DataFrame({"k": [110], "v": [5.0]}), "2024-05-31"),
+    ]
+    for fresh, vintage in runs:
+        incremental.update_frame(
+            path,
+            fresh,
+            ["k"],
+            number_cols=["v"],
+            revisions="keep",
+            vintage=vintage,
+            log=False,
+        )
+    stored = incremental.read_existing(path, runs[0][0], ["v"])
+    assert stored["k"].isna().sum() == 1
+    assert stored["k"].dropna().tolist() == ["110", "110"]
+    latest = incremental.as_of(stored, ["k"])
+    assert sorted(latest["v"].tolist()) == [2.0, 5.0]
+
+
 def test_select_new_without_history_returns_all() -> None:
     """This function checks that every row is new when nothing is stored."""
     fresh = _fresh()
