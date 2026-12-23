@@ -101,10 +101,12 @@ limit.
 ### Keys, retries and caching
 
 An API key comes from an argument or an environment variable and is masked
-in log lines, in `repr` and in error messages. A key sent in a header stays on
-the host it was sent to: when a redirect leaves that host (or drops `https`
-for `http`), the header is not sent on, and a next-page link that an OData or
-CKAN service points at another host is refused. Rate-limit (429), server (5xx)
+in log lines, in `repr` and in error messages. A key sent in a header goes only
+to the API's own host: a full URL on another host is requested without it, and
+when a redirect leaves the host (or drops `https` for `http`), the header is
+not sent on. A redirect that would repeat a request body holding the key on
+another host is an error, and a next-page link that an OData or CKAN service
+points at another host is refused. Rate-limit (429), server (5xx)
 and network errors are retried with a growing backoff, honouring
 `Retry-After`. Answers are cached on disk only when you pass a `cache_dir`.
 

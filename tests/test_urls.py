@@ -3,10 +3,12 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import pytest  # For parametrize
+from urllib3.util import parse_url  # For the host requests connects to
 
 from wrapkit._urls import (  # ruff: ignore[import-private-name] - tests the private module itself
     leaves_origin,  # For the origin rule
     same_origin_link,  # For the next-link rule
+    without_user_info,  # For cleaning recorded URLs
 )
 
 
@@ -22,6 +24,10 @@ from wrapkit._urls import (  # ruff: ignore[import-private-name] - tests the pri
         ("http://api.example.org:8080/a", "https://api.example.org/b", True),
         ("http://api.example.org/a", "http://api.example.org:bad/b", True),
         ("ftp://files.example.org/a", "ftp://files.example.org/b", False),
+        ("https://api.example.org/a", "https://evil.test\\@api.example.org/b", True),
+        ("https://api.example.org/a", "https://api.example.org\t/b", True),
+        ("https://api.example.org/a", "https://api.example.org/b\\c d", False),
+        ("https://me:pw@api.example.org/a", "https://api.example.org/b", False),
     ],
 )
 def test_leaves_origin(old: str, new: str, *, leaves: bool) -> None:
@@ -47,3 +53,61 @@ def test_same_origin_link() -> None:
     assert (
         same_origin_link("https://evil.example/x", "things") == "https://evil.example/x"
     )
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://evil.test\\@api.example.org/n",
+        "https://evil.test\\.api.example.org@api.example.org/n",
+        "https://user:pass@api.example.org/n",
+        "https://user@api.example.org/n",
+        "https://api.example.org/n\x00",
+    ],
+)
+def test_same_origin_link_refuses_a_disguised_link(link: str) -> None:
+    """
+    This function checks that a link whose host parsers may read differently is refused.
+
+    Args:
+        link (str): The link a server sent.
+    """
+    assert same_origin_link(link, "https://api.example.org/v1") is None
+
+
+def test_the_disguised_host_is_the_one_connected_to() -> None:
+    """This function checks the reason for the backslash rule: urllib3 connects to the first host."""
+    assert parse_url("https://evil.test\\@api.example.org/n").host == "evil.test"
+
+
+def test_same_origin_link_keeps_the_requests_own_user_info() -> None:
+    """This function checks that a link repeating the request's user info is followed, and only that one."""
+    ref = "https://user:pass@api.example.org/v1"
+    assert same_origin_link("https://user:pass@api.example.org/n", ref) == (
+        "https://user:pass@api.example.org/n"
+    )
+    assert same_origin_link("https://api.example.org/n?a=x@y", ref) == (
+        "https://api.example.org/n?a=x@y"
+    )
+    assert same_origin_link("https://other:pass@api.example.org/n", ref) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://user:p@ss@x.org:8443/a?b=c@d", "https://x.org:8443/a?b=c@d"),
+        ("https://user@x.org", "https://x.org"),
+        ("https://x.org/a@b?c=d@e#f@g", "https://x.org/a@b?c=d@e#f@g"),
+        ("a/path@b", "a/path@b"),
+        ("", ""),
+    ],
+)
+def test_without_user_info(url: str, expected: str) -> None:
+    """
+    This function checks that only the user info of a URL is removed.
+
+    Args:
+        url (str): The URL.
+        expected (str): The URL without it.
+    """
+    assert without_user_info(url) == expected

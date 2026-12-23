@@ -131,6 +131,7 @@ def test_hidden_params_are_stripped_from_params_and_url() -> None:
         ("https://x.org/p?keyed=1&a", "https://x.org/p?keyed=1&a"),
         ("https://x.org/p", "https://x.org/p"),
         ("https://x.org/p#key=1", "https://x.org/p#key=1"),
+        ("https://me:pass@x.org/p?key=1&a=b@c", "https://x.org/p?a=b@c"),
     ],
 )
 def test_hidden_url_cases(url: str, expected: str) -> None:

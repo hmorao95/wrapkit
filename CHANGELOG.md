@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The key header goes only to the origin of `base_url`. Before, a full URL on
+  another host given to `_send` got the key too. The request is still sent,
+  without the key, and an INFO line says so. A client without a `base_url`
+  sends the key to every URL, as before. A wrapper that sends its key to
+  several hosts under one `base_url` must override `_key_header_for`, which
+  decides alone when overridden; `super()._key_header_for(path_or_url)` keeps
+  the check.
+- A redirect that repeats the request's body on another origin (307 and 308;
+  with `httpx`, also the 301 of a PUT, PATCH or DELETE) is refused with a
+  `requests.RequestException` or `httpx.RequestError` when the body holds a
+  registered secret or a field named in `key_params`. Before, a key sent in a
+  POST body followed the redirect.
+- A next-page link such as `https://other.host\@api.example.org/` is refused
+  by `odata.parse_page` and the CKAN DataStore parser: Python reads its host as
+  `api.example.org`, but `requests` connects to `other.host`. So are links with
+  control characters or with a user name or password the request did not have.
+- Secrets are also masked where they are percent-encoded or JSON-escaped
+  (`\/`, `\u002f`), in log lines, errors, provenance records and snapshots.
+  Before, a key holding `/`, `+` or `=` could show in those forms.
+- A `user:password@` in `base_url` is left out of provenance records, cached
+  answers and snapshots, and the password is masked in log lines and errors.
+- Releases are built with the hatchling version in `uv.lock`, not the newest
+  one, and the docs with Python 3.13, whose Sphinx accepts the docutils release
+  that fixes GHSA-c3cf-rq9c-2hg9 and GHSA-v94f-35v7-v735.
+- `SECURITY.md` says how to report a vulnerability in private.
+
+### Fixed
+
+- `frames.snake(name, acronyms=True)` takes time proportional to the length of
+  the name; 20,000 capital letters took 10 seconds. The names are the same.
+- JSON nested past Python's recursion limit no longer raises `RecursionError`
+  in `client.error_text` (and so in `_check`), `statsuite.error_text` and
+  `sdmx.parse_json`.
+
 ## [0.11.5] - 2026-12-20
 
 ### Security

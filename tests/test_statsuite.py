@@ -456,3 +456,9 @@ def test_current_constraint_reads_with_sdmx() -> None:
     found = statsuite.current_constraint_json(sdmx.parse_json(text), now=_NOW)
     assert found is not None
     assert sdmx.availability_json(found).observations == 7
+
+
+def test_error_text_of_too_deep_json_is_the_text() -> None:
+    """This function checks that JSON nested past the recursion limit is shown as text, not raised."""
+    body = '{"a":' * 200_000
+    assert statsuite.error_text(body) == body[:300]

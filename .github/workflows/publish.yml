@@ -36,8 +36,13 @@ jobs:
           echo "pyproject=$pyproject module=$module tag=$tag"
           test "$pyproject" = "$module" && test "$pyproject" = "$tag"
 
+      # The `build` group holds the build backend; uv.lock fixes its version and
+      # hashes. --no-build-isolation builds with it instead of the newest release.
+      - name: Install the locked build tools
+        run: uv sync --locked --only-group build
+
       - name: Build
-        run: uv build
+        run: uv build --no-build-isolation
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

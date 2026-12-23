@@ -52,6 +52,8 @@ from typing import (
 )  # For type hints and casts
 from urllib.parse import unquote_plus  # For decoding query parameter names
 
+from wrapkit._urls import without_user_info  # For leaving a password out of a URL
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable  # For parameter type hints
 
@@ -221,14 +223,16 @@ def retrieval(  # ruff: ignore[too-many-parameters] - mirrors one request and it
 
     The secret parameters named in ``hidden`` (an API key, say) are left out of
     ``params``, of the query string of ``url`` and of a mapping ``body`` before
-    it is hashed, so the record can be published. ``mask``, a client's secret
+    it is hashed, and so is a ``user:password@`` in ``url``, so the record can
+    be published. ``mask``, a client's secret
     masker, is applied to the URL and every parameter value as a second line of
     defence, for secrets that sit in a path or in a parameter with another name.
 
     Args:
         method (str): The HTTP method; stored in upper case.
         url (str): The request URL. Only the query parameters named in
-            ``hidden`` are removed from it; the rest is kept as it is.
+            ``hidden`` and any user info are removed from it; the rest is
+            kept as it is.
         params (Iterable[tuple[str, Any]] | None): The query parameters as
             (name, value) pairs; values are stored as ``str(value)``.
         status (int): The HTTP status code.
@@ -258,7 +262,7 @@ def retrieval(  # ruff: ignore[too-many-parameters] - mirrors one request and it
     when = (
         utc_now() if retrieved_at is None else _check_time(retrieved_at, "retrieved_at")
     )
-    clean_url = _strip_query(url, skip)
+    clean_url = _strip_query(without_user_info(url), skip)
     pairs = [
         (str(name), str(value)) for name, value in params or () if str(name) not in skip
     ]

@@ -3949,6 +3949,300 @@ def test_async_key_header_stays_on_the_origin_of_a_redirect(
         other.close()
 
 
+def test_key_header_goes_only_to_the_base_url_origin(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a full URL on another host, port or on plain http is requested without the key."""
+    urls = [
+        "https://api.example.org/other/path",
+        "https://files.example.org/data.zip",
+        "https://api.example.org:8443/x",
+        "http://api.example.org/x",
+        "https://evil.test\\@api.example.org/x",
+    ]
+    session = _session(*(_resp() for _ in urls))
+    client = HeaderKey(session=session, api_key=KEY)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for url in urls:
+            client._send("GET", url)
+    sent = ["X-ClientId" in call[2]["headers"] for call in session.calls]
+    assert sent == [True, False, False, False, False]
+    assert "Not sending X-ClientId to files.example.org: it is not" in caplog.text
+    caplog.clear()
+    keyless = HeaderKey(session=_session(_resp()))
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        keyless._send("GET", urls[1])
+    assert "Not sending" not in caplog.text
+
+
+def test_key_header_without_a_base_url_goes_to_every_url() -> None:
+    """This function checks that a client with no base URL (an API on several hosts) sends its key to each."""
+
+    class Hosts(HeaderKey):
+        """This class names its hosts in full URLs."""
+
+        default_base_url = ""
+
+    session = _session(_resp(), _resp())
+    client = Hosts(session=session, api_key=KEY)
+    client._send("GET", "https://a.example.org/x")
+    client._send("GET", "https://b.example.org/x")
+    assert [c[2]["headers"]["X-ClientId"] for c in session.calls] == [KEY, KEY]
+
+
+def test_key_header_override_names_other_hosts() -> None:
+    """This function checks that an override may send the key to a host of its choice and keep the check otherwise."""
+
+    class Files(HeaderKey):
+        """This class also sends its key to a file host."""
+
+        @override
+        def _key_header_for(self, path_or_url: str) -> str | None:
+            """
+            This method adds the file host to the base URL's origin.
+
+            Args:
+                path_or_url (str): The request's path or URL.
+
+            Returns:
+                str | None: The key header, or ``None``.
+            """
+            if path_or_url.startswith("https://files.example.org/"):
+                return self.key_header
+            return super()._key_header_for(path_or_url)
+
+    session = _session(_resp(), _resp())
+    client = Files(session=session, api_key=KEY)
+    client._send("GET", "https://files.example.org/a")
+    client._send("GET", "https://elsewhere.example/a")
+    assert ["X-ClientId" in c[2]["headers"] for c in session.calls] == [True, False]
+
+
+def test_async_key_header_goes_only_to_the_base_url_origin() -> None:
+    """This function checks the async twin: no key on another host."""
+    session, seen = _transport(httpx.Response(200), httpx.Response(200))
+    client = AsyncHeaderKey(session=session, api_key=KEY)
+    asyncio.run(client._send("GET", "x"))
+    asyncio.run(client._send("GET", "https://files.example.org/x"))
+    assert ["X-ClientId" in request.headers for request in seen] == [True, False]
+
+
+class BodyKey(Keyless):
+    """This class sends its key in the request's body."""
+
+    key_params = ("regkey",)
+
+
+class AsyncBodyKey(wk.AsyncBaseClient):
+    """This class is the async twin of :class:`BodyKey`."""
+
+    default_base_url = "https://api.example.org/v1"
+    logger = package_logger(LOGGER)
+    error_class = ExampleError
+    key_params = ("regkey",)
+
+
+def _body_redirect(
+    origin: ScriptedServer, other: ScriptedServer, status: int = 307
+) -> None:
+    """
+    This function scripts ``origin`` to redirect within itself, then to ``other``, repeating the body.
+
+    Args:
+        origin (ScriptedServer): The server the client is pointed at.
+        other (ScriptedServer): The server on another origin.
+        status (int): The status of both redirects.
+    """
+    port = other.url.rsplit(":", 1)[1]
+    origin.reply(status, headers={"Location": "/v1/moved"})
+    origin.reply(status, headers={"Location": f"http://localhost:{port}/elsewhere"})
+    other.reply(200, "ok")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"json": {"regkey": KEY, "series": ["A"]}},
+        {"data": {"regkey": KEY}},
+        {"json": {"note": f"Bearer {KEY}"}},
+        {"json": {"regkey": "short"}},
+        {"data": f"note={KEY}".encode()},
+    ],
+)
+@pytest.mark.parametrize("status", [307, 308])
+def test_body_with_the_key_is_not_redirected_elsewhere(
+    wrapkit_http_server: ScriptedServer,
+    wrapkit_sleeps: list[float],
+    body: dict[str, Any],
+    status: int,
+) -> None:
+    """This function checks that a redirect repeating a body that holds the key stops at the origin, unretried."""
+    other = ScriptedServer()
+    try:
+        _body_redirect(wrapkit_http_server, other, status)
+        client = BodyKey(api_key=KEY, base_url=wrapkit_http_server.url + "/v1")
+        with pytest.raises(
+            requests.RequestException, match="request's body holds the key"
+        ) as caught:
+            client._send("POST", "start", **body)
+        assert f"The {status} redirect from 127.0.0.1:" in str(caught.value)
+        assert KEY not in str(caught.value)
+        assert len(wrapkit_http_server.requests) == 2  # the first hop is followed
+        assert other.requests == []
+        assert wrapkit_sleeps == []
+    finally:
+        other.close()
+
+
+def test_body_without_the_key_is_redirected(
+    wrapkit_http_server: ScriptedServer,
+) -> None:
+    """This function checks that other bodies follow a 307, and that a 302 (which drops the body) is followed."""
+    other = ScriptedServer()
+    try:
+        client = BodyKey(api_key=KEY, base_url=wrapkit_http_server.url + "/v1")
+        _body_redirect(wrapkit_http_server, other)
+        assert client._send("POST", "start", json={"series": "A"}).text == "ok"
+        assert json.loads(other.requests[0].body) == {"series": "A"}
+        _body_redirect(wrapkit_http_server, other)
+        stream = io.BytesIO(b"a file is not read")
+        assert client._send("POST", "start", data=stream).text == "ok"
+        _body_redirect(wrapkit_http_server, other, 302)
+        assert client._send("POST", "start", json={"regkey": KEY}).text == "ok"
+        assert other.requests[-1].method == "GET"
+        assert other.requests[-1].body == b""
+    finally:
+        other.close()
+
+
+def test_redirect_the_caller_asked_for_is_returned(
+    wrapkit_http_server: ScriptedServer,
+) -> None:
+    """This function checks that allow_redirects=False hands back the redirect of a body with the key."""
+    location = {"Location": "http://elsewhere.example/x"}
+    wrapkit_http_server.reply(307, headers=location)
+    client = BodyKey(api_key=KEY, base_url=wrapkit_http_server.url)
+    resp = client._send("POST", "x", json={"regkey": KEY}, allow_redirects=False)
+    assert resp.status_code == 307
+
+    async def _run() -> list[int]:
+        """
+        This function sends without following, by the request's option and by the session's default.
+
+        Returns:
+            list[int]: The two statuses.
+        """
+        async with httpx.AsyncClient() as session:
+            twin = AsyncBodyKey(
+                api_key=KEY, base_url=wrapkit_http_server.url, session=session
+            )
+            by_default = await twin._send("POST", "x", json={"regkey": KEY})
+            asked = await twin._send(
+                "POST", "x", json={"regkey": KEY}, allow_redirects=False
+            )
+            return [by_default.status_code, asked.status_code]
+
+    assert asyncio.run(_run()) == [307, 307]
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "refused"),
+    [
+        ("POST", 307, True),
+        ("POST", 308, True),
+        ("PUT", 301, True),  # httpx repeats this body, unlike requests
+        ("POST", 301, False),
+        ("PUT", 302, False),
+    ],
+)
+def test_async_body_with_the_key_is_not_redirected_elsewhere(
+    wrapkit_http_server: ScriptedServer,
+    method: str,
+    status: int,
+    *,
+    refused: bool,
+) -> None:
+    """This function checks the async twin, over two hops, and that no redirect it follows carries the key."""
+    other = ScriptedServer()
+
+    async def _run() -> str:
+        """
+        This function sends one request with the key in its body.
+
+        Returns:
+            str: The final body.
+        """
+        base = wrapkit_http_server.url + "/v1"
+        async with AsyncBodyKey(api_key=KEY, base_url=base) as client:
+            return (await client._send(method, "start", json={"regkey": KEY})).text
+
+    try:
+        _body_redirect(wrapkit_http_server, other, status)
+        if refused:
+            with pytest.raises(httpx.RequestError, match="body holds the key"):
+                asyncio.run(_run())
+            assert len(wrapkit_http_server.requests) == 2
+            assert other.requests == []
+        else:
+            assert asyncio.run(_run()) == "ok"
+            assert KEY.encode() not in other.requests[0].body
+    finally:
+        other.close()
+
+
+def test_password_in_the_base_url_is_not_recorded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that user info stays out of records, cache entries and snapshots, and is masked in logs."""
+    base = "https://someone:pass%2Fword1@api.example.org/v1"
+    answer = _resp(200, "[]")
+    answer.url = base + "/x"
+    client = Keyless(
+        session=_session(answer),
+        base_url=base,
+        cache_dir=tmp_path / "cache",
+        snapshot=Snapshot(tmp_path / "snap", "record"),
+    )
+    client._send("GET", "x", cache=True)
+    assert client.recorder is not None
+    (item,) = client.recorder.retrievals()
+    assert item.url == "https://api.example.org/v1/x"
+    stored = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+    assert b"api.example.org/v1/x" in stored
+    assert b"someone" not in stored
+    assert b"word1" not in stored
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        client.logger.warning("GET %s/x with pass/word1", base)
+    assert "word1" not in caplog.text
+
+
+def test_encoded_key_is_masked_in_errors_and_snapshots(tmp_path: Path) -> None:
+    """This function checks that a key with a slash is masked where the server percent-encodes or escapes it."""
+    key = "ab/cd+ef==123"
+    quoted = quote(key, safe="")
+    escaped = key.replace("/", "\\/")
+    body = f'{{"message": "no path /{quoted}/x", "key": "{escaped}"}}'
+    client = Example(
+        session=_session(_resp(403, body)),
+        api_key=key,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    with pytest.raises(ExampleError) as caught:
+        client._send("GET", "x")
+    assert str(caught.value) == "HTTP 403 for x: no path /***/x"
+    stored = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+    assert b"no path /***/x" in stored
+    assert quoted.encode() not in stored
+    assert escaped.encode() not in stored
+
+
+def test_too_deep_error_answer_is_the_clients_error() -> None:
+    """This function checks that an error answer nested past the recursion limit raises error_class."""
+    client = Example(session=_session(_resp(400, "[" * 200_000)))
+    with pytest.raises(ExampleError, match=r"HTTP 400 for x: \[\[\["):
+        client._send("GET", "x")
+
+
 def test_one_guard_per_session_and_none_for_a_test_double() -> None:
     """This function checks that clients sharing a session share one guard, and that a stand-in session gets none."""
     shared = requests.Session()

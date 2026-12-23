@@ -3,6 +3,7 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import builtins  # For patching __import__ to hide polars
+import time  # For bounding the run time of snake
 from typing import Any  # For type hints
 
 import pandas as pd  # For the input frames and the expected timestamps
@@ -39,6 +40,13 @@ def test_snake_acronyms(raw: str, default: str, with_acronyms: str) -> None:
     """This function checks that acronyms stay glued by default and that ``acronyms=True`` splits them off."""
     assert frames.snake(raw) == default
     assert frames.snake(raw, acronyms=True) == with_acronyms
+
+
+def test_snake_acronyms_takes_linear_time() -> None:
+    """This function checks that a long run of capitals does not take minutes (it was quadratic)."""
+    start = time.perf_counter()
+    assert frames.snake("A" * 200_000, acronyms=True) == "a" * 200_000
+    assert time.perf_counter() - start < 30
 
 
 def test_empty_tidy_dtypes() -> None:

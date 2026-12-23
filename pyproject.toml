@@ -62,6 +62,9 @@ typing = [
     "types-requests>=2.32",
     "types-pyyaml>=6.0",
 ]
+build = [
+    "hatchling>=1.27",
+]
 docs = [
     "sphinx>=7.3",
     "pydata-sphinx-theme>=0.15",
@@ -70,6 +73,11 @@ docs = [
 
 [tool.uv]
 default-groups = ["dev", "typing"]
+
+[tool.uv.dependency-groups]
+# Sphinx for older Pythons holds docutils below 0.23.1, which has known
+# vulnerabilities (GHSA-c3cf-rq9c-2hg9, GHSA-v94f-35v7-v735).
+docs = { requires-python = ">=3.13" }
 
 [build-system]
 requires = ["hatchling"]

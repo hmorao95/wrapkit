@@ -831,7 +831,10 @@ def parse_json(
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     try:
         message = json.loads(text)
-    except ValueError as exc:
+    except (
+        ValueError,
+        RecursionError,
+    ) as exc:  # RecursionError: JSON nested too deeply to parse
         msg = f"Unexpected answer from {source} (not JSON): {text[:200]!r}"
         raise error(msg) from exc
     if not isinstance(message, dict):

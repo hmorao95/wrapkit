@@ -50,11 +50,12 @@ uv run pytest            # coverage >= 95%
 The Docs workflow builds the site with warnings as errors:
 
 ```bash
-uv sync --group docs
-uv run sphinx-build -W --keep-going -b html docs docs/_build/html
+uv run --isolated --python 3.13 --group docs sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
-It publishes to GitHub Pages on pushes to `main`.
+It publishes to GitHub Pages on pushes to `main`. The `docs` group needs
+Python 3.13 (`[tool.uv.dependency-groups]`), because Sphinx for 3.12 holds
+docutils at a version with known vulnerabilities.
 
 Do not weaken the gate to make it pass.
 
@@ -123,7 +124,8 @@ those.
   pin, one PR each.
 - Publishing: a published GitHub release triggers
   `.github/workflows/publish.yml`: a `build` job checks that the tag,
-  `pyproject.toml` and `__version__` agree and runs `uv build`, and a `pypi`
+  `pyproject.toml` and `__version__` agree and builds with the locked `build`
+  group (`uv build --no-build-isolation`), and a `pypi`
   job (environment `pypi`, the only one with `id-token: write`) uploads the
   built files with `uv publish` via PyPI Trusted Publishing, no token. Keep
   the build out of the job that can mint the upload token. The `pypi`
