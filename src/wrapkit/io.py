@@ -280,7 +280,10 @@ def _guard_formulas(frame: pd.DataFrame, path: Path, *, guard: bool) -> pd.DataF
     flagged = [
         str(col)
         for i, col in enumerate(frame.columns)
-        if _is_formula(col) or (i in texts and frame.iloc[:, i].map(_is_formula).any())
+        # any() over the cells: Series.any() refuses the text column that map()
+        # returns for a column without rows.
+        if _is_formula(col)
+        or (i in texts and any(_is_formula(cell) for cell in frame.iloc[:, i]))
     ]
     if not flagged:
         return frame

@@ -60,7 +60,7 @@ def snake(name: str, *, acronyms: bool = False) -> str:
     """
     name = _plain_letters(name)
     if acronyms:
-        name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+        name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", name)
     spaced = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name)
     return re.sub(r"[\W_]+", "_", spaced).strip("_").lower()
 

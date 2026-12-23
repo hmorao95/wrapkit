@@ -28,6 +28,8 @@ import re  # For the pattern that masks secret query parameters
 import sys  # For the console handler's stream (stderr)
 from typing import TYPE_CHECKING  # For the type-only imports below
 
+from wrapkit._secrets import mask_text  # For masking every spelling of a secret
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence  # For parameter type hints
 
@@ -140,9 +142,11 @@ class RedactFilter(logging.Filter):
             self.secrets.add(secret)
 
     def redact(self, text: str) -> str:
-        """
+        r"""
         This method returns ``text`` with every secret masked.
 
+        A registered secret is masked as it is and as a URL or JSON writes
+        it: percent-encoded, or with escapes such as ``\/`` and ``\u002f``.
         Also useful outside logging, for example on an exception message that
         quotes the request URL.
 
@@ -155,10 +159,7 @@ class RedactFilter(logging.Filter):
         """
         if self._pattern is not None:
             text = self._pattern.sub(r"\g<1>***", text)
-        # Longest first, so a secret that contains a shorter one is masked whole.
-        for secret in sorted(self.secrets, key=len, reverse=True):
-            text = text.replace(secret, "***")
-        return text
+        return mask_text(text, self.secrets)
 
     def filter(self, record: logging.LogRecord) -> bool:
         """

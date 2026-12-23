@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Overrides .python-version (3.12): the docs group needs 3.13.
+      UV_PYTHON: "3.13"
     steps:
       # Actions are pinned to a commit, not a tag: a tag can be moved to other
       # code. Dependabot keeps the pins current.
@@ -30,7 +33,7 @@ jobs:
           enable-cache: true
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.13
 
       - name: Install docs dependencies
         run: uv sync --locked --group docs

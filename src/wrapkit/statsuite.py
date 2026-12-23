@@ -632,7 +632,7 @@ def error_text(body: str | bytes, reason: str = "") -> str:
     if text.startswith("{"):
         try:
             data = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deeply
             data = None
         if isinstance(data, dict) and data.get("message"):
             text = str(data["message"])

@@ -98,6 +98,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import base64  # For storing cached answer bodies as text
 import contextlib  # For the no-op guard held around each attempt
+import contextvars  # For telling the redirect guard whether redirects are followed
 import dataclasses  # For the frozen records and copies of a retry policy
 import datetime as dt  # For the time of a cache entry written before 0.10
 import functools  # For caching version and redaction-filter lookups
@@ -105,6 +106,7 @@ import hashlib  # For the SHA-256 digests in cache keys
 import io  # For the raw stream of an answer rebuilt from the cache
 import json  # For the canonical JSON in body signatures and cache keys
 import os  # For environment variables (the API key)
+import re  # For finding the key's field in a request body
 import textwrap  # For wrapping the docstring's exclude-members line
 from collections.abc import Mapping, Sequence  # For Params and mapping checks
 from importlib import metadata  # For the installed version in the User-Agent
@@ -121,8 +123,7 @@ from typing import (
 )
 from urllib.parse import (
     parse_qsl,  # For reading a URL's query parameters
-    quote,  # For the percent-encoded spelling of a secret
-    quote_plus,  # For the form-encoded spelling of a secret
+    unquote,  # For decoding a password in the base URL
     urlencode,  # For writing a URL's query back
     urljoin,  # For resolving a redirect's Location
     urlsplit,  # For taking URLs apart
@@ -134,8 +135,13 @@ import requests  # For the sync session, its answers and its errors
 from requests.adapters import Retry  # For urllib3's default retry methods
 from requests.structures import CaseInsensitiveDict  # For cached answer headers
 
+from wrapkit._secrets import (
+    holds_secret,  # For finding a key in a header or a request body
+    mask_bytes,  # For masking the key in an answer to archive
+)
 from wrapkit._urls import (
-    leaves_origin,  # For keeping the key on the origin of a redirect
+    leaves_origin,  # For keeping the key on the origin it belongs to
+    without_user_info,  # For leaving a password out of recorded URLs
 )
 from wrapkit.cache import (
     DiskCache,  # For the on-disk answer cache
@@ -169,7 +175,7 @@ from wrapkit.snapshot import Snapshot  # For recording and replaying answers
 
 if TYPE_CHECKING:
     import logging  # For the logger type hints
-    from collections.abc import Callable, Iterable  # For type hints
+    from collections.abc import Callable, Generator, Iterable  # For type hints
     from types import TracebackType  # For the __exit__ and __aexit__ type hints
 
     from wrapkit.cache import CacheDir  # For the cache_dir option's type
@@ -364,7 +370,7 @@ def error_text(
     clean = redact or (lambda text: text)
     try:
         found = _message(resp.json(), keys)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply to parse
         found = None
     if found is not None:
         return _squash(clean(found), limit)
@@ -542,6 +548,41 @@ def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 _GUARD_ATTRIBUTE = "_wrapkit_key_guard"
 
+# The session classes the guard knows, kept from import time: a test may later
+# replace requests.Session or httpx.AsyncClient with a function that builds a
+# stand-in, which isinstance() refuses.
+_SESSION = requests.Session
+_ASYNC_SESSION = httpx.AsyncClient
+
+# Whether the request being sent follows redirects. The guard's hooks see every
+# answer but not that option; without it they would refuse a redirect the
+# caller asked to be handed instead.
+_FOLLOWS_REDIRECTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wrapkit_follows_redirects", default=True
+)
+
+# Redirects that repeat the request with its body, whatever the method.
+_REPEATING_STATUSES = frozenset({307, 308})
+_MOVED_PERMANENTLY = 301
+
+
+@contextlib.contextmanager
+def _following(*, follows: bool) -> Generator[None]:
+    """
+    This function tells the redirect guard whether the requests sent inside the block follow redirects.
+
+    Args:
+        follows (bool): Whether they do.
+
+    Yields:
+        None: Nothing.
+    """
+    token = _FOLLOWS_REDIRECTS.set(follows)
+    try:
+        yield
+    finally:
+        _FOLLOWS_REDIRECTS.reset(token)
+
 
 class _KeyGuard:
     """
@@ -555,6 +596,12 @@ class _KeyGuard:
     sent and so from the one the library builds next, every header that is
     one of the clients' key headers or whose value holds one of their
     registered secrets.
+
+    A 307 or 308 redirect repeats the request's body too. One that leaves the
+    origin is refused with an error when the body holds a registered secret
+    or a field named like a key parameter: sending the request without its
+    body would ask for something else. A body that is a file or an iterator
+    cannot be read here and is not checked.
     """
 
     def __init__(self, logger: logging.Logger) -> None:
@@ -567,8 +614,11 @@ class _KeyGuard:
         self.logger = logger
         self.filters: list[RedactFilter] = []
         self.names: set[str] = set()
+        self.fields: set[str] = set()
 
-    def add(self, redact: RedactFilter, name: str | None) -> None:
+    def add(
+        self, redact: RedactFilter, name: str | None, fields: Iterable[str] = ()
+    ) -> None:
         """
         This method makes the guard protect one more client's secrets.
 
@@ -577,11 +627,73 @@ class _KeyGuard:
                 secrets (the key among them) are looked for in header values.
             name (str | None): The client's key header, removed whatever its
                 value.
+            fields (Iterable[str]): The client's key parameters, looked for
+                as field names in a request body.
         """
         if not any(f is redact for f in self.filters):
             self.filters.append(redact)
         if name:
             self.names.add(name.lower())
+        self.fields.update(fields)
+
+    def _secrets(self) -> list[str]:
+        """
+        This method returns the secrets of every client the guard protects.
+
+        Returns:
+            list[str]: The registered secrets.
+        """
+        return [secret for f in self.filters for secret in f.secrets]
+
+    def _holds_key(self, body: object) -> bool:
+        """
+        This method tells whether a request body carries a key.
+
+        Args:
+            body (object): The body as sent: ``bytes``, ``str``, ``None`` or
+                something that cannot be read without using it up.
+
+        Returns:
+            bool: ``True`` if a text or bytes body holds a registered secret
+            or a field named like a key parameter.
+        """
+        if isinstance(body, str):
+            body = body.encode("utf-8", "surrogatepass")
+        if not isinstance(body, bytes | bytearray):
+            return False
+        data = bytes(body)
+        if holds_secret(data, self._secrets()):
+            return True
+        names = b"|".join(re.escape(name.encode("utf-8")) for name in self.fields)
+        return (
+            bool(names)
+            and re.search(rb"\b(?:" + names + rb")\b[\"']?\s*[=:]", data) is not None
+        )
+
+    def refusal(self, body: object, status: int, old: str, new: str) -> str | None:
+        """
+        This method tells why a redirect that repeats the request's body is not followed.
+
+        Args:
+            body (object): The request's body.
+            status (int): The status of the redirect.
+            old (str): The URL that answered with the redirect.
+            new (str): The URL the redirect points at.
+
+        Returns:
+            str | None: The error message, or ``None`` when the redirect may
+            be followed (or is not followed anyway).
+        """
+        if (
+            not _FOLLOWS_REDIRECTS.get()
+            or not leaves_origin(old, new)
+            or not self._holds_key(body)
+        ):
+            return None
+        return (
+            f"The {status} redirect from {_host(old)} to {_host(new)} was not "
+            "followed: it leaves the origin, and the request's body holds the key."
+        )
 
     def strip(self, headers: Any, old: str, new: str) -> None:  # ruff: ignore[any-type] - requests' and httpx's header mappings
         """
@@ -594,11 +706,17 @@ class _KeyGuard:
         """
         if not leaves_origin(old, new):
             return
-        secrets = [secret for f in self.filters for secret in f.secrets]
+        secrets = self._secrets()
         dropped = [
             name
             for name, value in list(headers.items())
-            if name.lower() in self.names or any(s in value for s in secrets)
+            if name.lower() in self.names
+            or holds_secret(
+                value
+                if isinstance(value, bytes)
+                else value.encode("utf-8", "surrogatepass"),
+                secrets,
+            )
         ]
         for name in dropped:
             del headers[name]
@@ -606,8 +724,8 @@ class _KeyGuard:
             self.logger.info(
                 "Not sending %s to %s: the redirect from %s leaves its origin",
                 ", ".join(sorted(dropped)),
-                urlsplit(new).netloc,
-                urlsplit(old).netloc,
+                _host(new),
+                _host(old),
             )
 
     def requests_hook(self, resp: requests.Response, *args: Any, **kwargs: Any) -> None:
@@ -618,11 +736,22 @@ class _KeyGuard:
             resp (requests.Response): An answer, one hop of a redirect or not.
             *args (Any): Ignored hook arguments.
             **kwargs (Any): Ignored hook arguments.
+
+        Raises:
+            requests.RequestException: If following the redirect would send
+                a body that holds the key to another origin.
         """
         del args, kwargs
         location = resp.headers.get("location") if resp.is_redirect else None
-        if location:
-            self.strip(resp.request.headers, resp.url, urljoin(resp.url, location))
+        if not location:
+            return
+        new = urljoin(resp.url, location)
+        if resp.status_code in _REPEATING_STATUSES:
+            refused = self.refusal(resp.request.body, resp.status_code, resp.url, new)
+            if refused is not None:
+                resp.close()
+                raise requests.RequestException(refused, request=resp.request)
+        self.strip(resp.request.headers, resp.url, new)
 
     async def httpx_hook(self, resp: httpx.Response) -> None:
         """
@@ -630,11 +759,40 @@ class _KeyGuard:
 
         Args:
             resp (httpx.Response): An answer, one hop of a redirect or not.
+
+        Raises:
+            httpx.RequestError: If following the redirect would send a body
+                that holds the key to another origin.
         """
-        if resp.has_redirect_location:
-            old = resp.request.url
-            new = old.join(resp.headers["location"])
-            self.strip(resp.request.headers, str(old), str(new))
+        if not resp.has_redirect_location:
+            return
+        request = resp.request
+        old = str(request.url)
+        new = str(request.url.join(resp.headers["location"]))
+        # Unlike requests, httpx also repeats the body of a PUT, PATCH or
+        # DELETE on a 301.
+        if resp.status_code in _REPEATING_STATUSES or (
+            resp.status_code == _MOVED_PERMANENTLY and request.method != "POST"
+        ):
+            stream = request.stream
+            body = b"".join(stream) if isinstance(stream, httpx.ByteStream) else None
+            refused = self.refusal(body, resp.status_code, old, new)
+            if refused is not None:
+                raise httpx.RequestError(refused, request=request)
+        self.strip(request.headers, old, new)
+
+
+def _host(url: str) -> str:
+    """
+    This function returns a URL's host and port, for a message.
+
+    Args:
+        url (str): The URL.
+
+    Returns:
+        str: The host and port, without user info.
+    """
+    return urlsplit(without_user_info(url)).netloc
 
 
 def _guard(session: object, logger: logging.Logger) -> _KeyGuard | None:
@@ -654,10 +812,10 @@ def _guard(session: object, logger: logging.Logger) -> _KeyGuard | None:
     guard = getattr(session, _GUARD_ATTRIBUTE, None)
     if isinstance(guard, _KeyGuard):
         return guard
-    if isinstance(session, requests.Session):
+    if isinstance(session, _SESSION):
         guard = _KeyGuard(logger)
         session.hooks["response"].append(guard.requests_hook)
-    elif isinstance(session, httpx.AsyncClient):
+    elif isinstance(session, _ASYNC_SESSION):
         guard = _KeyGuard(logger)
         hooks = session.event_hooks
         session.event_hooks = {
@@ -670,27 +828,9 @@ def _guard(session: object, logger: logging.Logger) -> _KeyGuard | None:
     return guard
 
 
-def _secret_spellings(secrets: Iterable[str]) -> list[bytes]:
-    """
-    This function returns the byte strings a secret can appear as in an answer, longest first.
-
-    Args:
-        secrets (Iterable[str]): The registered secrets.
-
-    Returns:
-        list[bytes]: Each secret as UTF-8, percent-encoded and form-encoded.
-    """
-    spelled = {
-        form.encode("utf-8")
-        for secret in secrets
-        for form in (secret, quote(secret, safe=""), quote_plus(secret))
-    }
-    return sorted(spelled, key=len, reverse=True)
-
-
 def _without_params(url: str, names: Iterable[str]) -> str:
     """
-    This function returns ``url`` without the query parameters in ``names``.
+    This function returns ``url`` without the query parameters in ``names`` and without user info.
 
     Args:
         url (str): The URL of an answer.
@@ -699,6 +839,7 @@ def _without_params(url: str, names: Iterable[str]) -> str:
     Returns:
         str: The URL, unchanged when it has none of them.
     """
+    url = without_user_info(url)
     drop = set(names)
     parts = urlsplit(url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
@@ -1040,7 +1181,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
     #: cache keys.
     key_params: ClassVar[tuple[str, ...]] = ()
     #: Header that carries the key (``"X-ClientId"``, say), added to every
-    #: request when there is a key; ``None`` sends no key header.
+    #: request to the origin of ``base_url`` when there is a key; ``None``
+    #: sends no key header. Override ``_key_header_for`` to send it to other
+    #: hosts.
     key_header: ClassVar[str | None] = None
     #: Raise ``error_class`` at construction when there is no key.
     key_required: ClassVar[bool] = False
@@ -1159,6 +1302,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         )
         self._api_key = self._resolve_key(options.get("api_key"))
         self._redact.register(self._api_key)
+        self._redact.register(unquote(urlsplit(self.base_url).password or ""))
         if self.key_required:
             self._require_key()
         # "adapter" mounts a urllib3 retry built from the policy as it is
@@ -1774,7 +1918,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         guard = _guard(session, self.logger)
         if guard is not None:
-            guard.add(self._redact, self.key_header)
+            guard.add(self._redact, self.key_header, self.key_params)
 
     def _secret_free(
         self, content: bytes, headers: Mapping[str, str]
@@ -1784,8 +1928,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
 
         A snapshot is meant to be published with a replication package, so an
         answer that quotes the key (an error message, or an API that echoes
-        its request) is stored with each registered secret, as sent or
-        percent-encoded, replaced by ``***``.
+        its request) is stored with each registered secret, as sent,
+        percent-encoded or JSON-escaped, replaced by ``***``.
 
         Args:
             content (bytes): The answer's body.
@@ -1795,16 +1939,8 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             tuple[bytes, dict[str, str], bool]: The body, the headers and
             whether anything was masked.
         """
-        spellings = _secret_spellings(self._redact.secrets)
-        masked = content
-        for secret in spellings:
-            masked = masked.replace(secret, b"***")
-        kept = {}
-        for name, value in headers.items():
-            text = self._mask(value)
-            for secret in spellings:
-                text = text.replace(secret.decode("utf-8"), "***")
-            kept[name] = text
+        masked = mask_bytes(content, self._redact.secrets)
+        kept = {name: self._mask(value) for name, value in headers.items()}
         changed = masked != content or kept != dict(headers)
         return masked, kept, changed
 
@@ -1812,20 +1948,36 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """
         This method returns the header that carries the key on a request.
 
-        Called by ``_send`` for every request sent (not for cache hits).
-        Override to send the key only to some routes, or under different
-        header names on different routes. The key is masked in logs and
-        errors whatever header carries it.
+        Called by ``_send`` for every request sent (not for cache hits). By
+        default the key goes only to the origin of ``base_url`` (its host and
+        port, never from ``https`` down to ``http``), so a full URL on another
+        host is requested without it; a client without a ``base_url`` sends
+        it to every URL. Override to send the key only to some routes, under
+        different header names on different routes, or to other hosts. An
+        override decides alone: return ``super()._key_header_for(path_or_url)``
+        to keep the origin check. The key is masked in logs and errors
+        whatever header carries it.
 
         Args:
             path_or_url (str): The request's path or URL, as given to
                 ``_send``.
 
         Returns:
-            str | None: ``key_header``; ``None`` sends no key header.
+            str | None: ``key_header``, or ``None`` (no key header) for a URL
+            outside the origin of ``base_url``.
         """
-        del path_or_url  # one header for every route
-        return self.key_header
+        if self.key_header is None or not self.base_url:
+            return self.key_header
+        url = self._url(path_or_url)
+        if not leaves_origin(self.base_url, url):
+            return self.key_header
+        if self._api_key is not None:
+            self.logger.info(
+                "Not sending %s to %s: it is not the origin of the base URL",
+                self.key_header,
+                _host(url),
+            )
+        return None
 
     def _headers(
         self,
@@ -2988,32 +3140,33 @@ class BaseClient(_ClientCore[requests.Response]):
             kwargs["allow_redirects"] = allow_redirects
         on_retry, before_attempt = self._attempt_callbacks(prepared)
         try:
-            resp = request_with_retries(
-                self._session,
-                prepared.verb,
-                prepared.url,
-                policy=policy,
-                throttle=(
-                    throttle
-                    if throttle is not None
-                    else self._throttle_for(path_or_url)
-                ),
-                logger=self.logger,
-                label=prepared.name,
-                retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
-                on_retry=on_retry,
-                on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._on_give_up,
-                give_up_on_last=self.give_up_on_last,
-                before_attempt=before_attempt,
-                attempt_guard=self._attempt_guard,
-                describe_answer=lambda r, name, s: self._describe_answer(
-                    self._encoded(r), name, s
-                ),
-                retry_error=self._retry_error,
-                timeout=self._request_timeout(timeout),
-                **kwargs,
-            )
+            with _following(follows=allow_redirects is not False):
+                resp = request_with_retries(
+                    self._session,
+                    prepared.verb,
+                    prepared.url,
+                    policy=policy,
+                    throttle=(
+                        throttle
+                        if throttle is not None
+                        else self._throttle_for(path_or_url)
+                    ),
+                    logger=self.logger,
+                    label=prepared.name,
+                    retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
+                    on_retry=on_retry,
+                    on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
+                    on_give_up=self._on_give_up,
+                    give_up_on_last=self.give_up_on_last,
+                    before_attempt=before_attempt,
+                    attempt_guard=self._attempt_guard,
+                    describe_answer=lambda r, name, s: self._describe_answer(
+                        self._encoded(r), name, s
+                    ),
+                    retry_error=self._retry_error,
+                    timeout=self._request_timeout(timeout),
+                    **kwargs,
+                )
         except requests.RequestException as exc:
             error = self._transport_error(exc, prepared.name)
             cause = self._cause_chain(exc)
@@ -3465,33 +3618,37 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
         if allow_redirects is not None:
             kwargs["follow_redirects"] = allow_redirects
         on_retry, before_attempt = self._attempt_callbacks(prepared)
+        follows = getattr(self._session, "follow_redirects", True)
+        if allow_redirects is not None:
+            follows = allow_redirects
         try:
-            resp = await arequest_with_retries(
-                self._session,
-                prepared.verb,
-                prepared.url,
-                policy=policy,
-                throttle=(
-                    throttle
-                    if throttle is not None
-                    else self._throttle_for(path_or_url)
-                ),
-                logger=self.logger,
-                label=prepared.name,
-                retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
-                on_retry=on_retry,
-                on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
-                on_give_up=self._on_give_up,
-                give_up_on_last=self.give_up_on_last,
-                before_attempt=before_attempt,
-                attempt_guard=self._attempt_guard,
-                describe_answer=lambda r, name, s: self._describe_answer(
-                    self._encoded(r), name, s
-                ),
-                retry_error=self._retry_error,
-                timeout=self._httpx_timeout(timeout),
-                **kwargs,
-            )
+            with _following(follows=follows):
+                resp = await arequest_with_retries(
+                    self._session,
+                    prepared.verb,
+                    prepared.url,
+                    policy=policy,
+                    throttle=(
+                        throttle
+                        if throttle is not None
+                        else self._throttle_for(path_or_url)
+                    ),
+                    logger=self.logger,
+                    label=prepared.name,
+                    retry_answer=lambda r, n: self._retry_answer(self._encoded(r), n),
+                    on_retry=on_retry,
+                    on_answer=lambda r, n: self._on_answer(self._encoded(r), n),
+                    on_give_up=self._on_give_up,
+                    give_up_on_last=self.give_up_on_last,
+                    before_attempt=before_attempt,
+                    attempt_guard=self._attempt_guard,
+                    describe_answer=lambda r, name, s: self._describe_answer(
+                        self._encoded(r), name, s
+                    ),
+                    retry_error=self._retry_error,
+                    timeout=self._httpx_timeout(timeout),
+                    **kwargs,
+                )
         except httpx.HTTPError as exc:
             error = self._transport_error(exc, prepared.name)
             cause = self._cause_chain(exc)

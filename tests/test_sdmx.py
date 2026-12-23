@@ -491,6 +491,8 @@ def test_parse_json_errors() -> None:
         sdmx.parse_json("<html/>", source="the BIS", error=_ServiceError)
     with pytest.raises(sdmx.SDMXError, match="not an SDMX-JSON message"):
         sdmx.parse_json("[1, 2]")
+    with pytest.raises(sdmx.SDMXError, match="not JSON"):
+        sdmx.parse_json("[" * 200_000)  # past the recursion limit
     assert sdmx.parse_json('{"meta": {}}') == {}
 
 
