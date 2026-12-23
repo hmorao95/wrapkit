@@ -20,9 +20,8 @@ All notable changes to this project are documented here. The format follows
 - A key fetched as the number `110.0` in one run and as the text `"110"` in the
   next no longer matches: the stored row stays next to the new one. A column
   read as integers in one run and as decimals in the next matches as before.
-  A wrapper that turns number keys into text before calling `update_frame`
-  should name them in `number_cols`, so that a file written with `110.0` still
-  matches.
+  A wrapper should therefore pass number keys as numbers: turned into text
+  first, they no longer match a file written with `110.0`.
 - With `revisions="keep"`, a number key is written with one spelling (`110`)
   when the stored rows and the fresh ones spell it differently, so `as_of`
   finds one key when the CSV is read back as text.
