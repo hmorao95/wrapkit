@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `update_frame`, `upsert`, `select_new` and `last_date` read dates that
+  nanosecond timestamps cannot hold: before September 1677 or after April
+  2262. With pandas 2, updating or reading a CSV with such a date raised
+  `OutOfBoundsDatetime`; with pandas 3, so did an update whose fresh dates were
+  `datetime64[ns]`. The date columns of those rows are now `datetime64[us]`.
+  Dates within the range are read as before.
+
 ## [0.11.7] - 2026-12-23
 
 ### Fixed

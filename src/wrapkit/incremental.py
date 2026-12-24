@@ -36,8 +36,10 @@ from dataclasses import dataclass  # For UpdateResult
 from pathlib import Path  # For the CSV path of a prior extract
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
-)  # For the type-only imports and the revisions mode
+    cast,
+)  # For the type-only imports, the revisions mode and loose values
 
 import pandas as pd  # For the frames, the CSV reader and date parsing
 
@@ -216,6 +218,59 @@ def _one_spelling(
     return combined
 
 
+def _stamp(value: object, *, utc: bool) -> pd.Timestamp:
+    """
+    This function parses one date that nanosecond timestamps may not hold.
+
+    Args:
+        value (object): A timestamp or ISO text.
+        utc (bool): Whether to return the time in UTC; a naive one counts as
+            UTC.
+
+    Returns:
+        pd.Timestamp: The date.
+    """
+    stamp = pd.Timestamp(
+        dt.datetime.fromisoformat(value)
+        if isinstance(value, str)
+        else cast("Any", value)
+    )
+    if not utc:
+        return stamp
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+
+def _read_dates(series: pd.Series, *, utc: bool = False) -> pd.Series:
+    """
+    This function parses a column of dates, including days nanoseconds cannot hold.
+
+    Nanosecond timestamps span 1677 to 2262. pandas 2 reads every text date
+    that way, and so does pandas 3 when the column also holds nanosecond
+    timestamps, so an earlier or later day fails the whole column. Such a
+    column is read in microseconds; any other keeps the unit pandas gives it.
+
+    Args:
+        series (pd.Series): Dates, as timestamps or ISO text.
+        utc (bool): Whether to return times in UTC; naive ones count as UTC.
+
+    Returns:
+        pd.Series: The dates, missing where the date is.
+    """
+    try:
+        return pd.to_datetime(series, format="ISO8601", utc=utc)
+    except pd.errors.OutOfBoundsDatetime:
+        parsed = pd.to_datetime(series, format="ISO8601", utc=utc, errors="coerce")
+    # A copy: pandas 2 warns about assigning to what ``.dt`` returns.
+    parsed = parsed.dt.as_unit("us").copy()
+    outside = parsed.isna() & series.notna()
+    parsed[outside] = pd.Series(
+        [_stamp(value, utc=utc) for value in series[outside]],
+        index=series.index[outside],
+        dtype=parsed.dtype,
+    )
+    return parsed
+
+
 def _date_text(series: pd.Series) -> pd.Series:
     """
     This function spells dates as ``YYYY-MM-DDTHH:MM:SS``, plus a fraction when there is one.
@@ -230,8 +285,8 @@ def _date_text(series: pd.Series) -> pd.Series:
     Returns:
         pd.Series: The text, missing where the date is.
     """
-    stamps = pd.to_datetime(series, format="ISO8601", utc=True)
-    text = stamps.dt.strftime("%Y-%m-%dT%H:%M:%S")
+    stamps = _read_dates(series, utc=True)
+    text: pd.Series = stamps.dt.strftime("%Y-%m-%dT%H:%M:%S")
     nanos = stamps.dt.microsecond * 1000 + stamps.dt.nanosecond
     fraction = (nanos.fillna(0) != 0).to_numpy()
     if fraction.any():
@@ -810,11 +865,11 @@ def _sorted(
         if col in combined.columns:
             zone = getattr(fresh[col].dtype, "tz", None) if col in fresh else None
             if zone is None:
-                combined[col] = pd.to_datetime(combined[col], format="ISO8601")
+                combined[col] = _read_dates(combined[col])
             else:
                 # Stored text has mixed offsets across a DST change: read it
                 # as UTC, then put it back into the fresh column's zone.
-                stamps = pd.to_datetime(combined[col], format="ISO8601", utc=True)
+                stamps = _read_dates(combined[col], utc=True)
                 combined[col] = stamps.dt.tz_convert(zone)
     text = _text_keys(order_cols, combined)
     sort_keys = key_strings(combined, order_cols, date_cols=dates, text_cols=text)
@@ -1284,7 +1339,7 @@ def last_date(
         usecols=[date_col, *by],
     )
     stamps = _date_text(frame[date_col])
-    frame = frame.assign(**{date_col: pd.to_datetime(stamps, format="ISO8601")})
+    frame = frame.assign(**{date_col: _read_dates(stamps)})
     latest = (
         frame.groupby(list(by))[date_col].max().min() if by else frame[date_col].max()
     )
