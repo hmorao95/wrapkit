@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-24
+
 ### Fixed
 
 - `update_frame`, `upsert`, `select_new` and `last_date` read dates that
@@ -1209,7 +1211,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.7...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.8...HEAD
+[0.11.8]: https://github.com/hmorao95/wrapkit/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/hmorao95/wrapkit/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/hmorao95/wrapkit/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/hmorao95/wrapkit/compare/v0.11.4...v0.11.5
