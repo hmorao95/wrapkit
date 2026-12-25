@@ -34,6 +34,10 @@ last one:
 - ``entries/<namespace>/<key>.json``: one small JSON file per request (its
   status, URL, headers, the digest of its bytes and when it was retrieved),
   with sorted keys and Unix (LF) line endings on every operating system.
+- ``.gitattributes``: rules that stop git from converting line endings in
+  ``objects`` and ``entries``. A converted answer no longer matches its
+  digest. The file is written before the first answer, unless the folder
+  already has one.
 
 Namespace and key are chosen by the caller (typically the wrapper's package
 name and the request's cache key). Keys that differ only in letter case
@@ -51,6 +55,34 @@ and the digest of the answer's bytes); an author publishes it with the paper,
 and a replicator who sets ``WRAPKIT_SNAPSHOT_DIGEST`` (:data:`ENV_DIGEST`) to
 it gets an error, before any answer is used, if the folder no longer matches.
 
+A snapshot recorded with wrapkit 0.11.8 or earlier has no ``.gitattributes``.
+If it was committed to git, answers may have been converted, and
+:meth:`Snapshot.verify` reports them as damaged. To repair it, write these
+lines to ``.gitattributes`` in the snapshot folder::
+
+    /entries/** -text
+    /objects/** -text
+
+Where the folder that recorded the snapshot is still sound, commit its bytes
+again::
+
+    git add snapshot/.gitattributes
+    git add --renormalize snapshot
+    git commit -m "Store the snapshot byte for byte"
+
+Where only the repository is left, commit that file alone and check the folder
+out again, which discards uncommitted changes in it::
+
+    git add snapshot/.gitattributes
+    git commit -m "Store the snapshot byte for byte"
+    git rm -r -f -q snapshot
+    git checkout HEAD -- snapshot
+
+An answer that is still damaged was converted when it was committed, so the
+repository never held its bytes. If every line of it ended in CRLF, replacing
+each LF in the object file by CRLF restores them. Otherwise it has to be
+recorded again.
+
 ``python -m wrapkit.snapshot list DIR`` lists a snapshot's entries and
 ``python -m wrapkit.snapshot verify DIR`` checks it and prints its digest
 (see :func:`main`).
@@ -62,6 +94,7 @@ import argparse  # For the list and verify command line
 import dataclasses  # For the frozen StoredAnswer record
 import hashlib  # For the SHA-256 digest that names an object
 import json  # For the entry files
+import logging  # For the warning when .gitattributes cannot be written
 import os  # For the environment and opening the temp file descriptor
 import re  # For the patterns of digests and retrieval times
 import stat  # For telling a regular file from a link, FIFO or directory
@@ -71,6 +104,9 @@ from datetime import datetime  # For checking that a retrieval time is a real da
 from pathlib import Path  # For the snapshot folder and its files
 from typing import TYPE_CHECKING, Any, Literal  # For type hints and the Mode type
 
+from wrapkit._files import (
+    retry_while_in_use,  # For files another thread or program is using
+)
 from wrapkit.cache import _checked_key  # For the safe-file-name rule of names
 
 if TYPE_CHECKING:
@@ -108,6 +144,21 @@ ENV_MODE: str = "WRAPKIT_SNAPSHOT"
 #: snapshot must have, such as the one published with a paper.
 ENV_DIGEST: str = "WRAPKIT_SNAPSHOT_DIGEST"
 
+_LOGGER = logging.getLogger("wrapkit.snapshot")
+
+# What a recording writes to .gitattributes in the snapshot folder. Git reads
+# the file closest to an answer first, and "-text" overrides any "eol" rule, so
+# it holds against core.autocrlf and the rules of the repository around it. The
+# rules name what wrapkit writes, not "*": the snapshot folder may hold other
+# files, a whole project even. The first keeps this file itself unchanged.
+_GIT_ATTRIBUTES = (
+    b"# These answers are checked against their SHA-256: git must not convert"
+    b" their line endings.\n"
+    b"/.gitattributes -text\n"
+    b"/entries/** -text\n"
+    b"/objects/** -text\n"
+)
+
 # A SHA-256 digest as it names an object file.
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -137,6 +188,8 @@ class StoredAnswer:
         retrieved_at (str): When the answer was retrieved, ISO 8601 in UTC
             (``"2026-12-19T10:15:30Z"``).
         content_sha256 (str): The SHA-256 digest of ``content``, in hex.
+        request (dict[str, Any]): The description of the request stored with
+            the answer; empty when there is none.
     """
 
     status: int
@@ -145,6 +198,7 @@ class StoredAnswer:
     content: bytes
     retrieved_at: str
     content_sha256: str
+    request: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _checked_name(value: str, what: str) -> str:
@@ -231,19 +285,24 @@ def _write_atomic(path: Path, data: bytes) -> None:
     the temp file of another write. It then replaces ``path``; a rename
     replaces whatever sits there, a symlink included, without following it.
     An interrupted write leaves neither a temp file nor a partial ``path``.
+    While Windows refuses to replace ``path``, because another thread or
+    program has it open, the rename is tried again for up to a second.
 
     Args:
         path (Path): The file to write; its directory must exist.
         data (bytes): Its content, written as is (no newline translation).
-    """
+
+    Raises:
+        OSError: If the file cannot be written, or stays in use on Windows.
+    """  # ruff: ignore[extraneous-docstring-exception] - raised by the file operations
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
     temp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
-        temp.replace(path)
+        retry_while_in_use(temp.replace, path)
     except BaseException:
-        temp.unlink(missing_ok=True)
+        retry_while_in_use(temp.unlink, missing_ok=True)
         raise
 
 
@@ -252,6 +311,9 @@ def _read_regular(path: Path) -> bytes | None:
     This function reads a file, unless it is missing or not a regular file.
 
     A symlink, FIFO or directory at ``path`` is never followed or opened.
+    Windows refuses to open a file at the moment it is replaced; the read is
+    then tried again for up to a second, so that an answer another program is
+    storing does not count as missing.
 
     Args:
         path (Path): The file.
@@ -261,9 +323,10 @@ def _read_regular(path: Path) -> bytes | None:
         regular file or cannot be read.
     """
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return None
-        return path.read_bytes()
+        # Every attempt looks at the file again before it opens it.
+        return retry_while_in_use(
+            lambda: path.read_bytes() if stat.S_ISREG(path.lstat().st_mode) else None
+        )
     except OSError:
         return None
 
@@ -350,6 +413,7 @@ class Snapshot:
         """  # ruff: ignore[extraneous-docstring-exception] - _checked_mode and _check_digest raise ValueError
         self.mode: Mode = _checked_mode(mode)
         self.directory = Path(directory)
+        self._git_rules_done = False
         if self.mode == "record":
             self.directory.mkdir(parents=True, exist_ok=True)
         elif not self.directory.is_dir():
@@ -543,6 +607,12 @@ class Snapshot:
         written through an exclusive temp file, so an interrupted put leaves
         the earlier entry, or none, never half of one.
 
+        The first put also writes a ``.gitattributes`` that stops git from
+        converting line endings in what is stored here. One that is already
+        there, whatever it holds, is left alone. If it cannot be written, a
+        warning on the ``wrapkit.snapshot`` logger says so and the answer is
+        stored all the same.
+
         Args:
             namespace (str): The namespace, a safe file name (see :meth:`get`).
             key (str): The key, a safe file name.
@@ -554,7 +624,7 @@ class Snapshot:
                 UTC, such as ``"2026-12-19T10:15:30Z"``.
             request (Mapping[str, Any] | None): A JSON-serialisable,
                 secret-free description of the request (method, parameters,
-                body), stored with the entry for the reader's benefit.
+                body, ``Accept`` headers), stored with the entry.
 
         Returns:
             StoredAnswer: The answer as :meth:`get` will return it.
@@ -568,6 +638,9 @@ class Snapshot:
                 the snapshot).
             TypeError: If ``request`` is not JSON-serialisable (nothing is
                 written then).
+            OSError: If a file cannot be written, or stays in use for a second
+                on Windows. An object in use that already holds the answer's
+                bytes is not an error.
         """  # ruff: ignore[extraneous-docstring-exception] - the helpers and json.dumps raise them
         if self.replaying:
             msg = (
@@ -584,6 +657,7 @@ class Snapshot:
             content=bytes(content),
             retrieved_at=_checked_retrieved_at(retrieved_at),
             content_sha256=hashlib.sha256(content).hexdigest(),
+            request=dict(request or {}),
         )
         record = {
             "schema": SCHEMA,
@@ -593,16 +667,23 @@ class Snapshot:
             "content_sha256": answer.content_sha256,
             "size": len(answer.content),
             "retrieved_at": answer.retrieved_at,
-            "request": dict(request or {}),
+            "request": answer.request,
         }
         # Encode first: a request JSON cannot encode raises before any file
         # exists.
         text = json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False)
         data = (text + "\n").encode("utf-8")
+        self._write_git_rules()
         obj = self._object_path(answer.content_sha256)
         if _read_regular(obj) != answer.content:
             _make_folders(self.directory, obj.parent)
-            _write_atomic(obj, answer.content)
+            try:
+                _write_atomic(obj, answer.content)
+            except OSError:
+                # Another thread or program with the same answer (an empty
+                # list, say) may have stored the object in the meantime.
+                if _read_regular(obj) != answer.content:
+                    raise
         _make_folders(self.directory, entry_path.parent)
         _write_atomic(entry_path, data)
         return answer
@@ -684,6 +765,31 @@ class Snapshot:
                 problems.append(str(exc))
         problems.extend(self._object_problems())
         return problems
+
+    def _write_git_rules(self) -> None:
+        """
+        This method writes ``.gitattributes``, once per snapshot object and only where there is none.
+
+        A symlink at that name counts as one, so nothing is written through
+        it. A failure is a warning: only a snapshot committed to git needs
+        the file.
+        """
+        if self._git_rules_done:
+            return
+        path = self.directory / ".gitattributes"
+        try:
+            if not path.exists(follow_symlinks=False):
+                _write_atomic(path, _GIT_ATTRIBUTES)
+        except OSError as exc:
+            _LOGGER.warning(
+                "Could not write %s (%s). The answers are recorded, but git may"
+                " damage them by converting line endings: before committing"
+                " the snapshot, add that file with the lines"
+                " '/entries/** -text' and '/objects/** -text'.",
+                path,
+                exc,
+            )
+        self._git_rules_done = True
 
     def _entry_path(self, namespace: str, key: str) -> Path:
         """
@@ -778,6 +884,7 @@ class Snapshot:
             msg = "field 'content_sha256' is not a SHA-256 digest"
             raise _UnreadableEntryError(msg)
         size = _field(data, "size", int)
+        request = data.get("request")
         answer = StoredAnswer(
             status=_field(data, "status", int),
             headers=_headers(data),
@@ -785,6 +892,7 @@ class Snapshot:
             content=b"",
             retrieved_at=_field(data, "retrieved_at", str),
             content_sha256=digest,
+            request=request if isinstance(request, dict) else {},
         )
         content = _read_regular(self._object_path(digest))
         if content is None:

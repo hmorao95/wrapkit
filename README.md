@@ -108,7 +108,8 @@ not sent on. A redirect that would repeat a request body holding the key on
 another host is an error, and a next-page link that an OData or CKAN service
 points at another host is refused. Rate-limit (429), server (5xx)
 and network errors are retried with a growing backoff, honouring
-`Retry-After`. Answers are cached on disk only when you pass a `cache_dir`.
+`Retry-After`. Answers are cached on disk only when you pass a `cache_dir`. An
+answer that cannot be written there is still returned, with a warning.
 
 ### Where the data came from
 
@@ -164,8 +165,16 @@ and every answer is fetched afresh (the cache is not read) and stored in
 network and no API key, gets byte-identical answers, and stops with
 `SnapshotMiss` at a request the snapshot does not hold. The one exception: an
 answer that quotes the API key (an error message, or an API that echoes its
-request) is stored with the key replaced by `***`, and a warning says so. A client also takes
-a `snapshot=Snapshot(directory, mode)` option, and
+request) is stored with the key replaced by `***`, and a warning says so.
+
+Two requests to one address that ask for different formats or languages (their
+own `Accept` or `Accept-Language` headers) are stored apart. A snapshot
+recorded with wrapkit 0.11.8 or earlier still replays, but it holds only the
+last of such answers: if the build asks for one address in two formats, record
+it again. Replay a snapshot with the wrapkit version that recorded it or a
+later one.
+
+A client also takes a `snapshot=Snapshot(directory, mode)` option, and
 `python -m wrapkit.snapshot verify snapshot` checks every stored answer
 against its hash and prints the snapshot's digest, one SHA-256 over every
 entry. Publish that digest with the paper: an entry edited together with its
@@ -176,6 +185,43 @@ if the folder no longer matches. Check the provider's terms before publishing a 
 some forbid redistributing their data. Then ship only the provenance
 records, so that a replicator who fetches the data again can check it
 against the hashes.
+
+Recording also writes `snapshot/.gitattributes`, which stops git from
+converting line endings in the stored answers. Commit it with the snapshot: a
+converted answer no longer matches its hash, and replay stops. A snapshot
+recorded with wrapkit 0.11.8 or earlier has no such file, so git may have
+damaged it already. To repair it, write these lines to
+`snapshot/.gitattributes`:
+
+```text
+/entries/** -text
+/objects/** -text
+```
+
+Then run `verify` on the folder that recorded the snapshot. If that folder is
+sound, commit its bytes again:
+
+```bash
+git add snapshot/.gitattributes
+git add --renormalize snapshot
+git commit -m "Store the snapshot byte for byte"
+```
+
+Older clones may keep damaged files after a pull, so clone the repository
+again. If only the repository is left, commit `.gitattributes` alone and check
+the folder out again, which discards uncommitted changes in it:
+
+```bash
+git add snapshot/.gitattributes
+git commit -m "Store the snapshot byte for byte"
+git rm -r -f -q snapshot
+git checkout HEAD -- snapshot
+```
+
+An answer that `verify` still reports was converted when it was committed, so
+the repository never held its bytes. If every line of it ended in CRLF,
+replacing each LF in the object file by CRLF restores them. Otherwise record
+the snapshot again.
 
 ### Keeping revised values
 
@@ -209,8 +255,11 @@ revisions = incremental.revision_report(stored, keys)
 day, in the time zone `tz`), and `revision_report` lists each revision with
 its previous value, the revised value and the change. Each update is also
 logged in `data/gdp.csv.updates.jsonl`, so the log shows when the data was
-checked and found unchanged. For a source that publishes its own vintages,
-such as ALFRED, `import_vintages` merges them in by publication date.
+checked and found unchanged. Pass `revisions="keep"` on every update of such a
+file: without it, `update_frame` and `upsert` raise `ValueError` and change
+nothing, because replacing rows would delete the older vintages. For a source
+that publishes its own vintages, such as ALFRED, `import_vintages` merges them
+in by publication date.
 
 <!-- docs-users-end -->
 

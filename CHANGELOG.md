@@ -6,6 +6,76 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Updating a file of kept vintages without `revisions="keep"` no longer deletes
+  its history. `update_frame` and `upsert` used the default, `"replace"`, kept
+  the last row of every key and dropped the older vintages. They now raise
+  `ValueError` and write nothing, on a dry run too, when `<vintage_col>_kind`
+  holds a value and the vintage is not a key column. The message says how to
+  start a file of the latest values only. **Files already updated this way have
+  lost vintages:** if a file has fewer rows than the last line of
+  `<file>.updates.jsonl` says, restore it from a copy, as the source may no
+  longer publish the old values.
+- Rows with repeated labels, such as those of `pd.concat([a, b])` without
+  `ignore_index=True`, no longer store false revisions. With
+  `revisions="keep"`, one changed row brought along every row with the same
+  label; `as_of` returned superseded values next to the current ones, and
+  `revision_report` listed revisions that never happened. In replace mode the
+  file was right, but `changes`, `new` and `revised` were not. Row labels no
+  longer matter in any function of `wrapkit.incremental`. **Files of kept
+  vintages may hold such rows:** `import_vintages(stored, stored.iloc[:0],
+  key_cols)`, with the `value_cols` of the updates, drops the rows that repeat
+  their key's previous values.
+- A column called `index`, or a frame whose row index has a name, no longer
+  makes a later update fail with `KeyError`. The same holds for `_merge` and
+  other names the module used for itself. `import_vintages` no longer drops
+  rows when a key column is called `_v`.
+- `AsyncBaseClient` reads back answers the server compressed. The first call
+  worked, but every later one from the cache, and every replay from a snapshot,
+  raised `httpx.DecodingError`, because the stored body was decompressed a
+  second time. The rebuilt answer no longer carries `Content-Encoding` and
+  `Transfer-Encoding`, and its `Content-Length` is the size of the stored body.
+  Caches and snapshots already written become readable; nothing has to be
+  fetched or recorded again.
+- Two requests that differ only in their own `Accept` or `Accept-Language`
+  header no longer share one cache entry and one snapshot entry. The cache
+  returned the first format for both, and a replay the last one recorded,
+  without an error. The two headers are now part of the key when they are given
+  in the `headers` argument of `_send`; requests without them keep their
+  entries, and headers set on the session do not count. A cached answer to a
+  request with such a header is fetched once more. **Snapshots already recorded
+  may lack a format:** they still replay, and an INFO line says when an answer
+  comes from such a snapshot, but they hold only the last format recorded for
+  each address. If a build asks for one address in two formats or languages,
+  record the snapshot again. wrapkit 0.11.8 and earlier cannot replay requests
+  with these headers from a snapshot recorded with this version.
+- On Windows, threads or programs that share a cache folder or a snapshot no
+  longer lose answers to `PermissionError`. Windows refuses to replace a file
+  that is open elsewhere, even for reading, and the request then failed although
+  its answer had arrived. The replacement is now tried again for up to a second.
+  If the cache still cannot store an answer, on any system and for any file
+  error (a full disk, say), a warning says so and the answer is returned. A
+  recording still raises, unless the stored file already holds the same bytes.
+  `DiskCache.put` still raises when called directly.
+- On Windows, replaying a snapshot while another program records into it no
+  longer reports a stored answer as missing (`SnapshotMiss`) or an entry as
+  unreadable.
+- A snapshot committed to git keeps its answers byte for byte. Git for Windows
+  usually converts line endings, and so does a `* text=auto` rule; the answers
+  then no longer matched their hashes, and replay stopped with "the snapshot is
+  damaged". Recording now writes a `.gitattributes` into the snapshot folder
+  that switches the conversion off for the stored answers, unless there is one
+  already. Commit it with the snapshot. Digests do not change. **Snapshots
+  already in git may be damaged:** run `python -m wrapkit.snapshot verify` on a
+  fresh clone. The README ("Replaying a build offline") gives the commands that
+  repair it, and says when an answer has to be recorded again.
+
+### Added
+
+- `StoredAnswer` has a `request` field: the description of the request stored
+  with the answer.
+
 ## [0.11.8] - 2026-12-24
 
 ### Fixed

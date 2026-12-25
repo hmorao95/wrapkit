@@ -7,6 +7,7 @@ import contextlib  # For the attempt guards' context managers
 import dataclasses  # For copying give-up events and retry policies
 import functools  # For a stand-in session factory
 import gc  # For checking that a masked copy holds no original error
+import gzip  # For answers compressed as a server sends them
 import hashlib  # For the digests a provenance record holds
 import io  # For the raw bodies of the fake answers
 import json  # For the JSON bodies of the fake answers
@@ -18,6 +19,7 @@ import re  # For matching the timed answer line
 import threading  # For the process-wide lock of the capped client
 import time  # For recording sleeps instead of sleeping
 import traceback  # For checking that printed tracebacks hide the key
+import zlib  # For answers compressed with deflate
 from types import MappingProxyType  # For read-only rate_limits tables
 from typing import (
     TYPE_CHECKING,  # For imports needed by type hints only
@@ -56,8 +58,13 @@ from wrapkit.snapshot import (
 from wrapkit.testing import ScriptedServer  # For a second local server to redirect to
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping  # For the rate_limits table hints
+    from collections.abc import (
+        Callable,  # For the compression functions' type hint
+        Mapping,  # For the rate_limits table hints
+    )
     from pathlib import Path  # For the tmp_path and home argument hints
+
+    from wrapkit.provenance import Retrieval  # For the record of an answer
 
 pytest_plugins = ["wrapkit.testing"]
 
@@ -581,6 +588,58 @@ def test_cache_respects_ttl_and_default_dir(tmp_path: Path, home: Path) -> None:
     default = Example(cache_dir=DEFAULT_CACHE_DIR)
     assert default._cache is not None
     assert default._cache.directory == home / ".cache" / LOGGER
+
+
+def _refuse_to_store(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    """
+    This function makes every cache write fail, as when the entry stays in use on Windows.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patch after the test.
+        path (str): The file the error names.
+    """
+
+    def _put(*_a: object, **_k: object) -> None:
+        """This function raises instead of storing."""
+        raise PermissionError(13, "Access is denied", path)
+
+    monkeypatch.setattr(DiskCache, "put", _put)
+
+
+def test_answer_that_cannot_be_cached_is_still_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that a failed cache write is one warning without the key, not a lost answer."""
+    client = Example(
+        session=_session(_resp(200, "1"), _resp(200, "2")),
+        cache_dir=tmp_path,
+        api_key=KEY,
+    )
+    with monkeypatch.context() as patch:
+        _refuse_to_store(patch, f"cache/{KEY}/entry.json")
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert client._send("GET", f"x/{KEY}", cache=True).text == "1"
+    (record,) = caplog.records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        "The answer for x/*** could not be stored in the cache:"
+        " [Errno 13] Access is denied: 'cache/***/entry.json'"
+    )
+    # Nothing was stored, so the next call asks again, and is cached.
+    assert client._send("GET", f"x/{KEY}", cache=True).text == "2"
+    assert client._send("GET", f"x/{KEY}", cache=True).text == "2"
+
+
+def test_async_answer_that_cannot_be_cached_is_still_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that the async client returns such an answer too."""
+    session, _ = _transport(httpx.Response(200, content=b"net"))
+    client = AsyncExample(session=session, cache_dir=tmp_path)
+    _refuse_to_store(monkeypatch, "entry.json")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert asyncio.run(client._send("GET", "x", cache=True)).text == "net"
+    assert "could not be stored in the cache" in caplog.text
 
 
 def test_cache_ignores_foreign_entries(tmp_path: Path) -> None:
@@ -3837,6 +3896,363 @@ def test_async_client_records_and_replays(tmp_path: Path) -> None:
     (item,) = replaying.recorder.retrievals()
     assert item.source == "snapshot"
     assert item.content_sha256 == _sha(b"async")
+
+
+class AsyncDeclared(AsyncExample):
+    """This class reads text in the character set the server declares."""
+
+    response_encoding = None
+
+
+@pytest.mark.parametrize(
+    ("coding", "compress"), [("gzip", gzip.compress), ("deflate", zlib.compress)]
+)
+def test_async_compressed_answer_is_read_back(
+    coding: str,
+    compress: Callable[[bytes], bytes],
+    tmp_path: Path,
+    wrapkit_http_server: ScriptedServer,
+) -> None:
+    """This function checks that an answer a server compressed comes back the same from the cache and a snapshot."""
+    body = "Região;1\n".encode("latin-1") * 40
+    sent = compress(body)
+    assert len(sent) != len(body)
+    wrapkit_http_server.reply(
+        200,
+        sent,
+        headers={
+            "Content-Type": "text/csv; charset=iso-8859-1",
+            "content-ENCODING": coding,
+            "ETag": '"v1"',
+        },
+    )
+
+    async def _ask(**options: Any) -> tuple[httpx.Response, Retrieval]:
+        """
+        This function sends the request through a new client.
+
+        Args:
+            **options (Any): The client's options.
+
+        Returns:
+            tuple[httpx.Response, Retrieval]: The answer and its record.
+        """
+        async with AsyncDeclared(base_url=wrapkit_http_server.url, **options) as client:
+            resp = await client._send("GET", "x", cache=True)
+            assert client.recorder is not None
+            (item,) = client.recorder.retrievals()
+            return resp, item
+
+    cache_dir, directory = tmp_path / "cache", tmp_path / "snap"
+    answers = [
+        asyncio.run(_ask(**options))
+        for options in (
+            {"cache_dir": cache_dir},
+            {"cache_dir": cache_dir},
+            {"snapshot": Snapshot(directory, "record")},
+            {"snapshot": Snapshot(directory, "replay")},
+        )
+    ]
+    assert len(wrapkit_http_server.requests) == 2
+    assert [item.source for _, item in answers] == [
+        "network",
+        "cache",
+        "network",
+        "snapshot",
+    ]
+    for resp, item in answers:
+        assert resp.content == body
+        assert resp.encoding == "iso-8859-1"
+        assert resp.text.startswith("Região;1\n")
+        assert (item.content_sha256, item.size) == (_sha(body), len(body))
+        assert item.etag == '"v1"'
+    for fetched, rebuilt in ((answers[0], answers[1]), (answers[2], answers[3])):
+        assert rebuilt[0].headers["Content-Length"] == str(len(body))
+        assert rebuilt[1] == dataclasses.replace(fetched[1], source=rebuilt[1].source)
+    # What is stored has not changed: the body as read, the headers as sent.
+    (entry,) = cache_dir.iterdir()
+    stored = CaseInsensitiveDict(json.loads(entry.read_text("utf-8"))["headers"])
+    assert stored["Content-Encoding"] == coding
+    assert stored["Content-Length"] == str(len(sent))
+
+
+def test_async_compressed_error_answer_replays(tmp_path: Path) -> None:
+    """This function checks that an archived error answer a server compressed raises the same error on replay."""
+    body = b'{"message": "no such series"}'
+    session, _ = _transport(
+        httpx.Response(
+            404, content=gzip.compress(body), headers={"Content-Encoding": "gzip"}
+        )
+    )
+    recording = AsyncExample(session=session, snapshot=Snapshot(tmp_path, "record"))
+    with pytest.raises(ExampleError, match="HTTP 404 for x: no such series") as first:
+        asyncio.run(recording._send("GET", "x"))
+    offline, _ = _transport()
+    replaying = AsyncExample(session=offline, snapshot=Snapshot(tmp_path, "replay"))
+    with pytest.raises(ExampleError) as again:
+        asyncio.run(replaying._send("GET", "x"))
+    assert str(again.value) == str(first.value)
+
+
+def test_async_empty_compressed_answer_is_read_back(tmp_path: Path) -> None:
+    """This function checks that a compressed answer with an empty body comes back empty."""
+    session, seen = _transport(
+        httpx.Response(
+            200, content=gzip.compress(b""), headers={"Content-Encoding": "gzip"}
+        )
+    )
+    client = AsyncExample(session=session, cache_dir=tmp_path)
+    assert asyncio.run(client._send("GET", "x", cache=True)).content == b""
+    assert asyncio.run(client._send("GET", "x", cache=True)).content == b""
+    assert len(seen) == 1
+
+
+def test_httpx_answer_is_rebuilt_without_the_headers_of_the_transfer() -> None:
+    """This function checks which stored headers a rebuilt answer leaves out, in any letter case."""
+    stored = {
+        "status": 200,
+        "headers": {
+            "CONTENT-ENCODING": "gzip",
+            "transfer-encoding": "chunked",
+            "Content-length": "3",
+            "Content-Type": "text/plain; charset=iso-8859-1",
+        },
+        "content": "b2xk",
+        "url": "https://api.example.org/v1/y",
+    }
+    rebuilt = wk._httpx_response({**stored, "content": "UmVnaeNv"}, "GET")
+    assert rebuilt.text == "Região"
+    assert dict(rebuilt.headers) == {
+        "content-type": "text/plain; charset=iso-8859-1",
+        "content-length": "6",
+    }
+    # The length a HEAD answer states is that of the body a GET would get.
+    head = wk._httpx_response({**stored, "content": ""}, "HEAD")
+    assert head.content == b""
+    assert dict(head.headers) == {
+        "content-type": "text/plain; charset=iso-8859-1",
+        "content-length": "3",
+    }
+
+
+CSV = {"Accept": "text/csv"}
+JSON = {"accept": "application/json"}
+
+
+def test_cache_keeps_formats_and_languages_apart(tmp_path: Path) -> None:
+    """This function checks that a request's own Accept and Accept-Language are part of its cache key."""
+    session = _session(*(_resp(200, str(n)) for n in range(6)))
+    client = Example(session=session, cache_dir=tmp_path)
+
+    def _ask(headers: dict[str, str] | None, method: str = "GET") -> str:
+        """
+        This function returns the answer to one request.
+
+        Args:
+            headers (dict[str, str] | None): The request's own headers.
+            method (str): The HTTP method.
+
+        Returns:
+            str: The body.
+        """
+        return client._send(method, "x", headers=headers, cache=True).text
+
+    asked: list[tuple[dict[str, str] | None, str]] = [
+        (CSV, "0"),
+        (JSON, "1"),
+        ({**CSV, "Accept-Language": "pt"}, "2"),
+        ({**CSV, "Accept-Language": "en"}, "3"),
+        (None, "4"),
+    ]
+    for _ in range(2):
+        assert [_ask(headers) for headers, _ in asked] == [text for _, text in asked]
+    assert _ask({"ACCEPT": "text/csv", "X-Other": "1"}) == "0"
+    assert _ask({"accept-language": "pt", "accept": "text/csv"}) == "2"
+    assert _ask({"X-Other": "1", "Accept-Encoding": "gzip"}) == "4"
+    assert _ask({}) == "4"
+    assert _ask(CSV, "POST") == "5"
+    assert _ask(CSV, "POST") == "5"
+    assert len(session.calls) == 6
+    names = {f.name.removesuffix(".json") for f in tmp_path.iterdir()}
+    assert len(names) == 6
+    assert all(re.fullmatch(r"[0-9a-f]{64}", name) for name in names)
+
+
+def test_request_without_accept_keeps_its_cache_key(tmp_path: Path) -> None:
+    """This function checks that a session-wide Accept and other headers leave the file name as it was."""
+    session = _session(_resp(200, "1"))
+    session.headers["Accept"] = "text/csv"
+    client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
+    pairs = [("code", "X"), ("api_key", KEY)]
+    client._send("GET", "x", params=pairs, headers={"X-Other": "1"}, cache=True)
+    assert [f.name for f in tmp_path.iterdir()] == [f"{GET_KEY_06}.json"]
+
+
+def test_async_cache_keeps_formats_apart(tmp_path: Path) -> None:
+    """This function checks that the async client's cache tells two Accept headers apart too."""
+    session, seen = _transport(*(httpx.Response(200, text=str(n)) for n in range(3)))
+    client = AsyncExample(session=session, cache_dir=tmp_path)
+
+    async def _run() -> list[str]:
+        """
+        This function asks for two formats and for none, twice each.
+
+        Returns:
+            list[str]: The bodies.
+        """
+        return [
+            (await client._send("POST", "x", json={}, headers=headers, cache=True)).text
+            for headers in (CSV, JSON, None, CSV, JSON, None)
+        ]
+
+    assert asyncio.run(_run()) == ["0", "1", "2", "0", "1", "2"]
+    assert len(seen) == 3
+
+
+class Prefixed(Example):
+    """This class names its entries itself, as a wrapper may."""
+
+    @override
+    def _cache_key(
+        self, method: str, url: str, pairs: list[tuple[str, Any]], body: object
+    ) -> str:
+        """
+        This method puts a prefix before the default key.
+
+        Args:
+            method (str): The HTTP method.
+            url (str): The URL.
+            pairs (list[tuple[str, Any]]): The query parameters.
+            body (object): The body.
+
+        Returns:
+            str: The key.
+        """
+        return "own-" + super()._cache_key(method, url, pairs, body)
+
+
+@pytest.mark.parametrize("cls", [Example, Prefixed])
+@pytest.mark.parametrize("stream", [False, True])
+def test_snapshot_keeps_formats_apart(
+    cls: type[Example], stream: bool, tmp_path: Path
+) -> None:
+    """This function checks that a request in two formats is recorded twice and each replays as itself."""
+    directory = tmp_path / "snap"
+    recording = cls(
+        session=_session(*(_resp(200, text) for text in ("csv", "json", "any"))),
+        cache_dir=None if stream else tmp_path / "cache",
+        snapshot=Snapshot(directory, "record"),
+    )
+    replaying = cls(session=_session(), snapshot=Snapshot(directory, "replay"))
+    for client in (recording, replaying):
+        texts = [
+            client._send(
+                "GET", "x", headers=headers, stream=stream, cache=not stream
+            ).text
+            for headers in (CSV, JSON, None)
+        ]
+        assert texts == ["csv", "json", "any"]
+    entries = {
+        path.stem: json.loads(path.read_text("utf-8"))["request"]["accept_headers"]
+        for path in directory.glob("entries/*/*.json")
+    }
+    plain = recording._cache_key("GET", "https://api.example.org/v1/x", [], None)
+    assert entries.pop(plain) == {}
+    assert sorted(entries.values(), key=str) == [
+        {"accept": "application/json"},
+        {"accept": "text/csv"},
+    ]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", name) for name in entries)
+    if not stream:  # an answer has the same name in the cache
+        cached = {p.stem for p in (tmp_path / "cache").iterdir()}
+        assert cached == {plain, *entries}
+
+
+def test_async_snapshot_keeps_formats_apart(tmp_path: Path) -> None:
+    """This function checks that the async client records and replays two formats of one request."""
+    session, _ = _transport(
+        httpx.Response(200, text="c"), httpx.Response(200, text="j")
+    )
+    offline, _ = _transport()
+    for client in (
+        AsyncExample(session=session, snapshot=Snapshot(tmp_path, "record")),
+        AsyncExample(session=offline, snapshot=Snapshot(tmp_path, "replay")),
+    ):
+        assert asyncio.run(client._send("POST", "x", data="q", headers=CSV)).text == "c"
+        assert (
+            asyncio.run(client._send("POST", "x", data="q", headers=JSON)).text == "j"
+        )
+        if client.snapshot is not None and client.snapshot.replaying:
+            with pytest.raises(SnapshotMiss):
+                asyncio.run(client._send("POST", "x", data="q"))
+
+
+@pytest.mark.parametrize("cls", [Example, Prefixed])
+def test_older_snapshot_replays_a_request_with_accept(
+    cls: type[Example], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that an entry wrapkit 0.11.8 wrote still answers a request with an Accept header."""
+    snap = Snapshot(tmp_path, "record")
+    replaying = cls(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    for path in ("x", "y"):
+        url = f"https://api.example.org/v1/{path}"
+        snap.put(
+            "wrapkit",
+            replaying._cache_key("GET", url, [], None),
+            status=200,
+            headers={},
+            url=url,
+            content=f"old {path}".encode(),
+            retrieved_at="2026-12-19T10:15:30Z",
+            request={
+                "method": "GET",
+                "url": url,
+                "params": [],
+                "body_sha256": None,
+                "label": path,
+            },
+        )
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert replaying._send("GET", "x").text == "old x"
+        assert caplog.messages == []  # a request without Accept is where it was
+        assert replaying._send("GET", "x", headers=CSV).text == "old x"
+        assert replaying._send("GET", "x", headers=JSON).text == "old x"
+        assert replaying._send("GET", "y", headers=CSV).text == "old y"
+    (line,) = caplog.messages  # once per client, not once per request
+    assert "recorded before wrapkit told" in line
+    assert "record the snapshot again" in line
+    # Once recorded again, the request's own entry answers it.
+    recording = cls(session=_session(_resp(200, "new")), snapshot=snap)
+    recording._send("GET", "x", headers=CSV)
+    assert replaying._send("GET", "x", headers=CSV).text == "new"
+    assert replaying._send("GET", "x").text == "old x"
+
+
+def test_answer_without_accept_never_stands_in_for_a_format(tmp_path: Path) -> None:
+    """This function checks that a request with Accept misses when only the plain request was recorded."""
+    recording = Example(
+        session=_session(_resp(200, "plain")), snapshot=Snapshot(tmp_path, "record")
+    )
+    recording._send("GET", "x")
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    assert replaying._send("GET", "x").text == "plain"
+    with pytest.raises(SnapshotMiss, match="holds no answer for x"):
+        replaying._send("GET", "x", headers=CSV)
+
+
+def test_accept_headers_are_stored_masked(tmp_path: Path) -> None:
+    """This function checks that a secret in an Accept header is masked in the snapshot's entry."""
+    client = Example(
+        session=_session(_resp(200, "a")),
+        api_key=KEY,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    client._send("GET", "x", headers={"Accept": f"text/csv; k={KEY}", "X-Key": KEY})
+    (entry,) = tmp_path.glob("entries/*/*.json")
+    stored = entry.read_text("utf-8")
+    assert KEY not in stored
+    request = json.loads(stored)["request"]
+    assert request["accept_headers"] == {"accept": "text/csv; k=***"}
 
 
 def test_test_double_without_a_body_is_answered_but_not_recorded() -> None:

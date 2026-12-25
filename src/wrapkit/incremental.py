@@ -264,10 +264,8 @@ def _read_dates(series: pd.Series, *, utc: bool = False) -> pd.Series:
     parsed = parsed.dt.as_unit("us").copy()
     outside = parsed.isna() & series.notna()
     parsed[outside] = pd.Series(
-        [_stamp(value, utc=utc) for value in series[outside]],
-        index=series.index[outside],
-        dtype=parsed.dtype,
-    )
+        [_stamp(value, utc=utc) for value in series[outside]], dtype=parsed.dtype
+    ).array
     return parsed
 
 
@@ -287,11 +285,10 @@ def _date_text(series: pd.Series) -> pd.Series:
     """
     stamps = _read_dates(series, utc=True)
     text: pd.Series = stamps.dt.strftime("%Y-%m-%dT%H:%M:%S")
-    nanos = stamps.dt.microsecond * 1000 + stamps.dt.nanosecond
-    fraction = (nanos.fillna(0) != 0).to_numpy()
-    if fraction.any():
-        digits = [f".{int(n):09d}".rstrip("0") for n in nanos[fraction]]
-        text = text.where(~fraction, text + pd.Series(digits, text.index[fraction]))
+    nanos = (stamps.dt.microsecond * 1000 + stamps.dt.nanosecond).fillna(0)
+    if (nanos != 0).any():
+        fractions = [f".{int(n):09d}".rstrip(".0") for n in nanos]  # "" for none
+        text += pd.Series(fractions, index=text.index)
     return text
 
 
@@ -326,34 +323,44 @@ def select_new(
     if existing.empty:
         return fresh
     dates = tuple(date_cols)
-    prior_cols = [c for c in value_cols if c in existing.columns]
-    renamed = {c: f"_prev_{c}" for c in prior_cols}
     text = _text_keys(key_cols, fresh, existing)
-    columns = dict(
-        key_strings(fresh, key_cols, date_cols=dates, text_cols=text).items()
-    )
-    columns.update((col, fresh[col]) for col in prior_cols)
-    # Built in one go: wide frames have hundreds of value columns, and adding
-    # them one by one makes pandas warn about a fragmented frame.
-    left = pd.DataFrame(columns, index=fresh.index)
-    stored = dict(
-        key_strings(existing, key_cols, date_cols=dates, text_cols=text).items()
-    )
-    stored.update((renamed[col], existing[col]) for col in prior_cols)
-    prior = pd.DataFrame(stored, index=existing.index).drop_duplicates(
-        subset=key_cols, keep="last"
-    )
-    merged = left.merge(prior, on=key_cols, how="left", indicator=True)
-    selected = merged["_merge"] == "left_only"
+    keys = key_strings(fresh, key_cols, date_cols=dates, text_cols=text)
+    stored_keys = key_strings(existing, key_cols, date_cols=dates, text_cols=text)
+    last = ~stored_keys.duplicated(keep="last").to_numpy()
+    rows = _matching_rows(keys, stored_keys[last])
+    selected = rows < 0
     if include_revisions:
-        for col in prior_cols:
-            now, prev = merged[col], merged[f"_prev_{col}"]
+        known = ~selected
+        for col in value_cols:
+            if col not in existing.columns or col in key_cols:
+                continue
+            now = fresh[col].reset_index(drop=True)
+            prev = existing[col][last].iloc[rows].reset_index(drop=True)
             # ``<NA>`` against a value compares as ``<NA>`` in nullable dtypes;
             # count it as a difference so the mask stays boolean.
             equal = (now == prev).astype("boolean").fillna(value=False).astype(bool)
             same = equal | (now.isna() & prev.isna())
-            selected |= (merged["_merge"] == "both") & ~same
+            selected |= known & ~same
     return fresh[selected.to_numpy()].reset_index(drop=True)
+
+
+def _matching_rows(keys: pd.DataFrame, stored_keys: pd.DataFrame) -> pd.Series:
+    """
+    This function finds the stored row that has the key of each fresh row.
+
+    Rows are matched by the values alone, whatever the frames' row labels and
+    column names are.
+
+    Args:
+        keys (pd.DataFrame): The fresh rows' keys (:func:`key_strings`).
+        stored_keys (pd.DataFrame): The stored rows' keys, each only once.
+
+    Returns:
+        pd.Series: For each fresh row, the position of the stored row, or -1
+        when there is none.
+    """
+    stored = pd.MultiIndex.from_frame(stored_keys)
+    return pd.Series(stored.get_indexer(pd.MultiIndex.from_frame(keys)))
 
 
 def read_existing(
@@ -477,7 +484,9 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
         numeric_cols (Iterable[str]): Sort columns compared as numbers; values
             that are not numbers sort last.
         revisions (Literal["replace", "keep"]): ``"replace"`` (the default)
-            overwrites a revised row; ``"keep"`` keeps every vintage.
+            overwrites a revised row; ``"keep"`` keeps every vintage. Rows
+            stored with ``"keep"`` are refused by ``"replace"``, which would
+            delete their older vintages.
         value_cols (Sequence[str] | None): With ``"keep"``, the columns whose
             change makes a revision; every column but the keys when ``None``.
             A change in any other column alone (a status flag, a label) adds
@@ -496,7 +505,10 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
             time, if ``vintage_col`` is a key column, or if a stored row's
             vintage is later than ``vintage`` (the order of vintages would
             no longer be the order they were fetched in; merge provider
-            vintages with :func:`import_vintages` instead).
+            vintages with :func:`import_vintages` instead). With
+            ``"replace"``, if the stored rows are kept vintages
+            (``<vintage_col>_kind`` holds a value) and ``vintage_col`` is not
+            a key column.
     """
     if revisions not in {"replace", "keep"}:
         msg = f"revisions must be 'replace' or 'keep', got {revisions!r}."
@@ -504,6 +516,7 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     dates = tuple(date_cols)
     order_cols = list(key_cols if sort_cols is None else sort_cols)
     if revisions == "replace":
+        _refuse_kept_vintages(existing, key_cols, vintage_col)
         combined = pd.concat([existing, fresh], ignore_index=True)
         text = _text_keys(key_cols, existing, fresh)
         keys = key_strings(combined, key_cols, date_cols=dates, text_cols=text)
@@ -590,7 +603,9 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     exact = _text_keys(key_cols, existing, vintages)
     keys = key_strings(combined, key_cols, date_cols=dates, text_cols=exact)
     stamps = combined[vintage_col].astype("string").fillna("")
-    combined = combined[~keys.assign(_v=stamps).duplicated(keep="last").to_numpy()]
+    # The vintage column is no key, so its name is free among the keys.
+    stamped = keys.assign(**{vintage_col: stamps})
+    combined = combined[~stamped.duplicated(keep="last").to_numpy()]
     order = _vintage_times(combined[vintage_col]).sort_values(
         na_position="first", kind="stable"
     )
@@ -622,9 +637,42 @@ def _check_vintage_col(vintage_col: str, key_cols: Sequence[str]) -> None:
         raise ValueError(msg)
 
 
+def _refuse_kept_vintages(
+    stored: pd.DataFrame, key_cols: Sequence[str], vintage_col: str
+) -> None:
+    """
+    This function refuses to replace rows in stored vintages, which would delete the older ones.
+
+    The kind column marks kept vintages. A ``vintage_col`` alone does not: a
+    source may have a data column of that name.
+
+    Args:
+        stored (pd.DataFrame): The stored rows.
+        key_cols (Sequence[str]): The identifying columns. With the vintage
+            among them each vintage has its own key, so none is lost.
+        vintage_col (str): The vintage column.
+
+    Raises:
+        ValueError: If the stored rows are kept vintages.
+    """
+    kind_col = vintage_col + _KIND_SUFFIX
+    if vintage_col in key_cols or kind_col not in stored.columns:
+        return
+    if stored[kind_col].dropna().astype(str).ne("").any():
+        msg = (
+            f"The stored rows are kept vintages (column {vintage_col!r}): "
+            "replacing revised rows would delete the older ones, so nothing "
+            "was changed. Pass revisions='keep' to go on keeping every "
+            "vintage. To hold only the latest values instead, start another "
+            f"file from as_of(stored, key_cols, vintage_col={vintage_col!r})"
+            f".drop(columns=[{vintage_col!r}, {kind_col!r}])."
+        )
+        raise ValueError(msg)
+
+
 def _with_vintage_cols(frame: pd.DataFrame, vintage_col: str) -> pd.DataFrame:
     """
-    This function returns a copy of ``frame`` with the vintage and kind columns, missing where absent.
+    This function returns a copy of ``frame`` with the vintage and kind columns, missing where absent, and a fresh index.
 
     Args:
         frame (pd.DataFrame): Stored rows.
@@ -633,7 +681,7 @@ def _with_vintage_cols(frame: pd.DataFrame, vintage_col: str) -> pd.DataFrame:
     Returns:
         pd.DataFrame: The copy.
     """
-    stored = frame.copy()
+    stored = frame.reset_index(drop=True)
     for col in (vintage_col, vintage_col + _KIND_SUFFIX):
         if col not in stored.columns:
             stored[col] = pd.Series(pd.NA, index=stored.index, dtype="string")
@@ -807,12 +855,13 @@ def _changed_rows(
     fresh = fresh[~fresh_keys.duplicated(keep="last").to_numpy()]
     if stored.empty:
         return fresh.copy()
-    ordered = stored
-    if vintage_col in stored.columns:
-        order = _vintage_times(stored[vintage_col]).sort_values(
+    # Rows are picked by label below, and the caller's labels may repeat.
+    ordered = stored.reset_index(drop=True)
+    if vintage_col in ordered.columns:
+        order = _vintage_times(ordered[vintage_col]).sort_values(
             na_position="first", kind="stable"
         )
-        ordered = stored.loc[order.index]
+        ordered = ordered.loc[order.index]
     latest_keys = key_strings(ordered, key_cols, date_cols=dates, text_cols=text)
     latest = ordered[~latest_keys.duplicated(keep="last").to_numpy()]
     compared_values = _compared_cols(fresh, key_cols, vintage_col, value_cols)
@@ -829,14 +878,11 @@ def _changed_rows(
     # after a CSV round trip, are the same value.
     now = key_strings(fresh, compared, date_cols=dates, text_cols=text)
     then = key_strings(latest, compared, date_cols=dates, text_cols=text)
-    then = then.rename(columns={c: f"_then_{c}" for c in compared_values})
-    merged = now.reset_index().merge(
-        then, on=list(key_cols), how="left", indicator=True
-    )
-    changed = merged["_merge"] == "left_only"
+    rows = _matching_rows(now[[*key_cols]], then[[*key_cols]]).to_numpy()
+    changed = rows < 0
     for col in compared_values:
-        changed |= merged[col] != merged[f"_then_{col}"]
-    return fresh.loc[merged.loc[changed.to_numpy(), "index"]].copy()
+        changed |= now[col].to_numpy() != then[col].to_numpy()[rows]
+    return fresh[changed].copy()
 
 
 def _sorted(
@@ -917,6 +963,8 @@ def as_of(
     Raises:
         ValueError: If ``when`` is not a date or time.
     """  # ruff: ignore[extraneous-docstring-exception] - raised by _vintage_text
+    # Rows are picked by label below, and the caller's labels may repeat.
+    frame = frame.reset_index(drop=True)
     times = _vintage_times(frame[vintage_col], tz)
     known = frame
     if when is not None:
@@ -956,6 +1004,8 @@ def revision_report(
         other columns is not listed.
     """
     dates = tuple(date_cols)
+    # Rows are picked by label below, and the caller's labels may repeat.
+    frame = frame.reset_index(drop=True)
     times = _vintage_times(frame[vintage_col])
     order = times.sort_values(na_position="first", kind="stable").index
     ordered = frame.loc[order]
@@ -1087,6 +1137,7 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
         numeric_cols (Iterable[str]): Sort columns compared as numbers.
         revisions (Literal["replace", "keep"]): ``"replace"`` overwrites a
             revised row; ``"keep"`` keeps every vintage (see :func:`upsert`).
+            A file written with ``"keep"`` needs it on every later update.
         vintage (Vintage | None): With ``"keep"``, when ``fresh`` was
             fetched; now when ``None``.
         vintage_col (str): With ``"keep"``, the column holding the vintage.
@@ -1107,7 +1158,9 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
         SchemaChangeError: If the stored rows have other columns than
             ``fresh`` (vintage columns aside) and ``allow_schema_change`` is
             false.
-        ValueError: If ``path`` is not a CSV, or as :func:`upsert` does.
+        ValueError: If ``path`` is not a CSV, if it holds kept vintages and
+            ``revisions`` is ``"replace"`` (on a dry run and when nothing
+            changed too), or as :func:`upsert` does.
     """  # ruff: ignore[extraneous-docstring-exception] - raised by _check_schema
     path = Path(path)
     if frame_format(path) != "csv":
@@ -1117,6 +1170,8 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
     keep = revisions == "keep"
     stamp = _vintage_text(vintage) if keep else None
     stored = read_existing(path, fresh, number_cols, text_cols=text_cols)
+    if revisions == "replace":
+        _refuse_kept_vintages(stored, key_cols, vintage_col)
     created = stored.empty
     if not allow_schema_change:
         # A header-only file holds no rows but still names its columns: check

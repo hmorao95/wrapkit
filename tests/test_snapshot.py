@@ -4,8 +4,11 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import hashlib  # For the expected object digests
 import json  # For reading and damaging entry files
-import os  # For mkfifo and the OS name
-import sys  # For skipping the FIFO test on Windows
+import logging  # For the level caplog captures
+import os  # For mkfifo, the environment git runs in and the OS name
+import shutil  # For finding git
+import subprocess  # For running git in tmp_path  # ruff: ignore[suspicious-subprocess-import] - runs git on test folders
+import sys  # For skipping the tests that need Windows or POSIX
 from pathlib import Path  # For the snapshot folder and its files
 from typing import TYPE_CHECKING, Any  # For type hints and a bad mode
 
@@ -226,6 +229,7 @@ def test_no_temp_files_left(tmp_path: Path) -> None:
     other = hashlib.sha256(b"other").hexdigest()
     assert _all_files(tmp_path) == sorted(
         [
+            ".gitattributes",
             f"objects/{DIGEST[:2]}/{DIGEST}",
             f"objects/{other[:2]}/{other}",
             "entries/pkg/a.json",
@@ -796,6 +800,30 @@ def test_digest_is_fixed_and_covers_every_replayed_field(tmp_path: Path) -> None
     assert snap.digest() == digest
 
 
+def test_request_description_is_returned_and_left_out_of_the_digest(
+    tmp_path: Path,
+) -> None:
+    """This function checks that get returns the stored request, or an empty mapping, and that the digest ignores it."""
+    snap = _record(tmp_path)
+    plain = _put(snap)
+    assert plain.request == {}
+    digest = snap.digest()
+    described = _put(snap, request={"method": "GET", "accept_headers": {}})
+    assert described.request == {"method": "GET", "accept_headers": {}}
+    assert snap.get("pkg", "k1") == described
+    assert snap.digest() == digest
+    entry = tmp_path / "entries" / "pkg" / "k1.json"
+    data = json.loads(entry.read_text("utf-8"))
+    for odd in ({"request": None}, {"request": ["GET"]}, {}):
+        kept = {k: v for k, v in data.items() if k != "request"}
+        entry.write_text(json.dumps({**kept, **odd}), encoding="utf-8")
+        answer = snap.get("pkg", "k1")
+        assert answer is not None
+        assert answer.request == {}
+        assert snap.digest() == digest
+        assert snap.verify() == []
+
+
 def test_a_consistent_edit_passes_verify_but_not_the_digest(tmp_path: Path) -> None:
     """This function checks that an object edited with its entry is caught by the published digest only."""
     snap = _record(tmp_path)
@@ -863,3 +891,473 @@ def test_cli_list_escapes_control_characters(
     assert "\x1b" not in out
     assert out.rstrip("\n").endswith("https://x.test/\\x1b[2J\\x09data\\x9b")
     assert out.count("\t") == 5
+
+
+# --------------------------------------------------------------------------- #
+# Files Windows refuses for a moment, because another thread or program uses them
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """
+    This function records the waits instead of sleeping, with the Windows behaviour switched on.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patches after the test.
+
+    Returns:
+        list[float]: The waits asked for so far, in seconds.
+    """
+    seen: list[float] = []
+    monkeypatch.setattr("wrapkit._files._WINDOWS", True)
+    monkeypatch.setattr("wrapkit._files.time.sleep", seen.append)
+    return seen
+
+
+def _refuse(
+    monkeypatch: pytest.MonkeyPatch, method: str, name: str, times: int = 1_000
+) -> None:
+    """
+    This function makes a ``Path`` method fail for one file, as Windows does while the file is in use.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patch after the test.
+        method (str): ``"replace"`` (``name`` is then the file replaced) or
+            ``"read_bytes"``.
+        name (str): The file's name.
+        times (int): How many calls fail before the file is free.
+    """
+    real = getattr(Path, method)
+    left = [times]
+
+    def _method(self: Path, *args: Any) -> Any:
+        """This function refuses the named file until the failures are used up."""
+        path = args[0] if args else self
+        if path.name == name and left[0] > 0:
+            left[0] -= 1
+            raise PermissionError(13, "Access is denied", str(path))
+        return real(self, *args)
+
+    monkeypatch.setattr(Path, method, _method)
+
+
+@pytest.mark.parametrize("name", [DIGEST, "k1.json"])
+def test_put_waits_for_a_file_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float], name: str
+) -> None:
+    """This function checks that put tries again while Windows refuses to replace an object or an entry."""
+    snap = _record(tmp_path)
+    _refuse(monkeypatch, "replace", name, times=3)
+    stored = _put(snap)
+    assert len(waits) == 3
+    assert snap.get("pkg", "k1") == stored
+    assert snap.verify() == []
+    assert [f for f in _all_files(tmp_path) if f.endswith(".tmp")] == []
+
+
+def test_put_accepts_an_object_another_thread_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    """This function checks that an object that cannot be replaced is accepted when it already holds the bytes."""
+    snap = _record(tmp_path)
+    real_replace = Path.replace
+
+    def _replace(self: Path, target: Path) -> Path:
+        """This function stores the object as another thread would, and then refuses to replace it."""
+        if target.name == DIGEST:
+            target.write_bytes(BODY)
+            raise PermissionError(13, "Access is denied", str(target))
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _replace)
+    stored = _put(snap)
+    assert waits
+    assert snap.get("pkg", "k1") == stored
+    assert _all_files(tmp_path) == [
+        ".gitattributes",
+        "entries/pkg/k1.json",
+        f"objects/{DIGEST[:2]}/{DIGEST}",
+    ]
+
+
+@pytest.mark.parametrize("name", [DIGEST, "k1.json"])
+def test_put_raises_when_a_file_stays_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float], name: str
+) -> None:
+    """This function checks that a recording never loses an answer silently, and that no temp file stays."""
+    snap = _record(tmp_path)
+    earlier = _put(snap, content=b"earlier")
+    _object(tmp_path).parent.mkdir(exist_ok=True)
+    _object(tmp_path).write_bytes(b"damaged")
+    _refuse(monkeypatch, "replace", name)
+    with pytest.raises(PermissionError):
+        _put(snap)
+    assert 0 < sum(waits) <= 1.0
+    assert snap.get("pkg", "k1") == earlier
+    assert [f for f in _all_files(tmp_path) if f.endswith(".tmp")] == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing")
+def test_put_while_a_reader_holds_the_entry_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks a real reader: put waits until it closes the entry, or raises and changes nothing."""
+    snap = _record(tmp_path)
+    earlier = _put(snap)
+    entry = tmp_path / "entries" / "pkg" / "k1.json"
+    files = _all_files(tmp_path)
+    monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: None)
+    with entry.open("rb"):
+        with pytest.raises(PermissionError):
+            _put(snap, status=203)
+        assert snap.get("pkg", "k1") == earlier
+        assert _all_files(tmp_path) == files
+    with entry.open("rb") as reader:
+        # The reader closes the entry while put waits for the first time.
+        monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: reader.close())
+        later = _put(snap, status=203)
+    assert snap.get("pkg", "k1") == later
+    assert _all_files(tmp_path) == files
+
+
+@pytest.mark.parametrize("name", [DIGEST, "k1.json"])
+def test_replay_waits_for_a_file_being_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float], name: str
+) -> None:
+    """This function checks that a file Windows refuses to open for a moment is no miss and no damage."""
+    stored = _put(_record(tmp_path))
+    snap = Snapshot(tmp_path, "replay")
+    _refuse(monkeypatch, "read_bytes", name, times=3)
+    assert snap.require("pkg", "k1", "GET /data") == stored
+    assert len(waits) == 3
+    _refuse(monkeypatch, "read_bytes", name, times=3)
+    assert snap.verify() == []
+
+
+def test_replay_of_a_file_that_stays_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    """This function checks that an entry that cannot be read at all is still a miss, and an object still an error."""
+    _put(_record(tmp_path))
+    snap = Snapshot(tmp_path, "replay")
+    with monkeypatch.context() as patch:
+        _refuse(patch, "read_bytes", "k1.json")
+        with pytest.raises(SnapshotMiss):
+            snap.require("pkg", "k1", "GET /data")
+    _refuse(monkeypatch, "read_bytes", DIGEST)
+    with pytest.raises(ValueError, match="missing"):
+        snap.require("pkg", "k1", "GET /data")
+    assert waits
+
+
+# --------------------------------------------------------------------------- #
+# Snapshots committed to git
+# --------------------------------------------------------------------------- #
+
+RULES = b"/entries/** -text\n/objects/** -text\n"
+
+GIT = shutil.which("git")
+
+needs_git = pytest.mark.skipif(GIT is None, reason="git is not installed")
+
+#: Answers as APIs send them: with Unix, Windows and mixed line endings, and binary.
+ANSWERS = {
+    "unix": b"date,value\n2026,1\n",
+    "windows": b"date,value\r\n2026,1\r\n",
+    "mixed": b"date,value\r\n2026,1\n2027,2\r\n",
+    "json": b'{\n  "value": 1\n}\n',
+    "binary": b"\x00\r\n\x01\n",
+}
+
+
+def _git(folder: Path, *args: str) -> str:
+    """
+    This function runs git in a folder, with none of the user's or the computer's settings.
+
+    Args:
+        folder (Path): The working directory.
+        *args (str): The git arguments.
+
+    Returns:
+        str: What git printed.
+    """
+    assert GIT is not None
+    # GIT_* variables point git at another repository when a hook runs the
+    # tests; the home folder can hold settings and attributes of its own.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env |= {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "HOME": str(Path.home()),
+        "XDG_CONFIG_HOME": str(Path.home()),
+    }
+    author = ("-c", "user.name=a", "-c", "user.email=a@example.org")
+    command = [GIT, *author, *args]
+    done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - git, no shell
+        command, cwd=folder, env=env, check=True, capture_output=True, text=True
+    )
+    return done.stdout
+
+
+def _repository(folder: Path, autocrlf: str | None, rules: str = "") -> Path:
+    """
+    This function makes a git repository with a snapshot of :data:`ANSWERS`, not yet committed.
+
+    Args:
+        folder (Path): The repository, created here.
+        autocrlf (str | None): Its ``core.autocrlf``; unset when ``None``.
+        rules (str): What the repository's own ``.gitattributes`` holds.
+
+    Returns:
+        Path: The snapshot folder.
+    """
+    folder.mkdir()
+    _git(folder, "init", "-q")
+    if autocrlf is not None:
+        _git(folder, "config", "core.autocrlf", autocrlf)
+    if rules:
+        (folder / ".gitattributes").write_text(rules, encoding="utf-8", newline="\n")
+    snap = _record(folder / "snapshot")
+    for key, content in ANSWERS.items():
+        _put(snap, key=key, content=content)
+    return folder / "snapshot"
+
+
+def _commit_all(folder: Path) -> None:
+    """
+    This function commits everything in a repository.
+
+    Args:
+        folder (Path): The repository.
+    """
+    _git(folder, "add", "-A")
+    _git(folder, "commit", "-q", "-m", "snapshot")
+
+
+def _clone(folder: Path, autocrlf: str | None) -> Path:
+    """
+    This function clones a repository.
+
+    Args:
+        folder (Path): The repository.
+        autocrlf (str | None): ``core.autocrlf`` of the clone; unset when
+            ``None``.
+
+    Returns:
+        Path: The clone's snapshot folder.
+    """
+    clone = folder.with_name(folder.name + "-clone")
+    options = () if autocrlf is None else ("-c", f"core.autocrlf={autocrlf}")
+    _git(folder.parent, "clone", "-q", *options, folder.name, clone.name)
+    return clone / "snapshot"
+
+
+def _contents(folder: Path) -> dict[str, bytes]:
+    """
+    This function reads every file under a folder.
+
+    Args:
+        folder (Path): The folder.
+
+    Returns:
+        dict[str, bytes]: The files' bytes by relative path.
+    """
+    return {name: (folder / name).read_bytes() for name in _all_files(folder)}
+
+
+def _damaged(folder: Path) -> set[str]:
+    """
+    This function names the answers of :data:`ANSWERS` whose stored bytes have changed.
+
+    Args:
+        folder (Path): The snapshot folder.
+
+    Returns:
+        set[str]: Their keys.
+    """
+    return {
+        key
+        for key, content in ANSWERS.items()
+        if _object(folder, hashlib.sha256(content).hexdigest()).read_bytes() != content
+    }
+
+
+def test_recording_switches_off_line_ending_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that the first put, and only that one, writes .gitattributes, before the answer."""
+    written: list[str] = []
+    real_write = snapshot._write_atomic
+
+    def _write(path: Path, data: bytes) -> None:
+        """This function notes the files written, in order."""
+        written.append(path.name)
+        real_write(path, data)
+
+    monkeypatch.setattr(snapshot, "_write_atomic", _write)
+    snap = _record(tmp_path)
+    assert _all_files(tmp_path) == []
+    _put(snap)
+    _put(snap, key="k2")
+    assert written == [".gitattributes", DIGEST, "k1.json", "k2.json"]
+    text = (tmp_path / ".gitattributes").read_bytes()
+    assert text.startswith(b"# ")
+    assert text.endswith(b"\n/.gitattributes -text\n" + RULES)
+
+
+@needs_git
+def test_the_git_rules_leave_other_files_alone(tmp_path: Path) -> None:
+    """This function checks that a project recorded into its own root folder keeps its other files under git's rules."""
+    _put(_record(tmp_path))
+    _git(tmp_path, "init", "-q")
+    shown = _git(
+        tmp_path,
+        "check-attr",
+        "text",
+        "data.csv",
+        "sub/objects/a",
+        "objects/ab/c",
+        "entries/pkg/k.json",
+    )
+    assert [line.rpartition(" ")[2] for line in shown.splitlines()] == [
+        "unspecified",
+        "unspecified",
+        "unset",
+        "unset",
+    ]
+
+
+@pytest.mark.parametrize("rules", [b"", b"* text=auto\r\n"])
+def test_an_existing_gitattributes_is_left_alone(tmp_path: Path, rules: bytes) -> None:
+    """This function checks that a .gitattributes already in the folder keeps its content, even an empty one."""
+    (tmp_path / ".gitattributes").write_bytes(rules)
+    _put(_record(tmp_path))
+    assert (tmp_path / ".gitattributes").read_bytes() == rules
+
+
+def test_a_linked_gitattributes_is_left_alone(tmp_path: Path) -> None:
+    """This function checks that nothing is written through a .gitattributes that is a dangling symlink."""
+    folder = tmp_path / "snap"
+    snap = _record(folder)
+    _link_or_skip(folder / ".gitattributes", tmp_path / "outside")
+    _put(snap)
+    assert (folder / ".gitattributes").is_symlink()
+    assert not (tmp_path / "outside").exists()
+
+
+def test_a_gitattributes_that_cannot_be_written_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that recording goes on without .gitattributes, with one warning that says so."""
+
+    def _write(path: Path, data: bytes) -> None:
+        """This function fails for .gitattributes only."""
+        if path.name == ".gitattributes":
+            raise PermissionError(13, "Permission denied", str(path))
+        path.write_bytes(data)
+
+    monkeypatch.setattr(snapshot, "_write_atomic", _write)
+    snap = _record(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="wrapkit.snapshot"):
+        _put(snap)
+        _put(snap, key="k2")
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert ".gitattributes" in message
+    assert "'/entries/** -text' and '/objects/** -text'" in message
+    assert len(list(snap.entries())) == 2
+
+
+def test_a_snapshot_without_gitattributes_keeps_its_digest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """This function checks that .gitattributes counts for nothing in a snapshot, and that replay never adds it."""
+    snap = _record(tmp_path)
+    _put(snap)
+    (tmp_path / ".gitattributes").unlink()  # as wrapkit 0.11.8 and older left it
+    replay = Snapshot(tmp_path, "replay")
+    digest = replay.digest()
+    before = list(replay.entries())
+    assert snapshot.main(["list", str(tmp_path)]) == 0
+    listed = capsys.readouterr().out
+    assert _all_files(tmp_path) == [
+        "entries/pkg/k1.json",
+        f"objects/{DIGEST[:2]}/{DIGEST}",
+    ]
+    _put(_record(tmp_path))  # the same answer again, with this version
+    assert ".gitattributes" in _all_files(tmp_path)
+    assert replay.digest() == digest
+    assert list(replay.entries()) == before
+    assert replay.verify() == []
+    assert snapshot.main(["list", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == listed
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("author", "reader", "rules"),
+    [
+        ("true", None, ""),
+        (None, "true", ""),
+        (None, None, "* text=auto\n*.csv text eol=crlf\n*.json text eol=crlf\n"),
+        ("true", "true", "* text eol=crlf\n"),
+    ],
+)
+def test_a_committed_snapshot_survives_git(
+    tmp_path: Path, author: str | None, reader: str | None, rules: str
+) -> None:
+    """This function checks that a clone holds every file of the snapshot byte for byte, however git is set up."""
+    original = _repository(tmp_path / "repo", author, rules)
+    before = _contents(original)
+    _commit_all(tmp_path / "repo")
+    clone = _clone(tmp_path / "repo", reader)
+    assert _contents(clone) == before
+    assert Snapshot(clone).verify() == []
+    assert Snapshot(clone).digest() == Snapshot(original).digest()
+    assert not _git(clone, "status", "--porcelain")
+
+
+@needs_git
+def test_repair_from_the_original_folder(tmp_path: Path) -> None:
+    """This function runs the documented commands where the folder that recorded the snapshot is still sound."""
+    original = _repository(tmp_path / "repo", "true")
+    (original / ".gitattributes").unlink()  # as wrapkit 0.11.8 and older left it
+    before = _contents(original)
+    _commit_all(tmp_path / "repo")
+    assert Snapshot(original).verify() == []
+    (original / ".gitattributes").write_bytes(RULES)
+    _git(tmp_path / "repo", "add", "snapshot/.gitattributes")
+    _git(tmp_path / "repo", "add", "--renormalize", "snapshot")
+    _git(tmp_path / "repo", "commit", "-q", "-m", "Store the snapshot byte for byte")
+    clone = _clone(tmp_path / "repo", "true")
+    assert _contents(clone) | {".gitattributes": RULES} == {
+        **before,
+        ".gitattributes": RULES,
+    }
+    assert Snapshot(clone).verify() == []
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("author", "lost"), [(None, set()), ("true", {"windows", "mixed"})]
+)
+def test_repair_from_the_repository(
+    tmp_path: Path, author: str | None, lost: set[str]
+) -> None:
+    """This function runs the documented commands in a clone: an answer converted when it was committed stays lost."""
+    original = _repository(tmp_path / "repo", author)
+    (original / ".gitattributes").unlink()  # as wrapkit 0.11.8 and older left it
+    _commit_all(tmp_path / "repo")
+    clone = _clone(tmp_path / "repo", "true")
+    assert "unix" in _damaged(clone)
+    (clone / ".gitattributes").write_bytes(RULES)
+    repo = clone.parent
+    _git(repo, "add", "snapshot/.gitattributes")
+    _git(repo, "commit", "-q", "-m", "Store the snapshot byte for byte")
+    _git(repo, "rm", "-r", "-f", "-q", "snapshot")
+    _git(repo, "checkout", "HEAD", "--", "snapshot")
+    assert _damaged(clone) == lost
+    assert bool(Snapshot(clone).verify()) == bool(lost)
+    assert not _git(repo, "status", "--porcelain")
