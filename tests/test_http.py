@@ -4,18 +4,34 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the async loops and gathering concurrent waits
 import dataclasses  # For FrozenInstanceError and replace() on frozen types
+import io  # For request bodies that are files
 import itertools  # For pairwise() over the times two throttles send
+import json  # For reading and writing daily count files
 import logging  # For the logger and the levels the retry lines use
 import math  # For an uncapped max_wait and NaN growth or backoff values
+import os  # For a real pipe
+import random  # For the state of the user's random numbers
 import re  # For matching the worded DEBUG answer line
+import threading  # For clients of one key in several threads
 import time  # For the time of the requests written to a ledger file
-from typing import Any, cast  # For loosely typed fakes and casts to them
+from pathlib import Path  # For the folders of the daily count files
+from typing import TYPE_CHECKING, Any, cast  # For loosely typed fakes and casts to them
 
 import httpx  # For the async transport errors the loops retry or raise
 import pytest  # For fixtures, parametrisation and raises()
 import requests  # For the sync session and the transport errors it raises
+from requests.adapters import MaxRetryError  # For the error that ends urllib3's retries
 
-from wrapkit import http  # For the HTTP helpers under test
+from wrapkit import (
+    _files,  # ruff: ignore[import-private-name] - to switch the Windows retries on
+    http,  # For the HTTP helpers under test
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        AsyncIterator,  # For the type of an async body
+        Callable,  # For the types of the parametrised bodies
+    )
 
 
 class _Resp:
@@ -2220,3 +2236,1044 @@ def test_async_attempt_guard_is_held_only_around_the_send(
     get: Any = _AsyncSession([_Resp(200)])
     asyncio.run(http.aget_with_retries(get, "u", attempt_guard=guard))
     assert order == ["enter", "exit"]
+
+
+# --------------------------------------------------------------------------- #
+# The daily count file: in use elsewhere, shared by programs, odd clocks
+# --------------------------------------------------------------------------- #
+
+
+def _new_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    This function forgets the shared throttle state, as a new Python process starts without it.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patch after the test.
+    """
+    monkeypatch.setattr(http, "_SHARED", {})
+
+
+def _refuse(
+    monkeypatch: pytest.MonkeyPatch, method: str, times: int, error: OSError
+) -> None:
+    """
+    This function makes a ``Path`` method fail a number of times, with the Windows retries switched on.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patches after the test.
+        method (str): The method, ``"replace"`` or ``"read_bytes"``.
+        times (int): How many calls fail.
+        error (OSError): What they raise.
+    """
+    real = getattr(Path, method)
+    left = [times]
+
+    def _method(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if left[0] > 0:
+            left[0] -= 1
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(_files, "_WINDOWS", True)
+    monkeypatch.setattr(Path, method, _method)
+
+
+def _daily(per_day: int, folder: Path, key: str = "k") -> http.Throttle:
+    """
+    This function builds a throttle with a daily quota alone, which logs to ``wrapkit_http_test``.
+
+    Args:
+        per_day (int): The quota.
+        folder (Path): Where its count is kept.
+        key (str): The throttle key.
+
+    Returns:
+        http.Throttle: The throttle.
+    """
+    return http.Throttle(
+        logger=logging.getLogger("wrapkit_http_test"),
+        limit=http.RateLimit(per_day=per_day),
+        key=key,
+        ledger_dir=folder,
+    )
+
+
+def _saved(folder: Path, key: str = "k") -> list[float]:
+    """
+    This function reads a count file as wrapkit 0.11.8 and earlier do.
+
+    Args:
+        folder (Path): The ledger folder.
+        key (str): The throttle key.
+
+    Returns:
+        list[float]: The times in the file.
+    """
+    return [float(t) for t in json.loads((folder / f"{key}.json").read_text("utf-8"))]
+
+
+def test_ledger_save_is_tried_again_while_in_use(
+    clock: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a count file another program has open for a moment is still written."""
+    _refuse(monkeypatch, "replace", 3, PermissionError(13, "Access is denied"))
+    _daily(5, tmp_path).wait()
+    assert len(_saved(tmp_path)) == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["k.json"]
+    assert not caplog.records
+
+
+def test_ledger_save_stopped_by_ctrl_c_leaves_no_temp_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """This function checks that a save stopped half way leaves only the count of before."""
+    path = tmp_path / "host.json"
+    ledger = http._DayLedger(5, path)
+    ledger.record()
+    before = path.read_bytes()
+
+    def _interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "replace", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ledger.record()
+    assert [p.name for p in tmp_path.iterdir()] == ["host.json"]
+    assert path.read_bytes() == before
+
+
+def test_ledger_that_stays_in_use_does_not_stop_requests(
+    clock: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that requests go ahead on a count in memory, with one warning, and that it is saved later."""
+    throttle = _daily(4, tmp_path)
+    throttle.wait()
+    with monkeypatch.context() as patch:
+        _refuse(patch, "replace", 1_000, PermissionError(13, "Access is denied"))
+        throttle.wait()
+        waited = clock["t"]
+        throttle.wait()
+        assert clock["t"] == waited  # only the first refusal is worth a second
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "counted in memory only" in caplog.text
+    assert [p.name for p in tmp_path.iterdir()] == ["k.json"]
+    assert len(_saved(tmp_path)) == 1
+    throttle.wait()  # the file is free again
+    assert len(_saved(tmp_path)) == 4
+    with pytest.raises(http.QuotaExhausted, match="quota of 4"):
+        throttle.wait()
+
+
+def test_ledger_held_open_by_a_reader(clock: dict[str, Any], tmp_path: Path) -> None:
+    """This function checks a real open file, which Windows does not let the count file be replaced under."""
+    throttle = _daily(5, tmp_path)
+    throttle.wait()
+    with (tmp_path / "k.json").open(encoding="utf-8"):
+        throttle.wait()
+    throttle.wait()
+    assert len(_saved(tmp_path)) == 3
+    assert [p.name for p in tmp_path.iterdir()] == ["k.json"]
+
+
+@pytest.mark.parametrize("lasting", [False, True])
+def test_ledger_that_cannot_be_read_is_not_an_empty_one(
+    clock: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    lasting: bool,
+) -> None:
+    """This function checks that a file refused to a new program is read again, and never overwritten unread."""
+    before = [clock["t"] - 100.0, clock["t"] - 50.0]
+    (tmp_path / "k.json").write_text(json.dumps(before), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        _refuse(patch, "read_bytes", 1_000 if lasting else 3, PermissionError(13, "x"))
+        throttle = _daily(4, tmp_path)
+        throttle.wait()
+    assert len(caplog.records) == lasting
+    assert set(before) <= set(_saved(tmp_path))
+    throttle.wait()
+    assert len(_saved(tmp_path)) == 4
+    with pytest.raises(http.QuotaExhausted):
+        throttle.wait()
+
+
+def test_ledger_folder_that_cannot_be_made(
+    clock: dict[str, Any], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that a home folder that cannot be written costs a warning, not the request."""
+    (tmp_path / "cache").write_text("a file", encoding="utf-8")
+    throttle = _daily(2, tmp_path / "cache" / "rate_limits")
+    throttle.wait()
+    throttle.wait()
+    with pytest.raises(http.QuotaExhausted):
+        throttle.wait()
+    assert len(caplog.records) == 1
+
+
+def test_ledger_keeps_what_other_programs_counted(
+    clock: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that an idle program adds to the count of one that ran in the meantime."""
+    notebook = _daily(10, tmp_path)
+    notebook.wait()
+    _new_process(monkeypatch)
+    script = _daily(10, tmp_path)
+    for _ in range(6):
+        script.wait()
+    notebook.wait()
+    assert len(_saved(tmp_path)) == 8
+    _new_process(monkeypatch)
+    third = _daily(10, tmp_path)
+    third.wait()
+    third.wait()
+    for throttle in (notebook, script, third):
+        with pytest.raises(http.QuotaExhausted):
+            throttle.wait()
+
+
+def test_ledger_counts_each_request_once(
+    clock: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that reading the file back adds no request, and that a day-old one leaves the file."""
+    first = _daily(100, tmp_path)
+    _new_process(monkeypatch)
+    second = _daily(100, tmp_path)
+    for sent in range(1, 11):
+        first.wait()
+        second.wait()  # at the same time, to the clock
+        assert len(_saved(tmp_path)) == 2 * sent
+        clock["t"] += 1.0
+    clock["t"] += 86_394.0  # those of the first five seconds are a day old
+    first.wait()
+    assert len(_saved(tmp_path)) == 20 - 10 + 1
+
+
+def test_ledger_saved_by_another_program_during_the_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    This function checks that a count saved while this program writes its own is not replaced unseen.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+        tmp_path (Path): The pytest temporary directory.
+    """
+    path = tmp_path / "k.json"
+    mine, other = http._DayLedger(9, path), http._DayLedger(9, path)
+    mine.check()
+    other.check()
+    real, others = json.dumps, iter([other])
+
+    def _dumps(times: list[float]) -> str:
+        """This function lets the other program save first, once."""
+        for ledger in others:
+            ledger.record()
+        return real(times)
+
+    monkeypatch.setattr(json, "dumps", _dumps)
+    mine.record()
+    assert _saved(tmp_path) == sorted(mine.times)
+    assert len(mine.times) == 2
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"\x00" * 40,
+        b"[1.5, \xff\xfe",
+        b'{"a": 1}',
+        b"[1" + b"0" * 400 + b"]",
+        b"[" * 200_000,
+    ],
+)
+def test_damaged_ledger_starts_afresh(tmp_path: Path, content: bytes) -> None:
+    """
+    This function checks that a count file that is no list of times is replaced by a good one.
+
+    Args:
+        tmp_path (Path): The pytest temporary directory.
+        content (bytes): What the file holds, such as the zeros a power cut leaves.
+    """
+    (tmp_path / "k.json").write_bytes(content)
+    ledger = http._DayLedger(2, tmp_path / "k.json")
+    ledger.check()
+    ledger.record()
+    assert _saved(tmp_path) == ledger.times
+    assert len(ledger.times) == 1
+
+
+def test_ledger_survives_an_older_wrapkit(
+    clock: dict[str, Any], tmp_path: Path
+) -> None:
+    """This function checks that a file an older wrapkit overwrote, with its own count alone, is completed again."""
+    throttle = _daily(10, tmp_path)
+    for _ in range(3):
+        throttle.wait()
+    old = [clock["t"] - 5.0]  # 0.11.8 writes the list it loaded at its start
+    (tmp_path / "k.json").write_text(json.dumps(old), encoding="utf-8")
+    throttle.wait()
+    saved = _saved(tmp_path)
+    assert len(saved) == 5
+    assert old[0] in saved
+
+
+def test_quota_message_with_a_lowered_limit(
+    clock: dict[str, Any], tmp_path: Path
+) -> None:
+    """This function checks that the time in the message is when a request is really allowed."""
+    large = _daily(1000, tmp_path)
+    for _ in range(100):
+        large.wait()
+        clock["t"] += 600.0
+    small = _daily(10, tmp_path)
+    # Nine may stay: the tenth newest was sent 100 minutes ago.
+    with pytest.raises(http.QuotaExhausted, match=r"allowed in 22\.3 h"):
+        small.wait()
+    clock["t"] += 86_400.0 - 6_000.0 - 1.0
+    with pytest.raises(http.QuotaExhausted):
+        small.wait()
+    clock["t"] += 2.0
+    small.wait()
+
+
+def test_ledger_ignores_times_in_the_future(
+    clock: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a clock once a year ahead locks no quota: such times are dropped."""
+    now = clock["t"]
+    clock["t"] = now + 365 * 86_400.0
+    ahead = _daily(2, tmp_path)
+    ahead.wait()
+    ahead.wait()
+    clock["t"] = now
+    _new_process(monkeypatch)
+    throttle = _daily(2, tmp_path)
+    throttle.wait()
+    throttle.wait()
+    with pytest.raises(http.QuotaExhausted):
+        throttle.wait()
+
+
+@pytest.mark.parametrize("back", [10.0, 3_600.0, 86_000.0])
+def test_clock_set_back_erases_no_count(
+    clock: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, back: float
+) -> None:
+    """This function checks that a clock put back by up to a day does not allow the quota a second time."""
+    throttle = _daily(2, tmp_path)
+    throttle.wait()
+    throttle.wait()
+    clock["t"] -= back
+    with pytest.raises(http.QuotaExhausted):
+        throttle.wait()
+    _new_process(monkeypatch)
+    with pytest.raises(http.QuotaExhausted):
+        _daily(2, tmp_path).wait()
+    clock["t"] += back + 86_400.0
+    _daily(2, tmp_path).wait()
+
+
+def test_ledger_leaves_the_random_numbers_alone(tmp_path: Path) -> None:
+    """This function checks that a seeded script draws the same numbers whether or not requests are counted."""
+    state = random.getstate()
+    _daily(2, tmp_path).wait()
+    assert random.getstate() == state
+
+
+def test_ledger_tells_programs_apart_in_one_clock_step(
+    clock: dict[str, Any], tmp_path: Path
+) -> None:
+    """This function checks that two programs that send in the same step of the clock count as two requests."""
+    path = tmp_path / "k.json"
+    ledgers = [http._DayLedger(9, path), http._DayLedger(9, path)]
+    for ledger in ledgers:
+        ledger.record()  # neither has seen the other's request
+    times = _saved(tmp_path)
+    assert len(times) == 2
+    assert all(clock["t"] - 0.001 <= t <= clock["t"] for t in times)
+
+
+def test_ledger_shared_by_similar_keys_counts_both(
+    clock: dict[str, Any], tmp_path: Path
+) -> None:
+    """This function checks that two keys that give one file name lose no count: the quota is refused early, never late."""
+    del clock
+    first, second = (_daily(3, tmp_path, key) for key in ("h.org/a", "h.org_a"))
+    first.wait()
+    second.wait()
+    first.wait()
+    with pytest.raises(http.QuotaExhausted):
+        second.wait()
+    assert len(_saved(tmp_path, "h.org_a")) == 3
+
+
+# --------------------------------------------------------------------------- #
+# One limit for blocking and async clients, threads and event loops
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def released(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """
+    This function notes when each request is let through, on a clock finer than ``time.monotonic``.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patches after the test.
+
+    Returns:
+        list[float]: The times, in seconds.
+    """
+    times: list[float] = []
+    real = http.Throttle._admit
+
+    def _admit(self: http.Throttle) -> None:
+        real(self)
+        times.append(time.perf_counter())
+
+    monkeypatch.setattr(http.Throttle, "_admit", _admit)
+    monkeypatch.setattr(http, "_SHARED", {})
+    return times
+
+
+def _crowd(limit: http.RateLimit, folder: Path, each: int) -> int:
+    """
+    This function sends requests of one key from two threads and from the event loops of two more.
+
+    Args:
+        limit (http.RateLimit): The limit they share.
+        folder (Path): Where a daily count is kept.
+        each (int): How many requests each of the four asks for.
+
+    Returns:
+        int: How many were refused.
+    """
+    refused: list[int] = []
+
+    def _blocking() -> None:
+        throttle = http.Throttle(limit=limit, key="crowd", ledger_dir=folder)
+        for _ in range(each):
+            try:
+                throttle.wait()
+            except http.QuotaExhausted:
+                refused.append(1)
+
+    async def _one(throttle: http.AsyncThrottle) -> None:
+        try:
+            await throttle.await_turn()
+        except http.QuotaExhausted:
+            refused.append(1)
+
+    async def _loop() -> None:
+        throttle = http.AsyncThrottle(limit=limit, key="crowd", ledger_dir=folder)
+        await asyncio.gather(*(_one(throttle) for _ in range(each)))
+
+    jobs = [_blocking, _blocking, lambda: asyncio.run(_loop())]
+    jobs.append(jobs[-1])
+    threads = [threading.Thread(target=job) for job in jobs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return len(refused)
+
+
+def test_threads_and_loops_keep_one_spacing(
+    released: list[float], tmp_path: Path
+) -> None:
+    """This function checks that blocking and async clients of one key never send closer together than the limit."""
+    interval = 0.05
+    assert _crowd(http.RateLimit(requests_per_second=20), tmp_path, 4) == 0
+    assert len(released) == 16
+    gaps = [b - a for a, b in itertools.pairwise(released)]
+    # time.monotonic moves in steps of 1/64 s on Windows before Python 3.13.
+    assert min(gaps) > interval - 0.02
+    assert released[-1] - released[0] > 15 * interval - 0.02
+
+
+def test_threads_and_loops_share_the_daily_quota(
+    released: list[float], tmp_path: Path
+) -> None:
+    """This function checks that blocking and async clients of one key send exactly the daily quota together."""
+    limit = http.RateLimit(requests_per_second=200, per_day=9)
+    assert _crowd(limit, tmp_path, 6) == 24 - 9
+    assert len(released) == 9
+    assert len(_saved(tmp_path, "crowd")) == 9
+
+
+def test_blocking_wait_holds_no_lock_a_loop_needs(
+    clock: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a client asleep in a thread does not stop the event loop of another."""
+    limit = http.RateLimit(requests_per_second=0.5, per_day=100)
+    blocking = http.Throttle(limit=limit, key="host")
+    blocking.wait()
+    asleep, wake = threading.Event(), threading.Event()
+
+    def _sleep(seconds: float) -> None:
+        asleep.set()
+        assert wake.wait(10)
+        clock["t"] += seconds
+
+    monkeypatch.setattr(time, "sleep", _sleep)
+    thread = threading.Thread(target=blocking.wait, daemon=True)
+    thread.start()
+    assert asleep.wait(10)
+    free = blocking._state.lock.acquire(timeout=1)
+    assert free
+    blocking._state.lock.release()
+    asyncio.run(http.AsyncThrottle(limit=limit, key="host").await_turn())
+    assert clock["sleeps"] == [4.0]  # behind the thread, which goes after 2 s
+    wake.set()
+    thread.join(10)
+    assert not thread.is_alive()
+
+
+def test_waits_of_two_kinds_go_in_order(clock: dict[str, Any]) -> None:
+    """This function checks that waits that began in turn end in turn, whatever the pace each client asked for."""
+    slow = http.Throttle(0.1, key="host")
+    fast = http.AsyncThrottle(1.0, key="host")
+    slow.wait()
+    first, second = slow._waits(), fast._waits()
+    assert next(first) == 10.0
+    assert next(second) == 11.0
+    clock["t"] += 10.0
+    assert list(first) == []
+    clock["t"] += 1.0
+    assert list(second) == []
+    assert slow._state.last == clock["t"]
+    assert slow._state.waiting == []
+
+
+def test_a_late_wait_is_overtaken_but_never_bunches(clock: dict[str, Any]) -> None:
+    """This function checks that a request that wakes late lets the next one go, then waits a full interval after it."""
+    late, prompt = http.Throttle(1.0, key="host"), http.AsyncThrottle(1.0, key="host")
+    late.wait()
+    first, second = late._waits(), prompt._waits()
+    assert (next(first), next(second)) == (1.0, 2.0)
+    clock["t"] += 2.25  # the first should have gone 1.25 s ago
+    assert list(second) == []
+    clock["t"] += 0.25
+    assert next(first) == 0.75
+    # One that comes now goes behind both.
+    third = prompt._waits()
+    assert next(third) == 1.75
+    clock["t"] += 0.75
+    assert list(first) == []
+    clock["t"] += 1.0
+    assert list(third) == []
+
+
+def test_a_wait_that_never_ends_holds_nobody_up(clock: dict[str, Any]) -> None:
+    """This function checks that requests go on at the full rate past one whose event loop is blocked."""
+    stuck, other = http.AsyncThrottle(1.0, key="host"), http.Throttle(1.0, key="host")
+    other.wait()
+    waits = stuck._waits()
+    assert next(waits) == 1.0
+    for _ in range(4):
+        other.wait()
+    assert clock["sleeps"] == [2.0, 1.0, 1.0, 1.0]
+    waits.close()
+    assert other._state.waiting == []
+
+
+def test_blocking_call_inside_a_waiting_loop() -> None:
+    """This function checks that a blocking client used in a loop where an async one waits does not lock up."""
+    limit = http.RateLimit(requests_per_second=20)
+    blocking = http.Throttle(limit=limit)
+    waiting = http.AsyncThrottle(limit=limit)
+    waiting._state = blocking._state  # as if of one key
+
+    async def _run() -> None:
+        blocking.wait()
+        task = asyncio.create_task(waiting.await_turn())
+        await asyncio.sleep(0)
+        blocking.wait()
+        await task
+
+    asyncio.run(asyncio.wait_for(_run(), 10))
+    assert blocking._state.sent == 3
+
+
+def test_cancelled_wait_takes_no_slot(clock: dict[str, Any], tmp_path: Path) -> None:
+    """This function checks that a cancelled async wait uses neither a slot nor the daily quota."""
+    limit = http.RateLimit(requests_per_second=0.5, per_day=2)
+    throttle = http.AsyncThrottle(limit=limit, key="host", ledger_dir=tmp_path)
+
+    async def _run() -> None:
+        await throttle.await_turn()
+        with pytest.MonkeyPatch.context() as patch:
+            never: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            patch.setattr(asyncio, "sleep", lambda _seconds: never)
+            task = asyncio.ensure_future(throttle.await_turn())
+            queued = asyncio.ensure_future(throttle.await_turn())
+            for _ in range(3):
+                await asyncio.wait([asyncio.ensure_future(_nothing())])
+            assert len(throttle._state.waiting) == 1
+            for each in (queued, task):
+                each.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await each
+        assert throttle._state.waiting == []
+        assert len(_saved(tmp_path, "host")) == 1
+        await throttle.await_turn()
+
+    async def _nothing() -> None:
+        """This function lets the other tasks of the loop run."""
+
+    asyncio.run(_run())
+    assert clock["sleeps"] == [2.0]
+    with pytest.raises(http.QuotaExhausted):
+        asyncio.run(throttle.await_turn())
+
+
+# --------------------------------------------------------------------------- #
+# The waits of a policy, in the loops and in the adapter
+# --------------------------------------------------------------------------- #
+
+
+class WindowPolicy(http.RetryPolicy):
+    """This class is a policy that waits out a one-minute window after a 429."""
+
+    def wait(
+        self, attempt: int, status: int | None = None, retry_after: str | None = None
+    ) -> float:
+        """
+        This method returns the plain wait, of at least a minute after a 429.
+
+        Args:
+            attempt (int): The attempt that just failed.
+            status (int | None): Its HTTP status.
+            retry_after (str | None): Its ``Retry-After`` header.
+
+        Returns:
+            float: Seconds to wait.
+        """
+        plain = super().wait(attempt, status, retry_after)
+        return max(plain, 60.0) if status == 429 else plain
+
+
+def test_abandoned_wait_ends_inside_a_held_lock(clock: dict[str, Any]) -> None:
+    """
+    This function checks that a wait can end while its own thread holds the key's lock.
+
+    The garbage collector ends the waits of a stopped event loop, in whatever
+    thread and code it runs.
+    """
+    throttle = http.Throttle(limit=http.RateLimit(requests_per_second=0.5), key="host")
+    throttle.wait()
+    waits = throttle._waits()
+    assert next(waits) == pytest.approx(2.0)
+
+    def _collect() -> None:
+        """This function ends the wait as the collector would."""
+        with throttle._state.lock:
+            waits.close()
+
+    thread = threading.Thread(target=_collect, daemon=True)
+    thread.start()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    assert throttle._state.waiting == []
+    throttle.wait()
+    assert clock["sleeps"] == [2.0]
+
+
+@pytest.mark.parametrize("header", [None, "5", "0"])
+def test_adapter_uses_an_overridden_wait(
+    sleeps: list[float], pool: list[Any], header: str | None
+) -> None:
+    """This function checks that urllib3's retries take the wait of a policy that overrides it, as the loops do."""
+    policy = WindowPolicy(jitter=False)
+    loop: Any = _Session([_Resp(429, header), _Resp(503), _Resp(200)])
+    http.get_with_retries(loop, "u", policy=policy)
+    assert sleeps == [60.0, 2.0]
+    sleeps.clear()
+    headers: dict[str, Any] = {"Retry_After": header} if header else {}
+    pool.extend([_u3(429, **headers), ConnectionResetError("gone"), _u3(200)])
+    with http.adapter_session(None, policy) as session:
+        assert session.get("http://x/").status_code == 200
+    assert sleeps == [60.0, 2.0]
+
+
+def test_retry_after_zero_backs_off(sleeps: list[float], pool: list[Any]) -> None:
+    """This function checks that Retry-After: 0 counts as no header, in the loops and in the adapter."""
+    session: Any = _Session([_Resp(503, "0") for _ in range(5)])
+    http.get_with_retries(session, "u", policy=EXACT)
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+    sleeps.clear()
+    pool.extend(_u3(503, Retry_After="0") for _ in range(5))
+    with http.adapter_session(None, EXACT) as built:
+        assert built.get("http://x/").status_code == 503
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+    window = http.RetryPolicy(default_retry_after=60.0)
+    assert window.retry_after(429, "0 seconds") == 60.0
+    assert window.retry_after(429, "0.5") == 0.5
+
+
+def test_backoff_does_not_overflow() -> None:
+    """This function checks that the wait after very many failures is the cap, and stays 0 without a backoff."""
+    assert EXACT.wait(5_000) == 30.0
+    assert http.RetryPolicy(growth=10, jitter=False).wait(400) == 30.0
+    assert http.RetryPolicy(backoff=0.0).wait(5_000) == 0.0
+    assert http.RetryPolicy(retry_after_floor=True).wait(5_000, 429, "40") == 40.0
+
+
+@pytest.mark.parametrize(
+    ("header", "policy", "text"),
+    [
+        (None, http.RetryPolicy(default_retry_after=3600.0), "3600s"),
+        ("21724 sec", http.RetryPolicy(), "21724s"),
+        ("900 seconds", http.RetryPolicy(), "900s"),
+        ("300", http.RetryPolicy(), "300s"),
+        ("300.5", http.RetryPolicy(), "300.5s"),
+    ],
+)
+def test_give_up_messages_name_seconds(
+    sleeps: list[float],
+    caplog: pytest.LogCaptureFixture,
+    header: str | None,
+    policy: http.RetryPolicy,
+    text: str,
+) -> None:
+    """This function checks that the warning and the adapter's error give the seconds read, whatever the header holds."""
+    session: Any = _Session([_Resp(429, header)])
+    lg = logging.getLogger("wrapkit_http_test")
+    http.get_with_retries(session, "u", policy=policy, logger=lg, label="x")
+    assert f"x: server asks to retry after {text}, longer than" in caplog.text
+    retry = http.ThrottledRetry.from_policy(policy)
+    headers: dict[str, Any] = {"Retry_After": header} if header else {}
+    with pytest.raises(MaxRetryError, match=rf"Retry-After {re.escape(text)} is too"):
+        retry.increment("GET", "/x", response=_u3(429, **headers))
+
+
+# --------------------------------------------------------------------------- #
+# Transport errors: a certificate error already being handled, a proxy
+# --------------------------------------------------------------------------- #
+
+
+def test_outer_certificate_error_does_not_stop_retries(
+    sleeps: list[float], pool: list[Any]
+) -> None:
+    """This function checks that a request made while a certificate error is handled is retried like any other."""
+
+    async def _fallback() -> int:
+        """This function handles a certificate error of its own, then asks another host."""
+        session: Any = _DroppingAsync()
+        try:
+            raise _cert_failure_requests()
+        except requests.RequestException:
+            return (await http.aget_with_retries(session, "u")).status_code
+
+    try:
+        raise _cert_failure_requests()
+    except requests.RequestException:
+        assert http.get_with_retries(cast("Any", _Dropping()), "u").status_code == 200
+        pool.extend([ConnectionResetError("dropped"), _u3(200)])
+        with http.adapter_session(None) as session:
+            assert session.get("http://x/").status_code == 200
+    assert asyncio.run(_fallback()) == 200
+    assert len(sleeps) == 3
+
+
+class _Dropping:
+    """This class is a session whose first request finds the connection dropped."""
+
+    def __init__(self) -> None:
+        """This method starts before the first request."""
+        self.calls = 0
+
+    def get(self, *_: Any, **__: Any) -> Any:
+        """
+        This method drops the first request, raised here so Python links it to the error being handled.
+
+        Args:
+            *_ (Any): Ignored.
+            **__ (Any): Ignored.
+
+        Returns:
+            Any: A 200.
+
+        Raises:
+            requests.ConnectionError: The first time.
+        """
+        self.calls += 1
+        if self.calls == 1:
+            msg = "dropped"
+            raise requests.ConnectionError(msg)
+        return _Resp(200)
+
+
+class _DroppingAsync:
+    """This class is the async twin of :class:`_Dropping`."""
+
+    def __init__(self) -> None:
+        """This method starts before the first request."""
+        self.calls = 0
+
+    async def get(self, *_: Any, **__: Any) -> Any:
+        """
+        This method drops the first request.
+
+        Args:
+            *_ (Any): Ignored.
+            **__ (Any): Ignored.
+
+        Returns:
+            Any: A 200.
+
+        Raises:
+            httpx.ReadError: The first time.
+        """
+        self.calls += 1
+        if self.calls == 1:
+            msg = "dropped"
+            raise httpx.ReadError(msg)
+        return _Resp(200)
+
+
+def test_certificate_error_found_through_its_context(sleeps: list[float]) -> None:
+    """This function checks that an error raised while handling the request's own certificate failure is not retried."""
+    import ssl  # For the certificate error the session handles
+
+    def _get(*_: Any, **__: Any) -> Any:
+        """This function raises a plain connection error while it handles a certificate error."""
+        try:
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed")
+        except ssl.SSLError:
+            msg = "cannot connect"
+            raise requests.ConnectionError(msg)  # ruff: ignore[raise-without-from-inside-except] - the link under test
+
+    session = requests.Session()
+    session.get = _get  # type: ignore[method-assign]
+    with session, pytest.raises(requests.ConnectionError, match="cannot connect"):
+        http.get_with_retries(session, "u")
+    assert sleeps == []
+
+
+def test_proxy_error_is_retried_async(sleeps: list[float]) -> None:
+    """This function checks that httpx's proxy failures are retried, as those of requests are."""
+    asession: Any = _AsyncSession([httpx.ProxyError("503 Busy"), _Resp(200)])
+    assert asyncio.run(http.aget_with_retries(asession, "u")).status_code == 200
+    session: Any = _Session([requests.exceptions.ProxyError("503 Busy"), _Resp(200)])
+    assert http.get_with_retries(session, "u").status_code == 200
+    assert len(sleeps) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Bodies that can be read only once
+# --------------------------------------------------------------------------- #
+
+
+class _Reader:
+    """This class is a session, blocking or async, that reads each body to its end as a real one does."""
+
+    def __init__(self, script: list[Any]) -> None:
+        """
+        This method keeps the script.
+
+        Args:
+            script (list[Any]): Responses to return or exceptions to raise.
+        """
+        self.script = script
+        self.bodies: list[bytes] = []
+
+    def request(self, method: str, *_: Any, **kwargs: Any) -> Any:
+        """
+        This method prepares the request with ``requests``, reads its body and answers from the script.
+
+        Args:
+            method (str): The method.
+            *_ (Any): The URL, ignored.
+            **kwargs (Any): The body, as ``data`` or ``files``.
+
+        Returns:
+            Any: The next response.
+
+        Raises:
+            Exception: The next scripted exception.
+        """
+        built = requests.Request(
+            method, "http://x/", data=kwargs.get("data"), files=kwargs.get("files")
+        ).prepare()
+        body: Any = built.body
+        if hasattr(body, "read"):
+            body = body.read()
+        elif not isinstance(body, bytes | str | None):
+            body = b"".join(body)
+        self.bodies.append(body.encode() if isinstance(body, str) else body)
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _Pipe(io.RawIOBase):
+    """This class is a file that can be read but not moved back: ``tell`` and ``seek`` raise."""
+
+    def __init__(self, content: bytes) -> None:
+        """
+        This method keeps the content.
+
+        Args:
+            content (bytes): What the pipe holds.
+        """
+        self.content = content
+
+    def readinto(self, buffer: Any) -> int:
+        """
+        This method moves content into a buffer, once.
+
+        Args:
+            buffer (Any): Where to.
+
+        Returns:
+            int: The bytes moved.
+        """
+        part, self.content = self.content[: len(buffer)], self.content[len(buffer) :]
+        buffer[: len(part)] = part
+        return len(part)
+
+
+def test_file_body_is_sent_whole_again(sleeps: list[float]) -> None:
+    """This function checks that a file is put back where it stood, after an answer or an error, before each retry."""
+    file = io.BytesIO(b"skipped;SELECT 1")
+    file.seek(8)
+    session: Any = _Reader([_Resp(503), requests.ConnectionError("cut"), _Resp(200)])
+    resp = http.request_with_retries(session, "POST", "u", data=file)
+    assert resp.status_code == 200
+    assert session.bodies == [b"SELECT 1"] * 3
+    assert len(sleeps) == 2
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        lambda f: {"part": f},
+        lambda f: {"part": ("name.csv", f, "text/csv")},
+        lambda f: [("a", ("a.csv", b"x")), ("part", ("name.csv", f))],
+    ],
+)
+def test_files_are_sent_whole_again(
+    sleeps: list[float], files: Callable[[io.BytesIO], Any]
+) -> None:
+    """This function checks that the files of a multipart body are rewound, in every form ``files=`` takes."""
+    session: Any = _Reader([_Resp(503), _Resp(200)])
+    form = files(io.BytesIO(b"1;2;3"))
+    assert (
+        http.request_with_retries(session, "POST", "u", files=form).status_code == 200
+    )
+    assert [b"1;2;3" in body for body in session.bodies] == [True, True]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        lambda: {"data": (part for part in [b"SELECT", b" 1"])},
+        lambda: {"data": iter([b"SELECT", b" 1"])},
+        lambda: {"data": _Pipe(b"SELECT 1")},
+        lambda: {"files": {"part": ("p", _Pipe(b"SELECT 1"))}},
+        lambda: {"data": {"query": (part for part in ["SELECT 1"])}},
+    ],
+)
+def test_body_that_cannot_be_rewound_is_not_retried(
+    sleeps: list[float], caplog: pytest.LogCaptureFixture, body: Callable[[], Any]
+) -> None:
+    """This function checks that a body used up by the first attempt is never sent empty: its outcome is final."""
+    lg = logging.getLogger("wrapkit_http_test")
+    session: Any = _Reader([_Resp(503), _Resp(200)])
+    resp = http.request_with_retries(
+        session, "POST", "u", logger=lg, label="x", **body()
+    )
+    assert resp.status_code == 503
+    assert "x: the request body cannot be sent again; not retrying" in caplog.text
+    dropped: Any = _Reader([requests.ConnectionError("cut"), _Resp(200)])
+    with pytest.raises(requests.ConnectionError, match="cut"):
+        http.request_with_retries(dropped, "POST", "u", **body())
+    asked: Any = _Reader([_Resp(200), _Resp(200)])
+    http.request_with_retries(
+        asked, "POST", "u", retry_answer=lambda _resp, _n: 1.0, **body()
+    )
+    assert [len(s.bodies) for s in (session, dropped, asked)] == [1, 1, 1]
+    assert sleeps == []
+
+
+def test_only_a_file_on_disk_can_be_rewound(
+    sleeps: list[float], tmp_path: Path
+) -> None:
+    """This function checks a real file, sent whole again, and a real pipe, which on Windows only claims to be rewound."""
+    path = tmp_path / "body"
+    path.write_bytes(b"SELECT 1")
+    reading, writing = os.pipe()
+    with os.fdopen(writing, "wb") as end:
+        end.write(b"SELECT 1")
+    with path.open("rb") as file, os.fdopen(reading, "rb") as pipe:
+        for body, sent in ((file, 2), (pipe, 1)):
+            session: Any = _Reader([_Resp(503), _Resp(200)])
+            http.request_with_retries(session, "POST", "u", data=body)
+            assert session.bodies == [b"SELECT 1"] * sent
+    assert len(sleeps) == 1
+
+
+def test_untouched_generator_is_retried(sleeps: list[float]) -> None:
+    """This function checks that a generator the failed attempt never started is sent on the next one."""
+
+    class _Refused(_Reader):
+        """This class is a session whose first connection is refused before anything is sent."""
+
+        def request(self, method: str, *_: Any, **kwargs: Any) -> Any:
+            """This method raises for the first request, then behaves as its parent does."""
+            if len(self.script) == 2:
+                raise self.script.pop(0)
+            return super().request(method, **kwargs)
+
+    session: Any = _Refused([requests.ConnectionError("refused"), _Resp(200)])
+    body = (part for part in [b"SELECT", b" 1"])
+    http.request_with_retries(session, "POST", "u", data=body)
+    assert session.bodies == [b"SELECT 1"]
+    assert len(sleeps) == 1
+
+
+def test_plain_bodies_are_retried_as_before(sleeps: list[float]) -> None:
+    """This function checks that text, bytes, mappings and lists are sent again, and are not looked into for errors."""
+    for data in ("a=1", b"a=1", {"a": 1}, [("a", 1)], {"a": ["1"]}):
+        session: Any = _Reader([_Resp(503), _Resp(200)])
+        http.request_with_retries(session, "POST", "u", data=data)
+        assert session.bodies == [b"a=1"] * 2
+
+
+def test_async_bodies(sleeps: list[float]) -> None:
+    """This function checks the async loop: an async generator is sent once, a file of a form is rewound."""
+
+    class _AsyncReader:
+        """This class is an async client that reads each body with httpx's own encoder."""
+
+        def __init__(self) -> None:
+            """This method starts before the first request."""
+            self.bodies: list[bytes] = []
+
+        async def request(self, method: str, *_: Any, **kwargs: Any) -> Any:
+            """This method reads the body and answers 503, then 200."""
+            built = httpx.Request(method, "http://x/", **kwargs)
+            self.bodies.append(await built.aread())
+            return _Resp(503 if len(self.bodies) == 1 else 200)
+
+    async def _parts() -> AsyncIterator[bytes]:
+        """This function is a body in two parts."""
+        yield b"SELECT"
+        yield b" 1"
+
+    once: Any = _AsyncReader()
+    resp = asyncio.run(http.arequest_with_retries(once, "POST", "u", content=_parts()))
+    assert (resp.status_code, once.bodies) == (503, [b"SELECT 1"])
+    form: Any = _AsyncReader()
+    files = {"part": ("name.csv", io.BytesIO(b"1;2;3"))}
+    resp = asyncio.run(http.arequest_with_retries(form, "POST", "u", files=files))
+    assert resp.status_code == 200
+    assert [b"1;2;3" in body for body in form.bodies] == [True, True]

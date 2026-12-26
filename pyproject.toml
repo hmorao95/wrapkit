@@ -93,6 +93,9 @@ packages = ["src/wrapkit"]
 # openpyxl (Excel) and pyarrow (Parquet) are used at runtime by pandas, not
 # imported directly.
 DEP002 = ["openpyxl", "pyarrow"]
+# urllib3 comes with requests, which declares the versions it works with: the
+# raw stream of a requests answer is an urllib3 answer.
+DEP003 = ["urllib3"]
 
 # --------------------------------------------------------------------------- #
 # codespell

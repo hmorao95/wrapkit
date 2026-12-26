@@ -2,16 +2,26 @@
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import collections  # For a text whose items are of its own kind
+import datetime as dt  # For a date in a list
+import enum  # For flags, whose items are of their own kind
 import logging  # For the test loggers and caplog levels
 import os  # For utime, getpid, mkfifo and the OS name
+import shutil  # For deleting a cache folder
 import stat  # For checking file modes and regular files
 import sys  # For skipping the FIFO test on Windows
 import time  # For dating entries in the past and the future
 from pathlib import Path  # For the cache paths and the real Path.replace
+from typing import TYPE_CHECKING, Any  # For parameter values and type-only imports
 
+import numpy as np  # For arrays as parameter values
+import pandas as pd  # For Series and indexes as parameter values
 import pytest  # For fixtures, parametrize, skips and raises
 
 from wrapkit import cache  # For the module under test
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator  # For the type of a value's items
 
 
 def _temp_files(directory: Path) -> list[str]:
@@ -137,6 +147,32 @@ def test_disk_cache_unreadable_entry_is_a_miss(
     assert "unreadable" in caplog.text
     store.put("e", [], {"a": [1, 2]})
     assert store.get("e", []) == (True, {"a": [1, 2]})
+
+
+def test_disk_cache_entry_nested_too_deeply_is_a_miss(tmp_path: Path) -> None:
+    """This function checks that a file JSON cannot read for its depth is a miss, not a RecursionError."""
+    store = cache.DiskCache(tmp_path, 60.0)
+    file = store.path("e", [])
+    assert file is not None
+    file.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    assert store.get("e", []) == (False, None)
+
+
+def test_disk_cache_folder_deleted_in_use_is_made_again(tmp_path: Path) -> None:
+    """This function checks that a cache cleared by deleting its folder stores answers again."""
+    folder = tmp_path / "a" / "cache"
+    store = cache.DiskCache(folder, 60.0)
+    store.put("e", [], {"a": 1})
+    shutil.rmtree(tmp_path / "a")
+    assert store.get("e", []) == (False, None)
+    store.put("e", [], {"a": 2})
+    assert store.get("e", []) == (True, {"a": 2})
+    # Something else in its place is an error, and is left alone.
+    shutil.rmtree(folder)
+    folder.write_text("a file", encoding="utf-8")
+    with pytest.raises(OSError, match="cache"):
+        store.put("e", [], {"a": 3})
+    assert folder.read_text("utf-8") == "a file"
 
 
 def test_disk_cache_put_leaves_no_partial_file(
@@ -405,6 +441,185 @@ def test_cache_key_names_the_default_file(tmp_path: Path) -> None:
     assert store.key("e", [("k", "x"), ("a", "1")]) == key
 
 
+class Codes:
+    """This class holds codes and has no text of its own, so it prints as its memory address."""
+
+    def __init__(self, *codes: str) -> None:
+        """
+        This method keeps the codes.
+
+        Args:
+            *codes (str): The codes.
+        """
+        self.codes = codes
+
+    def __iter__(self) -> Iterator[str]:
+        """
+        This method goes through the codes.
+
+        Returns:
+            Iterator[str]: The codes.
+        """
+        return iter(self.codes)
+
+
+class Scope(enum.Flag):
+    """This class is a flag: its members are made of members."""
+
+    READ = 1
+    WRITE = 2
+
+
+class Mode(enum.IntFlag):
+    """This class is a flag that is a number too."""
+
+    A = 1
+    B = 2
+
+
+def _key(value: Any) -> str:
+    """
+    This function returns the key of a request with one parameter.
+
+    Args:
+        value (Any): The parameter's value.
+
+    Returns:
+        str: The key.
+    """
+    return cache.cache_key("e", [("id", value)])
+
+
+# Two arrays that differ in the middle, which str() leaves out.
+LONG = np.arange(1100)
+LONG_CHANGED = np.where(LONG == 550, 0, LONG)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (LONG, LONG_CHANGED),
+        (LONG.reshape(1, 1100), LONG_CHANGED.reshape(1, 1100)),
+        ([LONG], [LONG_CHANGED]),
+        ({"a": LONG}.values(), {"a": LONG_CHANGED}.values()),
+        (pd.Series(LONG[:100]), pd.Series(np.where(LONG[:100] == 50, 0, LONG[:100]))),
+        (pd.Index(LONG.astype(str)), pd.Index(LONG_CHANGED.astype(str))),
+        (pd.Series(["a" * 60 + "b"]), pd.Series(["a" * 60 + "c"])),
+        (np.array([0.123456789012]), np.array([0.123456789013])),
+        (pd.Series([0.12345678]), pd.Series([0.12345679])),
+        (pd.Series([1234567890.1]), pd.Series([1234567890.2])),
+        (np.array([[0.1], [12345678.25]]), np.array([[0.1], [12345678.24]])),
+        (pd.Series(["K1", "K10", " K1"]), pd.Series(["K1", "K10", "K1"])),
+        (pd.Series([None, "a"], dtype=object), pd.Series(["None", "a"], dtype=object)),
+        (Codes("a", "b"), Codes("a", "c")),
+        (
+            pd.Series([pd.Series([1, 2]), *range(99)]),
+            pd.Series([pd.Series([1, 2]), *range(50), 0, *range(51, 99)]),
+        ),
+    ],
+    ids=[
+        "array",
+        "two dimensions",
+        "array in a list",
+        "array in a view",
+        "Series",
+        "Index",
+        "long text",
+        "rounded array",
+        "rounded Series",
+        "large number in a Series",
+        "rounded in two dimensions",
+        "leading blank",
+        "None and its name",
+        "no text",
+        "Series in a Series",
+    ],
+)
+def test_values_whose_text_is_cut_have_their_own_key(one: Any, other: Any) -> None:
+    """This function checks that two values differ in the key where str() cuts, rounds or gives an address."""
+    assert _key(one) != _key(other)
+
+
+@pytest.mark.parametrize("length", [2, 1100])
+def test_array_has_the_key_of_its_items(length: int) -> None:
+    """This function checks that an array, a Series and an index have the key of the texts they are sent as."""
+    numbers = np.arange(length)
+    sent = [str(item) for item in range(length)]
+    for value in (
+        numbers,
+        numbers.astype(str),
+        numbers.astype(object),
+        pd.Series(numbers, name="n", index=numbers + 5),
+        pd.Index(numbers),
+        pd.RangeIndex(length),
+        pd.Categorical(sent),
+    ):
+        assert _key(value) == _key(sent)
+    assert _key(np.array([0.1, 2.0], dtype="float32")) == _key(["0.1", "2.0"])
+    assert _key(Codes("a", "b")) == _key(["a", "b"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        True,
+        1.5,
+        "a",
+        b"a",
+        [1, "a", None],
+        [["a"], ["b"]],
+        ("a", 2),
+        range(5),
+        {"a": 1}.keys(),
+        {"a": 1},
+        {3, 1, 2},
+        {"a"},
+        frozenset({"a"}),
+        np.array(5),
+        [np.float64(1.5), dt.date(2026, 1, 1)],
+        collections.deque(["a", "b"]),
+        list(range(5000)),
+        # Their items are of their own kind, without end.
+        Scope.READ,
+        Scope.READ | Scope.WRITE,
+        [Scope.READ],
+        Mode.A,
+        Mode.A | Mode.B,
+        collections.UserString("ab"),
+        [collections.UserString("ab")],
+    ],
+    ids=lambda value: f"{type(value).__name__} {value!r:.20}",
+)
+def test_value_that_is_no_array_keeps_its_key(value: Any) -> None:
+    """This function checks that any value but an array, a Series or an index still has the key of str(value)."""
+    assert _key(value) == _key(str(value))
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass")
+def test_matrix_keeps_its_key() -> None:
+    """This function checks a np.matrix, whose rows are matrices again, without end."""
+    for value in (np.matrix([[1, 2], [3, 4]]), [np.matrix([[1, 2]])]):
+        assert _key(value) == _key(str(value))
+
+
+def test_key_of_a_set_is_the_same_in_every_run() -> None:
+    """This function checks that a set of texts, whose order changes from run to run, is sorted in the key."""
+    codes = {"PT", "ES", "FR"}
+    assert _key(codes) == _key(frozenset(codes)) == _key(["ES", "FR", "PT"])
+
+
+def test_an_iterator_is_refused_as_part_of_a_key(tmp_path: Path) -> None:
+    """This function checks that an iterator raises, unread, unless it is hidden or the cache is off."""
+    store = cache.DiskCache(tmp_path, 60.0, hidden=["k"])
+    codes = map(str, [1, 2])
+    with pytest.raises(TypeError, match=r"'id' is an iterator \(map\)"):
+        store.get("e", [("id", codes)])
+    assert store.get("e", [("k", codes)]) == (False, None)
+    assert cache.DiskCache(None, 60.0).get("e", [("id", codes)]) == (False, None)
+    assert list(codes) == ["1", "2"]
+
+
 def test_disk_cache_with_a_given_key(tmp_path: Path) -> None:
     """This function checks that a caller's key names the entry instead of the endpoint and parameters."""
     store = cache.DiskCache(tmp_path, 60.0)
@@ -413,6 +628,19 @@ def test_disk_cache_with_a_given_key(tmp_path: Path) -> None:
     assert store.get("other", [("x", "y")], key="post-abc_1.0") == (True, {"a": 1})
     assert store.get("e", []) == (False, None)
     assert cache.DiskCache(None, 60.0).path("e", [], key="abc") is None
+
+
+def test_disk_cache_keys_in_another_letter_case(tmp_path: Path) -> None:
+    """This function checks that no key gets the answer of one that differs only in letter case."""
+    if sys.platform == "darwin":
+        pytest.skip("macOS does not tell the true name of a file")
+    store = cache.DiskCache(tmp_path, 60.0)
+    store.put("series/EXR", None, "for EXR", key="EXR")
+    assert store.get("series/EXR", None, key="EXR") == (True, "for EXR")
+    assert store.get("series/exr", None, key="exr") == (False, None)
+    store.put("series/exr", None, "for exr", key="exr")
+    assert store.get("series/exr", None, key="exr") == (True, "for exr")
+    assert store.get("series/EXR", None, key="EXR") != (True, "for exr")
 
 
 @pytest.mark.parametrize("key", ["", "../up", ".hidden", "a/b", "a\\b", "é", "x" * 201])

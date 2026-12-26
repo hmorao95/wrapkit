@@ -37,8 +37,9 @@ policy's types allow, and :attr:`RetryPolicy.transport_exclude` names types
 never retried.
 
 Sessions that retry inside urllib3 (an ``HTTPAdapter`` with a ``Retry``) get
-the same rules from :class:`ThrottledRetry`, which also makes every retry wait
-on a :class:`Throttle`; :func:`adapter_session` builds such a session. Built
+the same rules from :class:`ThrottledRetry`, except that an answer cut off in
+the middle is not retried there. It also makes every retry wait on a
+:class:`Throttle`; :func:`adapter_session` builds such a session. Built
 with :meth:`ThrottledRetry.from_args` instead, the retry keeps urllib3's own
 rules (its backoff, its ``Retry-After`` handling, ``RetryError`` when retries
 run out) and only adds the throttle and a cap on ``Retry-After`` (600 s by
@@ -58,16 +59,24 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import asyncio  # For the async throttle's locks and sleeps
 import contextlib  # For the attempt guard's context manager types and no-op default
 import functools  # For binding the session call before the retry loop
+import inspect  # For telling whether a generator body was started
 import json  # For reading and writing the daily ledger file
-import os  # For writing the ledger through the temporary file's descriptor
+import logging  # For the logger of a throttle that was given none
+import os  # For creating the ledger's temporary file readable by its owner only
 import random  # For the jitter that spreads retry waits
 import re  # For the regular expression that parses Retry-After with a unit word
 import ssl  # For spotting certificate failures that a retry won't fix
-import tempfile  # For the temporary file the ledger is saved through
+import stat  # For telling a file from a pipe
+import sys  # For the error already being handled when a request starts
 import threading  # For the locks that guard shared throttle state
 import time  # For the monotonic and wall clocks the throttles read
+from collections import Counter  # For merging the ledger file with the count in memory
+from collections.abc import Mapping  # For finding the files inside a request's body
 from dataclasses import dataclass, field  # For the frozen policy, limit and event types
-from itertools import takewhile  # For the history entries after the last redirect
+from itertools import (
+    starmap,  # For putting back each part of a body
+    takewhile,  # For the history entries after the last redirect
+)
 from pathlib import Path  # For the daily ledger paths
 from typing import (
     TYPE_CHECKING,  # For imports needed only by the type checker
@@ -90,12 +99,16 @@ from requests.adapters import (
     Retry,  # For the urllib3 retry that ThrottledRetry extends
 )
 
+from wrapkit._files import (
+    retry_while_in_use,  # For a ledger file another program has open
+)
+
 if TYPE_CHECKING:
-    import logging  # For the logger type hints
     from collections.abc import (
         Callable,  # For the callback type hints
         Collection,  # For the method and status set hints
-        Mapping,  # For the retry argument and header hints
+        Generator,  # For the waits a throttle yields
+        Iterator,  # For the parts of a body that are read once
     )
     from types import TracebackType  # For the traceback argument of increment()
 
@@ -127,6 +140,12 @@ __all__ = [
     "user_agent",
 ]
 
+_LOGGER = logging.getLogger("wrapkit.http")
+
+# Not the shared generator of ``random``: the numbers a user's seeded script
+# draws must not depend on how many requests were sent.
+_OWN_RANDOM = random.SystemRandom()
+
 #: ``requests`` transport failures worth another try. Anything else, such as a
 #: malformed URL, fails at once, and so does a failed certificate check (an
 #: ``SSLError`` is a ``ConnectionError``; see :func:`_cannot_heal`).
@@ -136,15 +155,19 @@ RETRY_ERRORS: tuple[type[Exception], ...] = (
     requests.exceptions.ChunkedEncodingError,
 )
 
-#: ``httpx`` transport failures worth another try.
+#: ``httpx`` transport failures worth another try. ``httpx.ProxyError`` is not a
+#: ``NetworkError``, while the one of ``requests`` is a ``ConnectionError``.
 ASYNC_RETRY_ERRORS: tuple[type[Exception], ...] = (
     httpx.TimeoutException,
     httpx.NetworkError,
     httpx.RemoteProtocolError,
+    httpx.ProxyError,
 )
 
 
-def _cannot_heal(exc: BaseException) -> bool:
+def _cannot_heal(
+    exc: BaseException, handled: BaseException | None = None, *, contexts: bool = True
+) -> bool:
     """
     This function tells whether a transport error is a certificate failure a retry won't fix.
 
@@ -153,13 +176,22 @@ def _cannot_heal(exc: BaseException) -> bool:
     such as a connection dropped mid-handshake, can be transient and are still
     retried.
 
+    Python also links every new error, as its ``__context__``, to the one
+    being handled when it was raised. A request sent from an ``except`` block
+    that handles the certificate failure of another request must not be taken
+    for a certificate failure itself.
+
     Args:
         exc (BaseException): The error a request raised.
+        handled (BaseException | None): The error that was already being
+            handled when the request was sent; it is not looked at.
+        contexts (bool): Follow ``__context__`` too. ``False`` where
+            ``handled`` cannot be known.
 
     Returns:
         bool: ``True`` when a certificate check failed somewhere in the chain.
     """
-    seen: set[int] = set()
+    seen: set[int] = set() if handled is None else {id(handled)}
     pending: list[object] = [exc]
     while pending:
         err = pending.pop()
@@ -168,8 +200,10 @@ def _cannot_heal(exc: BaseException) -> bool:
         seen.add(id(err))
         if isinstance(err, ssl.SSLCertVerificationError):
             return True
-        pending.extend((err.__cause__, err.__context__, getattr(err, "reason", None)))
+        pending.extend((err.__cause__, getattr(err, "reason", None)))
         pending.extend(err.args)
+        if contexts:
+            pending.append(err.__context__)
     return False
 
 
@@ -177,6 +211,7 @@ def _retryable(
     exc: BaseException,
     policy: RetryPolicy,
     default: tuple[type[BaseException], ...],
+    handled: BaseException | None,
 ) -> bool:
     """
     This function tells whether a transport error is worth another try under ``policy``.
@@ -186,6 +221,8 @@ def _retryable(
         policy (RetryPolicy): The retry rules.
         default (tuple[type[BaseException], ...]): The errors retried when
             ``policy.transport_errors`` is ``None``.
+        handled (BaseException | None): The error that was already being
+            handled when the request was sent.
 
     Returns:
         bool: ``True`` when ``exc`` is one of the errors retried, not one of
@@ -197,7 +234,131 @@ def _retryable(
     errors = default if policy.transport_errors is None else policy.transport_errors
     if not isinstance(exc, errors):
         return False
-    return policy.retry_certificate_errors or not _cannot_heal(exc)
+    return policy.retry_certificate_errors or not _cannot_heal(exc, handled)
+
+
+def _read_once(value: object) -> Iterator[Any]:
+    """
+    This function finds the parts of a request body that sending it uses up.
+
+    Args:
+        value (object): What was passed as ``data``, ``content`` or
+            ``files``: a body, or a mapping or list of fields.
+
+    Yields:
+        Any: Each file and iterator in it. Text, bytes and numbers can be
+        sent any number of times.
+    """
+    if isinstance(value, Mapping):
+        value = list(value.values())
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _read_once(item)
+    elif any(hasattr(value, name) for name in ("read", "__next__", "__anext__")):
+        yield value
+
+
+def _position(part: Any) -> int | None:  # ruff: ignore[any-type] - whatever the caller sends as a body
+    """
+    This function returns where a file stands.
+
+    Args:
+        part (Any): A file or an iterator.
+
+    Returns:
+        int | None: Its position, or ``None`` when it cannot be put back
+        there later: an iterator, a pipe or a file with async methods.
+    """
+    tell = getattr(part, "tell", None)
+    if tell is None or not hasattr(part, "seek") or inspect.iscoroutinefunction(tell):
+        return None
+    try:
+        number = part.fileno()
+    except (AttributeError, OSError, ValueError):
+        number = None  # a file in memory or in an archive
+    try:
+        # A pipe says on Windows that it stands at 0 and can be put back there.
+        if number is not None and not stat.S_ISREG(os.fstat(number).st_mode):
+            return None
+        position = tell()
+    except (OSError, TypeError, ValueError):
+        return None
+    return position if isinstance(position, int) else None
+
+
+class _Body:
+    """
+    This class puts a request's body back as it was before the first attempt, so a retry sends it whole.
+
+    The first attempt reads a file or an iterator to its end; sent again as it
+    is, it would be empty, and the server's answer to the empty request would
+    look like a good one. ``requests`` rewinds a file the same way before it
+    repeats a request for a redirect.
+
+    Attributes:
+        parts (list[tuple[Any, int | None]]): The files and iterators of the
+            body, each with the position it stood at.
+    """
+
+    def __init__(self, options: Mapping[str, Any]) -> None:
+        """
+        This method notes where the files of a request stand.
+
+        Args:
+            options (Mapping[str, Any]): The request's keyword arguments.
+        """
+        self.parts = [
+            (part, _position(part))
+            for name in ("data", "content", "files")
+            for part in _read_once(options.get(name))
+        ]
+
+    def rewind(self, logger: logging.Logger | None, name: str) -> bool:
+        """
+        This method makes the body ready to be sent again.
+
+        Args:
+            logger (logging.Logger | None): Receives a warning when it cannot
+                be.
+            name (str): Secret-free name of the request.
+
+        Returns:
+            bool: ``False`` when a part was read and cannot be put back, so
+            the request must not be repeated.
+        """
+        ready = all(starmap(self._put_back, self.parts))
+        if not ready and logger is not None:
+            logger.warning(
+                "%s: the request body cannot be sent again; not retrying", name
+            )
+        return ready
+
+    @staticmethod
+    def _put_back(part: Any, start: int | None) -> bool:  # ruff: ignore[any-type] - whatever the caller sends as a body
+        """
+        This method moves a file back to where it stood.
+
+        Args:
+            part (Any): The file or iterator.
+            start (int | None): The position, if it has one.
+
+        Returns:
+            bool: Whether the part is whole again. A generator still is when
+            no attempt got as far as reading it.
+        """
+        if start is None:
+            return (
+                inspect.isgenerator(part)
+                and inspect.getgeneratorstate(part) == inspect.GEN_CREATED
+            ) or (
+                inspect.isasyncgen(part)
+                and inspect.getasyncgenstate(part) == inspect.AGEN_CREATED
+            )
+        try:
+            part.seek(start)
+        except (OSError, ValueError):
+            return False
+        return True
 
 
 def _jitter() -> float:
@@ -212,6 +373,9 @@ def _jitter() -> float:
     """
     return random.uniform(0.8, 1.2)  # ruff: ignore[suspicious-non-cryptographic-random-usage] - jitter, not cryptography
 
+
+# The arguments httpx takes for a body, which its get method lacks.
+_HTTPX_BODY = {"content", "data", "files", "json"}
 
 #: A number of seconds followed by a unit word, such as ``"30 seconds"``,
 #: ``"21724 sec"`` or ``"5s"``, which some servers send as ``Retry-After``.
@@ -245,6 +409,21 @@ def _parse_retry_after(header: str) -> float | None:
             return None
         seconds = float(match.group(1))
     return seconds if seconds >= 0 else None  # also None for NaN
+
+
+def _seconds_text(seconds: float | None, header: str | None) -> str:
+    """
+    This function words a server's ``Retry-After`` for a message.
+
+    Args:
+        seconds (float | None): The wait read from it.
+        header (str | None): The header, for a wait that is not known.
+
+    Returns:
+        str: Such as ``"900s"``, also for the headers ``"900"`` and
+        ``"900 seconds"``.
+    """
+    return str(header) if seconds is None else f"{round(seconds, 1):.10g}s"
 
 
 @dataclass(frozen=True)
@@ -297,7 +476,8 @@ class RetryPolicy:
             :data:`ASYNC_RETRY_ERRORS` for ``httpx``; ``()`` retries none. A
             failed certificate check is never retried. Only the retry loops
             (:func:`request_with_retries` and its twins) read it;
-            :class:`ThrottledRetry` leaves transport errors to urllib3.
+            :class:`ThrottledRetry` leaves transport errors to urllib3, which
+            does not retry an answer cut off in the middle.
         retry_certificate_errors (bool): Retry a failed certificate check
             like any other transport error in ``transport_errors`` (and, in
             :class:`ThrottledRetry`, like any other error urllib3 retries).
@@ -357,8 +537,9 @@ class RetryPolicy:
         Only statuses in ``retry_after_statuses`` count. A bare number of
         seconds is read, and so is one followed by a unit word for seconds
         (``"30 seconds"``, ``"21724 sec"``, ``"5s"``). HTTP-date values, other
-        units, negative numbers and NaN are not usable; for those, and for a
-        missing header, ``default_retry_after`` is returned.
+        units, negative numbers and NaN are not usable, and neither is 0,
+        which would spend every retry at once while the server is down; for
+        those, and for a missing header, ``default_retry_after`` is returned.
 
         Args:
             status (int | None): The HTTP status, or ``None`` for a transport
@@ -372,7 +553,7 @@ class RetryPolicy:
         if status not in self.retry_after_statuses:
             return None
         seconds = _parse_retry_after(header) if header else None
-        return self.default_retry_after if seconds is None else seconds
+        return seconds or self.default_retry_after
 
     def gives_up(self, status: int | None, header: str | None) -> bool:
         """
@@ -419,9 +600,11 @@ class RetryPolicy:
         if seconds is not None and not self.retry_after_floor:
             return min(seconds, self.max_retry_after)
         factor = _jitter() if self.jitter else 1.0
-        backoff = min(
-            self.backoff * self.growth ** (attempt - 1) * factor, self.max_wait
-        )
+        try:
+            backoff = self.backoff * self.growth ** (attempt - 1) * factor
+        except OverflowError:  # after some 1,000 failures, far past any cap
+            backoff = self.max_wait if self.backoff else 0.0
+        backoff = min(backoff, self.max_wait)
         if seconds is None:
             return backoff
         return max(backoff, min(seconds, self.max_retry_after))
@@ -546,13 +729,45 @@ class EndpointLimit:
     match: bool = True
 
 
+#: How late (in seconds) a waiting request may be before those that come after
+#: it stop leaving it a slot: its event loop is blocked, or no longer runs.
+_LATE = 1.0
+
+
+@dataclass(eq=False)
+class _Waiting:
+    """
+    This class is a request that waits for its slot.
+
+    Attributes:
+        due (float): When it may be sent, on the ``time.monotonic`` clock.
+        interval (float): The seconds its throttle keeps between requests.
+    """
+
+    due: float
+    interval: float
+
+
 class _SharedState:
-    """This class holds the request history shared by every throttle with the same key."""
+    """
+    This class holds the request history shared by every throttle with the same key.
+
+    Blocking waits queue on ``turn`` and the async waits of an event loop on
+    that loop's lock, so each thread or loop waits only for its own kind.
+    ``lock`` guards the history itself. It is never held during a wait, so an
+    event loop can take it without being stopped by a client asleep in a
+    thread. The one request at the head of each queue is in ``waiting``, for
+    the heads of the others to line up behind; it leaves that list without
+    the lock.
+    """
 
     def __init__(self) -> None:
         """This method starts with no request recorded."""
         self.last: float | None = None
+        self.sent = 0  # how many requests were let through
+        self.waiting: list[_Waiting] = []
         self.lock = threading.Lock()
+        self.turn = threading.Lock()
         # One daily ledger per key, so every client counts against one quota.
         self.ledger: _DayLedger | None = None
         # One asyncio lock per event loop, shared by every AsyncThrottle of
@@ -603,16 +818,34 @@ def _shared_state(key: str | None) -> _SharedState:
         return _SHARED.setdefault(key, _SharedState())
 
 
+_DAY = 86400.0
+
+#: How far ahead of the clock (in seconds) a time in a ledger may lie. A clock
+#: that was wrong by up to a day, or is put back an hour, must not erase the
+#: requests just made; at worst they count for two days. A time further ahead
+#: comes from a clock that was far wrong, and would block the quota for longer.
+_AHEAD = 86400.0
+
+
 class _DayLedger:
     """
     This class holds a rolling 24-hour request count, kept on disk so it survives restarts.
 
-    The file holds the epoch times of the requests of the last 24 hours. It is
-    rewritten atomically after each request. Processes running at the same time
-    do not lock it, so they can undercount; the in-process count stays exact.
+    The file is a JSON list of the epoch times of the requests of the last 24
+    hours. Before each request a file that another program has written since
+    is read again and joined with the count in memory, and the new count then
+    replaces the file as a whole. Programs do not lock it, so two that send at
+    the same instant can miss each other's latest request until they send the
+    next one; the count within a program is exact.
+
+    A file that cannot be read or written does not stop the request. The
+    count is then kept in memory, with one warning, and saved as soon as the
+    file can be written again.
     """
 
-    def __init__(self, limit: int, path: Path | None) -> None:
+    def __init__(
+        self, limit: int, path: Path | None, logger: logging.Logger | None = None
+    ) -> None:
         """
         This method loads the times still inside the window.
 
@@ -620,22 +853,109 @@ class _DayLedger:
             limit (int): Most requests in any 24 hours.
             path (Path | None): The ledger file, or ``None`` to keep the count
                 in memory only.
+            logger (logging.Logger | None): Receives the warning about a file
+                that cannot be used; ``wrapkit.http`` when ``None``.
         """
         self.limit = limit
         self.path = path
+        self.logger = logger or _LOGGER
         self.times: list[float] = []
-        if path is not None and path.exists():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                self.times = [float(t) for t in raw]
-            except (ValueError, TypeError, OSError):
-                self.times = []  # an unreadable ledger starts afresh
-        self._prune()
+        self._warned = False
+        # Whether the last try failed. The next ones are then short: waiting
+        # a second for the file at every request would be worse than the wait
+        # it saves.
+        self._failing = False
+        # What the file looked like when this program last read or wrote it.
+        self._known: tuple[int, int, int] | None = None
+        self._refresh()
 
-    def _prune(self) -> None:
-        """This method drops times older than 24 hours."""
-        cutoff = time.time() - _DAY
-        self.times = [t for t in self.times if t > cutoff]
+    def _refresh(self) -> None:
+        """This method adds the requests other programs saved, and drops those outside the window."""
+        if self.path is not None:
+            self._attempt(self._merge, self.path)
+        now = time.time()
+        self.times = [t for t in self.times if now - _DAY < t <= now + _AHEAD]
+
+    def _merge(self, path: Path) -> bool:
+        """
+        This method adds the times in the file, if another program has written it since.
+
+        A request is in the file and in memory under the same time, and must
+        count once. Two requests of this program can share a time, where the
+        clock moves in steps, and must count twice. So each time is taken as
+        often as it is in the list that has it most often.
+
+        Args:
+            path (Path): The ledger file.
+
+        Returns:
+            bool: Whether there was something to read.
+        """
+        try:
+            look = self._look(path)
+            if look == self._known:
+                return False
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return False
+        try:
+            saved = Counter(float(t) for t in json.loads(raw))
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            saved = Counter()  # a damaged ledger starts afresh
+        self.times = sorted((Counter(self.times) | saved).elements())
+        self._known = look
+        return True
+
+    @staticmethod
+    def _look(path: Path) -> tuple[int, int, int]:
+        """
+        This method returns what tells a file from the one that replaces it, without opening it.
+
+        Args:
+            path (Path): The file.
+
+        Returns:
+            tuple[int, int, int]: Its number, its size and the time it was
+            written.
+        """
+        found = path.stat()
+        return found.st_ino, found.st_size, found.st_mtime_ns
+
+    def _attempt(self, action: Callable[..., object], *args: Path) -> None:
+        """
+        This method runs a step on the file, again while Windows says it is in use.
+
+        A step that fails in the end is warned about, not raised.
+
+        Args:
+            action (Callable[..., object]): The step.
+            *args (Path): Its arguments.
+        """
+        try:
+            if self._failing:
+                action(*args)
+            else:
+                retry_while_in_use(action, *args)
+        except OSError as exc:
+            self._failed(exc)
+
+    def _failed(self, exc: OSError) -> None:
+        """
+        This method notes that the file cannot be used, and warns the first time.
+
+        Args:
+            exc (OSError): Why.
+        """
+        self._failing = True
+        if not self._warned:
+            self._warned = True
+            self.logger.warning(
+                "The daily request count in %s cannot be updated (%s: %s); "
+                "requests are counted in memory only until it can",
+                self.path,
+                type(exc).__name__,
+                exc.strerror,
+            )
 
     def check(self) -> None:
         """
@@ -644,9 +964,11 @@ class _DayLedger:
         Raises:
             QuotaExhausted: If ``limit`` requests were made in the last 24 h.
         """
-        self._prune()
+        self._refresh()
         if len(self.times) >= self.limit:
-            free_in = self.times[0] + _DAY - time.time()
+            # More than the limit can be held, when it was lowered: as many
+            # have to leave the window as leave one place free.
+            free_in = self.times[-self.limit] + _DAY - time.time()
             msg = (
                 f"Daily quota of {self.limit} requests used up; the next "
                 f"request is allowed in {free_in / 3600:.1f} h."
@@ -654,23 +976,59 @@ class _DayLedger:
             raise QuotaExhausted(msg)
 
     def record(self) -> None:
-        """This method adds a request now and saves the ledger."""
-        self.times.append(time.time())
+        """This method adds a request now and saves the ledger; :meth:`check` comes right before."""
+        # Up to a millisecond early, so that two programs that send in the
+        # same step of the clock are not taken for one request.
+        early = _OWN_RANDOM.random() / 1000
+        self.times.append(time.time() - early)
         if self.path is None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        # Not tempfile.mkstemp, which on Windows tries two billion names in a
+        # folder that refuses new files.
+        temp = self.path.with_name(f"{self.path.name}.{os.getpid()}-{id(self)}.tmp")
+        try:
+            self._attempt(self._save, self.path, temp)
+        finally:  # also after Ctrl+C
+            with contextlib.suppress(OSError):  # it is gone after a good save
+                temp.unlink(missing_ok=True)
+
+    def _save(self, path: Path, temp: Path) -> None:
+        """
+        This method replaces the file, with the requests others saved until just before.
+
+        Args:
+            path (Path): The ledger file.
+            temp (Path): Where the new one is written first.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._write(temp)
+        # Another program may have saved during the write. This is the last
+        # chance to see its count: it may never save again.
+        if self._merge(path):
+            self._write(temp)
+        look = self._look(temp)  # which the rename does not change
+        temp.replace(path)
+        self._known, self._failing = look, False
+
+    def _write(self, temp: Path) -> None:
+        """
+        This method writes the times to a file only its owner can read.
+
+        Args:
+            temp (Path): The file; an old one is overwritten.
+        """
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(self.times, fh)
-        Path(tmp).replace(self.path)
-
-
-_DAY = 86400.0
+            fh.write(json.dumps(self.times))
 
 
 def _ledger_path(key: str | None, ledger_dir: Path | None) -> Path | None:
     """
     This function returns where a key's daily ledger lives.
+
+    The file is named after the key, with ``_`` for ``/`` and any other
+    character unfit for a name. Two keys that differ only there share a file,
+    which then counts the requests of both.
 
     Args:
         key (str | None): Throttle key; without one the count stays in memory.
@@ -699,7 +1057,8 @@ class Throttle:
     limit is a hard ceiling: ``requests_per_second`` may only slow it down,
     ``None`` or ``0`` means "as fast as the limit allows", and asking for more
     raises :class:`RateLimitError`. Throttles built with the same ``key`` share
-    one request history in this process, across instances and threads.
+    one request history in this process, across instances, threads and event
+    loops, blocking and async ones alike.
 
     A throttle built ``within`` another (an endpoint's budget inside the
     API's) waits on its own budget first, then on the outer one, so the outer
@@ -769,7 +1128,7 @@ class Throttle:
         with self._state.lock:
             ledger = self._state.ledger
             if ledger is None:
-                ledger = self._state.ledger = _DayLedger(per_day, path)
+                ledger = self._state.ledger = _DayLedger(per_day, path, self.logger)
             else:
                 ledger.limit = min(ledger.limit, per_day)
             return ledger
@@ -801,6 +1160,74 @@ class Throttle:
         if self._ledger is not None:
             self._ledger.record()
         self._state.last = time.monotonic()
+        self._state.sent += 1
+
+    def _behind(self) -> float:
+        """
+        This method returns how much later than the last request the last of those waiting goes.
+
+        The shared lock must be held. Requests that wait in another thread or
+        event loop go first, each at its throttle's own pace. One more than
+        :data:`_LATE` past its time is not waited for: its loop is blocked,
+        perhaps by this very call.
+
+        Returns:
+            float: Seconds, ``0.0`` when none is waiting.
+        """
+        last = self._state.last
+        if not self.interval or last is None or not self._state.waiting:
+            return 0.0
+        end, now = last, time.monotonic()
+        for other in tuple(self._state.waiting):  # one may end meanwhile
+            if other.due > now - _LATE:
+                end = max(end + other.interval, other.due)
+        return end - last
+
+    def _waits(self) -> Generator[float]:
+        """
+        This method yields the seconds to sleep until the request's turn, then records the request.
+
+        It holds the shared lock only between the sleeps, which are up to the
+        caller. One sleep is enough unless a request of another thread or
+        event loop was let through during it, late for its own turn; the rest
+        of the interval after that one is then yielded too, so requests never
+        bunch up. A generator that is closed early leaves no trace: the slot
+        and the daily count stay free.
+
+        Yields:
+            float: Seconds to sleep before going on.
+        """
+        state = self._state
+        mine: _Waiting | None = None
+        seen = 0
+        try:
+            while True:
+                with state.lock:
+                    if self._ledger is not None:
+                        self._ledger.check()
+                    if mine is None:
+                        behind = self._behind()
+                        wait = self._shortfall() + behind
+                    elif state.sent == seen:
+                        behind = wait = 0.0  # nobody came before: this is the turn
+                    else:
+                        behind, wait = 0.0, self._shortfall()
+                    if not wait > 0:  # also for NaN, which cannot be slept
+                        self._admit()
+                        return
+                    due = (state.last or 0.0) + behind + self.interval
+                    if mine is None:
+                        mine = _Waiting(due, self.interval)
+                        state.waiting.append(mine)
+                    mine.due, seen = due, state.sent
+                self._log(wait)
+                yield wait
+        finally:
+            # Without the lock: the garbage collector ends the wait of a
+            # stopped event loop in any thread, which may hold this lock or
+            # that of another key. Removing from a list needs none.
+            if mine is not None:
+                state.waiting.remove(mine)
 
     def _check_quota(self) -> None:
         """
@@ -830,14 +1257,9 @@ class Throttle:
         if self.within is not None:
             self.within._check_quota()  # ruff: ignore[private-member-access] - another Throttle
         if self.interval or self._ledger is not None:
-            with self._state.lock:
-                if self._ledger is not None:
-                    self._ledger.check()
-                wait = self._shortfall()
-                if wait > 0:
-                    self._log(wait)
+            with self._state.turn, contextlib.closing(self._waits()) as waits:
+                for wait in waits:
                     time.sleep(wait)
-                self._admit()
         if self.within is not None:
             self.within.wait()
 
@@ -847,8 +1269,13 @@ class AsyncThrottle(Throttle):
     This class is the async twin of :class:`Throttle`; its waits do not block the loop.
 
     One throttle can serve several event loops in turn (one ``asyncio.run`` per
-    call, for example): its lock is made for the loop that is running, and
-    shared by every throttle with the same key in that loop.
+    call, for example), or loops in several threads at once: its lock is made
+    for the loop that is running, and shared by every throttle with the same
+    key in that loop. The spacing and the daily count are shared with every
+    throttle of the key, blocking ones included. A wait that is cancelled
+    takes neither a slot nor a place in the daily count. Only a throttle
+    ``within`` another has used up its own when the wait for the outer one is
+    cancelled.
     """
 
     def __init__(
@@ -898,13 +1325,9 @@ class AsyncThrottle(Throttle):
             # queues on it. A lock that once had a waiter belongs to that loop
             # for good.
             async with self._state.async_lock(asyncio.get_running_loop()):
-                if self._ledger is not None:
-                    self._ledger.check()
-                wait = self._shortfall()
-                if wait > 0:
-                    self._log(wait)
-                    await asyncio.sleep(wait)
-                self._admit()
+                with contextlib.closing(self._waits()) as waits:
+                    for wait in waits:
+                        await asyncio.sleep(wait)
         if self.within is not None:
             await cast("AsyncThrottle", self.within).await_turn()
 
@@ -1045,6 +1468,8 @@ class _Tally:
             against ``max_retries``.
         answered (int): Retries ``retry_answer`` asked for, over the whole
             request.
+        handled (BaseException | None): The error the caller was already
+            handling when the request started (see :func:`_cannot_heal`).
     """
 
     def __init__(self, policy: RetryPolicy) -> None:
@@ -1058,6 +1483,7 @@ class _Tally:
         self.attempt = 1
         self.spent = 0
         self.answered = 0
+        self.handled = sys.exception()
 
     def can_retry(self) -> bool:
         """
@@ -1148,9 +1574,7 @@ def _announce_retry(
         on_retry(event)
 
 
-def _log_gave_up(
-    logger: logging.Logger | None, name: str, retry_after: str | None
-) -> None:
+def _log_gave_up(logger: logging.Logger | None, name: str, retry_after: str) -> None:
     """
     This function warns that a server's ``Retry-After`` is too long to wait out.
 
@@ -1158,11 +1582,11 @@ def _log_gave_up(
         logger (logging.Logger | None): The logger; nothing is logged when
             ``None``.
         name (str): Secret-free name of the request.
-        retry_after (str | None): The ``Retry-After`` header.
+        retry_after (str): The wait it asks for, in words.
     """
     if logger is not None:
         logger.warning(
-            "%s: server asks to retry after %ss, longer than the retry policy "
+            "%s: server asks to retry after %s, longer than the retry policy "
             "allows; not retrying",
             name,
             retry_after,
@@ -1251,12 +1675,12 @@ def _verdict[RespT: (requests.Response, httpx.Response)](
         return None  # final; a last answer's headers stay unread, as in 0.8
     header = resp.headers.get("Retry-After")
     if policy.gives_up(resp.status_code, header):
+        seconds = policy.retry_after(resp.status_code, header)
         if on_give_up is not None:
-            seconds = policy.retry_after(resp.status_code, header)
             limit = policy.max_retry_after
             on_give_up(GiveUpEvent(name, header, seconds, limit, last=last))
         else:  # not the last attempt: that one returned above
-            _log_gave_up(logger, name, header)
+            _log_gave_up(logger, name, _seconds_text(seconds, header))
         return None
     if last:
         return None
@@ -1293,6 +1717,11 @@ def request_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only re
     ``session.request``, so a test double that only defines ``get`` keeps
     working for GETs. Only retry methods the server treats as safe to repeat:
     a POST is retried like any other request.
+
+    A file in ``data`` or ``files`` is put back where it stood before each
+    retry. A body that can be read only once (a generator, another iterator, a
+    pipe) is not sent again once an attempt may have read it: the answer or
+    the error of that attempt is the result, with a warning on ``logger``.
 
     Before each retry wait, the line ``Retrying <METHOD> <label> in <wait>s
     (attempt <n>/<total>): <reason>`` is logged at WARNING on ``logger``,
@@ -1382,6 +1811,7 @@ def request_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only re
     guard = attempt_guard or contextlib.nullcontext
     name = url if label is None else label
     tally = _Tally(policy)
+    body = _Body(kwargs)
     while True:
         if throttle is not None:
             throttle.wait()
@@ -1394,8 +1824,9 @@ def request_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only re
         except requests.RequestException as exc:
             if not (
                 tally.can_retry()
-                and _retryable(exc, policy, RETRY_ERRORS)
+                and _retryable(exc, policy, RETRY_ERRORS, tally.handled)
                 and (retry_error is None or retry_error(exc, tally.attempt))
+                and body.rewind(logger, name)
             ):
                 raise
             status: int | None = None
@@ -1416,7 +1847,7 @@ def request_with_retries(  # ruff: ignore[too-many-parameters] - keyword-only re
                 on_give_up,
                 give_up_on_last=give_up_on_last,
             )
-            if found is None:
+            if found is None or not body.rewind(logger, name):
                 return resp
             verdict = found
             status, error = resp.status_code, None
@@ -1555,8 +1986,8 @@ async def arequest_with_retries(  # ruff: ignore[too-many-parameters] - keyword-
     """
     This function is the async twin of :func:`request_with_retries`, for ``httpx``.
 
-    A ``GET`` goes through ``client.get`` and any other method through
-    ``client.request``.
+    A ``GET`` without a body goes through ``client.get`` and any other request
+    through ``client.request``.
 
     Args:
         client (httpx.AsyncClient): The client to use.
@@ -1607,6 +2038,7 @@ async def arequest_with_retries(  # ruff: ignore[too-many-parameters] - keyword-
     guard = attempt_guard or contextlib.nullcontext
     name = url if label is None else label
     tally = _Tally(policy)
+    body = _Body(kwargs)
     while True:
         if throttle is not None:
             await throttle.await_turn()
@@ -1615,15 +2047,17 @@ async def arequest_with_retries(  # ruff: ignore[too-many-parameters] - keyword-
         started = time.monotonic()
         try:
             async with guard():
-                if verb == "GET":
+                # The get method of httpx takes no body.
+                if verb == "GET" and not _HTTPX_BODY & kwargs.keys():
                     resp = await client.get(url, **kwargs)
                 else:
                     resp = await client.request(verb, url, **kwargs)
         except httpx.HTTPError as exc:
             if not (
                 tally.can_retry()
-                and _retryable(exc, policy, ASYNC_RETRY_ERRORS)
+                and _retryable(exc, policy, ASYNC_RETRY_ERRORS, tally.handled)
                 and (retry_error is None or retry_error(exc, tally.attempt))
+                and body.rewind(logger, name)
             ):
                 raise
             status: int | None = None
@@ -1644,7 +2078,7 @@ async def arequest_with_retries(  # ruff: ignore[too-many-parameters] - keyword-
                 on_give_up,
                 give_up_on_last=give_up_on_last,
             )
-            if found is None:
+            if found is None or not body.rewind(logger, name):
                 return resp
             verdict = found
             status, error = resp.status_code, None
@@ -1767,7 +2201,12 @@ class ThrottledRetry(Retry):
     (``max_retry_after``, ``default_retry_after``, ``retry_after_floor``,
     values with a unit word), the last answer
     returned rather than raised when retries run out, and no retry of a
-    failed certificate check.
+    failed certificate check. Two things differ, because urllib3 has returned
+    the answer before its body is read, and sees the body of a request only
+    as it is sent. An answer cut off in the middle is not retried but raised
+    as ``requests``' ``ChunkedEncodingError``. A request body that is a
+    generator or another iterator is sent empty by a retry: pass text, bytes
+    or a file, which urllib3 rewinds.
 
     Built without a policy (by :meth:`from_args`, or directly with
     ``Retry``'s own arguments), it follows urllib3's rules: no wait before
@@ -2002,20 +2441,23 @@ class ThrottledRetry(Retry):
         """
         if (
             error is not None
-            and _cannot_heal(error)
+            and _cannot_heal(error, contexts=False)  # urllib3 keeps it in args
             and not (self.policy is not None and self.policy.retry_certificate_errors)
         ):
             raise error
         if self.policy is not None and response is not None:
             header = response.headers.get("Retry-After")
             if self.policy.gives_up(response.status, header):
-                reason = ResponseError(f"Retry-After {header}s is too long")
+                text = _seconds_text(
+                    self.policy.retry_after(response.status, header), header
+                )
+                reason = ResponseError(f"Retry-After {text} is too long")
                 raise MaxRetryError(cast("ConnectionPool", _pool), url, reason)
         elif (
-            response is not None and self._server_wait(response) > self.max_retry_after
+            response is not None
+            and (seconds := self._server_wait(response)) > self.max_retry_after
         ):
-            header = response.headers.get("Retry-After")
-            reason = ResponseError(f"Retry-After {header}s is too long")
+            reason = ResponseError(f"Retry-After {seconds:.0f}s is too long")
             raise MaxRetryError(cast("ConnectionPool", _pool), url, reason)
         return super().increment(method, url, response, error, _pool, _stacktrace)
 
@@ -2051,12 +2493,21 @@ class ThrottledRetry(Retry):
         """
         if self.policy is None:
             return super().get_backoff_time()
-        failures = len(
+        failures = self._failures()
+        return self.policy.wait(failures) if failures else 0.0
+
+    def _failures(self) -> int:
+        """
+        This method counts the failed attempts since the last redirect.
+
+        Returns:
+            int: The number of failures in a row.
+        """
+        return len(
             list(
                 takewhile(lambda h: h.redirect_location is None, reversed(self.history))
             )
         )
-        return self.policy.wait(failures) if failures else 0.0
 
     def get_retry_after(self, response: BaseHTTPResponse) -> float | None:
         """
@@ -2086,10 +2537,21 @@ class ThrottledRetry(Retry):
         """
         This method sleeps the backoff (or ``Retry-After``), then waits on the throttle.
 
+        A policy that overrides :meth:`RetryPolicy.wait` is asked for the
+        whole wait, with the answer's status and ``Retry-After``, as in
+        :func:`request_with_retries`. urllib3 alone would only ask it for the
+        backoff, and not after a ``Retry-After``.
+
         Args:
             response (BaseHTTPResponse | None): The failed answer, if any.
         """
-        super().sleep(response)
+        policy = self.policy
+        if policy is None or type(policy).wait is RetryPolicy.wait:
+            super().sleep(response)
+        else:
+            status = None if response is None else response.status
+            header = None if response is None else response.headers.get("Retry-After")
+            time.sleep(max(policy.wait(max(self._failures(), 1), status, header), 0.0))
         if self.throttle is not None:
             self.throttle.wait()
 
@@ -2133,6 +2595,40 @@ class RedirectGate:
         if response.is_redirect:
             self.throttle.wait()
 
+    def hooks_for(self, session: requests.Session) -> dict[str, Any]:
+        """
+        This method returns the ``hooks`` argument that puts the gate on one request.
+
+        ``requests`` lets a request's own response hooks replace those of its
+        session, so the session's are in it too, before the gate. The session
+        itself is not changed, so requests of other clients through it are
+        not held back.
+
+        Args:
+            session (requests.Session): The session the request is sent with.
+
+        Returns:
+            dict[str, Any]: The session's response hooks, any gate among them
+            replaced by this one.
+        """
+        return {"response": [*_other_hooks(getattr(session, "hooks", {})), self]}
+
+
+def _other_hooks(hooks: Mapping[str, Any]) -> list[Any]:
+    """
+    This function returns a session's response hooks without any :class:`RedirectGate`.
+
+    Args:
+        hooks (Mapping[str, Any]): The session's hooks.
+
+    Returns:
+        list[Any]: The response hooks.
+    """
+    current = hooks.get("response", [])
+    if callable(current):  # requests also accepts a single hook
+        current = [current]
+    return [hook for hook in current if not isinstance(hook, RedirectGate)]
+
 
 def _gate_redirects(session: requests.Session, throttle: Throttle | None) -> None:
     """
@@ -2147,10 +2643,7 @@ def _gate_redirects(session: requests.Session, throttle: Throttle | None) -> Non
     hooks = getattr(session, "hooks", None)
     if hooks is None:
         return
-    current = hooks.get("response", [])
-    if callable(current):  # requests also accepts a single hook
-        current = [current]
-    kept = [hook for hook in current if not isinstance(hook, RedirectGate)]
+    kept = _other_hooks(hooks)
     if throttle is not None:
         kept.append(RedirectGate(throttle))
     if kept or "response" in hooks:
@@ -2164,7 +2657,7 @@ def gate_session(
     refused: Collection[int] = frozenset(),
     retry_class: type[ThrottledRetry] = ThrottledRetry,
     throttle_redirects: bool = True,
-    max_retry_after: float = _MAX_RETRY_AFTER,
+    max_retry_after: float | None = None,
 ) -> None:
     """
     This function makes every retry and redirect of a session someone else built wait on a throttle.
@@ -2173,8 +2666,11 @@ def gate_session(
     caller's and stay, but its retries should still count against the
     provider's limit. Each mounted ``HTTPAdapter``'s urllib3 ``Retry`` is
     replaced by a ``retry_class`` with the same settings and counts (its
-    ``__dict__`` is copied), no policy (urllib3's own rules, as the session
-    had them), ``throttle`` and ``refused``. Any :class:`RedirectGate` an
+    ``__dict__`` is copied), ``throttle`` and ``refused``. A plain ``Retry``
+    goes on by urllib3's own rules. A :class:`ThrottledRetry`, in a session
+    :func:`adapter_session` built or one gated before, keeps its policy, its
+    ``max_retry_after``, its class when that is a ``retry_class``, and the
+    statuses it already refuses. Any :class:`RedirectGate` an
     earlier call added is removed, and with ``throttle_redirects`` a new one
     waits on ``throttle`` before each redirect, so gating twice leaves one
     gate. The first attempt of each request stays the caller's to throttle.
@@ -2184,24 +2680,32 @@ def gate_session(
     Args:
         session (requests.Session): The session, changed in place.
         throttle (Throttle): Waited on before every retry and redirect.
-        refused (Collection[int]): Statuses that are never retried.
+        refused (Collection[int]): Statuses that are never retried, besides
+            those the session refuses by itself.
         retry_class (type[ThrottledRetry]): The retry class to install, such
             as a subclass that overrides ``is_retry``.
         throttle_redirects (bool): Wait on ``throttle`` before each
             redirect too.
-        max_retry_after (float): The longest ``Retry-After`` waited out
-            (seconds, 600 by default); a longer one ends the retries, where
-            urllib3 alone waits up to 6 hours.
+        max_retry_after (float | None): The longest ``Retry-After`` waited
+            out, in seconds; a longer one ends the retries, where urllib3
+            alone waits up to 6 hours. ``None`` keeps that of a
+            :class:`ThrottledRetry`, and means 600 for a plain ``Retry``. A
+            policy goes by its own.
     """
     for adapter in getattr(session, "adapters", {}).values():
         old = getattr(adapter, "max_retries", None)
         if isinstance(adapter, HTTPAdapter) and isinstance(old, Retry):
-            gated = retry_class.__new__(retry_class)
-            gated.__dict__.update(old.__dict__)  # the same settings and counts
+            kind = type(old) if isinstance(old, retry_class) else retry_class
+            gated = kind.__new__(kind)
             gated.policy = None
+            gated.refused = frozenset()
+            gated.max_retry_after = _MAX_RETRY_AFTER
+            # The same settings and counts, and the rules of a ThrottledRetry.
+            gated.__dict__.update(old.__dict__)
             gated.throttle = throttle
-            gated.refused = frozenset(refused)
-            gated.max_retry_after = max_retry_after
+            gated.refused |= frozenset(refused)
+            if max_retry_after is not None:
+                gated.max_retry_after = max_retry_after
             adapter.max_retries = gated
     _gate_redirects(session, throttle if throttle_redirects else None)
 
