@@ -351,8 +351,14 @@ def test_tidy_frame_dates(dates: list[Any], expected: list[str | None]) -> None:
         "10:00 AM 01/11/2026",
         "10 am, 01/11/2026",
         "Sun 10:00 01/11/2026",
-        # Clear by itself, but its neighbour 12/11/2026 would be read the other way round.
-        "13/11/2026",
+        # No day, or a year in two digits.
+        "31/02/2026",
+        "13/13/2026",
+        "30-11-26",
+        "30/11/26 12:00",
+        # Two separators, or something other than a time after the year.
+        "30/11.2026",
+        "30/11/2026/5",
     ],
 )
 def test_day_or_month_first_is_an_error(label: str) -> None:
@@ -366,6 +372,32 @@ def test_day_or_month_first_is_an_error(label: str) -> None:
             read(label)
         assert f"Cannot parse period {label!r}: " in str(info.value)
         assert "pandas.to_datetime(column, format=" in str(info.value)
+
+
+# A warning fails the test: pandas gives one when it reads such a day itself.
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("30/11/2026", "2026-11-30"),
+        ("30.11.2026", "2026-11-30"),
+        ("11/30/2026", "2026-11-30"),
+        ("11-11-2026", "2026-11-11"),
+        ("1/1/2026", "2026-01-01"),
+        ("29/2/2024", "2024-02-29"),
+        (" 30/11/2026 ", "2026-11-30"),
+        ("30/11/2026 12:00", "2026-11-30 12:00"),
+        ("30/11/2026T12:00:05", "2026-11-30 12:00:05"),
+        ("11/30/2026, 12:00", "2026-11-30 12:00"),
+        ("30/11/2026 12:00+01:00", "2026-11-30 12:00+01:00"),
+    ],
+)
+def test_a_day_with_its_year_last_and_one_reading(label: str, expected: str) -> None:
+    """This function checks that such a day is read as a single label, but not in a column."""
+    want = pd.Timestamp(expected)
+    assert frames.period_start(label) == frames.period_end(label) == want
+    for column in ([label], ["2024-Q1", label], ["1600-01-01", label]):
+        with pytest.raises(ValueError, match="with its four-digit year"):
+            _tidy_dates(column)
 
 
 @pytest.mark.parametrize(
