@@ -11,26 +11,34 @@ All notable changes to this project are documented here. The format follows
 - Updating a file of kept vintages without `revisions="keep"` no longer deletes
   its history. `update_frame` and `upsert` used the default, `"replace"`, kept
   the last row of every key and dropped the older vintages. They now raise
-  `ValueError` and write nothing, on a dry run too, when `<vintage_col>_kind`
-  holds a value and the vintage is not a key column. The message says how to
+  `ValueError` and write nothing, on a dry run too, unless the vintage is a key
+  column. That holds for a file kept under another `vintage_col` than the one
+  given, and for files of wrapkit 0.10.1 and earlier. The message says how to
   start a file of the latest values only. **Files already updated this way have
-  lost vintages:** if a file has fewer rows than the last line of
-  `<file>.updates.jsonl` says, restore it from a copy, as the source may no
-  longer publish the old values.
+  lost vintages.** Such an update left `vintage` empty in every row it fetched.
+  So if a file was updated with `revisions="keep"` from its first run and has
+  rows without a vintage, restore it from a copy made before, as the source may
+  no longer publish the old values. (In a file that was started without
+  `"keep"`, the first rows never had a vintage.)
 - Rows with repeated labels, such as those of `pd.concat([a, b])` without
   `ignore_index=True`, no longer store false revisions. With
   `revisions="keep"`, one changed row brought along every row with the same
   label; `as_of` returned superseded values next to the current ones, and
   `revision_report` listed revisions that never happened. In replace mode the
   file was right, but `changes`, `new` and `revised` were not. Row labels no
-  longer matter in any function of `wrapkit.incremental`. **Files of kept
-  vintages may hold such rows:** `import_vintages(stored, stored.iloc[:0],
-  key_cols)`, with the `value_cols` of the updates, drops the rows that repeat
-  their key's previous values.
+  longer change a result in `wrapkit.incremental`. **Files of kept vintages may
+  hold such rows.** To drop the rows that repeat their key's previous values,
+  keep a copy of the file, read it with `read_existing`, pass the result to
+  `import_vintages(stored, stored.iloc[:0], key_cols)` with the `value_cols`,
+  `date_cols` and `vintage_col` of the updates, and write what it returns with
+  `write_frame`.
 - A column called `index`, or a frame whose row index has a name, no longer
   makes a later update fail with `KeyError`. The same holds for `_merge` and
   other names the module used for itself. `import_vintages` no longer drops
   rows when a key column is called `_v`.
+- `import_vintages` keeps stored rows that share a key and a vintage, such as
+  two updates of one day kept with a date as vintage. It dropped all but the
+  last, although no imported row replaced them.
 - `AsyncBaseClient` reads back answers the server compressed. The first call
   worked, but every later one from the cache, and every replay from a snapshot,
   raised `httpx.DecodingError`, because the stored body was decompressed a

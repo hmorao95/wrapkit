@@ -83,6 +83,7 @@ _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # The column next to the vintage saying how it was obtained.
 _KIND_SUFFIX = "_kind"
+_KINDS = ("backfilled", "fetched", "published")
 
 # The run log next to a data file, and its columns.
 _LOG_SUFFIX = ".updates.jsonl"
@@ -318,7 +319,7 @@ def select_new(
 
     Returns:
         pd.DataFrame: The subset of ``fresh`` to add or upsert, with ``fresh``'s
-        columns and a fresh index.
+        columns and a fresh index; ``fresh`` itself when nothing is stored.
     """
     if existing.empty:
         return fresh
@@ -330,7 +331,6 @@ def select_new(
     rows = _matching_rows(keys, stored_keys[last])
     selected = rows < 0
     if include_revisions:
-        known = ~selected
         for col in value_cols:
             if col not in existing.columns or col in key_cols:
                 continue
@@ -340,7 +340,7 @@ def select_new(
             # count it as a difference so the mask stays boolean.
             equal = (now == prev).astype("boolean").fillna(value=False).astype(bool)
             same = equal | (now.isna() & prev.isna())
-            selected |= known & ~same
+            selected |= ~same
     return fresh[selected.to_numpy()].reset_index(drop=True)
 
 
@@ -359,8 +359,10 @@ def _matching_rows(keys: pd.DataFrame, stored_keys: pd.DataFrame) -> pd.Series:
         pd.Series: For each fresh row, the position of the stored row, or -1
         when there is none.
     """
-    stored = pd.MultiIndex.from_frame(stored_keys)
-    return pd.Series(stored.get_indexer(pd.MultiIndex.from_frame(keys)))
+    names = list(range(keys.shape[1]))
+    stored = stored_keys.set_axis(names, axis=1).assign(row=range(len(stored_keys)))
+    found = keys.set_axis(names, axis=1).merge(stored, on=names, how="left")["row"]
+    return found.fillna(-1).astype("int64")
 
 
 def read_existing(
@@ -506,9 +508,9 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
             vintage is later than ``vintage`` (the order of vintages would
             no longer be the order they were fetched in; merge provider
             vintages with :func:`import_vintages` instead). With
-            ``"replace"``, if the stored rows are kept vintages
-            (``<vintage_col>_kind`` holds a value) and ``vintage_col`` is not
-            a key column.
+            ``"replace"``, if the stored rows are kept vintages, under
+            ``vintage_col`` or another name, and the vintage is not a key
+            column.
     """
     if revisions not in {"replace", "keep"}:
         msg = f"revisions must be 'replace' or 'keep', got {revisions!r}."
@@ -516,7 +518,7 @@ def upsert(  # ruff: ignore[too-many-parameters] - keyword-only options
     dates = tuple(date_cols)
     order_cols = list(key_cols if sort_cols is None else sort_cols)
     if revisions == "replace":
-        _refuse_kept_vintages(existing, key_cols, vintage_col)
+        _refuse_kept_vintages(existing, fresh, key_cols, vintage_col, dates)
         combined = pd.concat([existing, fresh], ignore_index=True)
         text = _text_keys(key_cols, existing, fresh)
         keys = key_strings(combined, key_cols, date_cols=dates, text_cols=text)
@@ -562,8 +564,10 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     the rows are merged in vintage order rather than appended: each key's
     rows are ordered by vintage, a row whose ``value_cols`` repeat the
     key's previous row is dropped (it is no revision), and a row with the
-    same key and vintage as a stored one replaces it. Imported rows are
-    marked ``"published"`` in ``<vintage_col>_kind``.
+    same key and vintage as stored ones replaces them. Stored rows of one
+    key and vintage, such as two updates of one day kept with a date as
+    vintage, otherwise all stay. Imported rows are marked ``"published"`` in
+    ``<vintage_col>_kind``.
 
     Args:
         existing (pd.DataFrame): The stored rows (with or without vintages).
@@ -605,7 +609,10 @@ def import_vintages(  # ruff: ignore[too-many-locals] - one merge, step by step
     stamps = combined[vintage_col].astype("string").fillna("")
     # The vintage column is no key, so its name is free among the keys.
     stamped = keys.assign(**{vintage_col: stamps})
-    combined = combined[~stamped.duplicated(keep="last").to_numpy()]
+    old, new = stamped.iloc[: len(existing)], stamped.iloc[len(existing) :]
+    last = ~new.duplicated(keep="last")
+    stays = _matching_rows(old, new[last.to_numpy()]) < 0
+    combined = combined[pd.concat([stays, last]).to_numpy()]
     order = _vintage_times(combined[vintage_col]).sort_values(
         na_position="first", kind="stable"
     )
@@ -638,36 +645,89 @@ def _check_vintage_col(vintage_col: str, key_cols: Sequence[str]) -> None:
 
 
 def _refuse_kept_vintages(
-    stored: pd.DataFrame, key_cols: Sequence[str], vintage_col: str
+    stored: pd.DataFrame,
+    fresh: pd.DataFrame,
+    key_cols: Sequence[str],
+    vintage_col: str,
+    date_cols: tuple[str, ...],
 ) -> None:
     """
     This function refuses to replace rows in stored vintages, which would delete the older ones.
 
-    The kind column marks kept vintages. A ``vintage_col`` alone does not: a
-    source may have a data column of that name.
-
     Args:
         stored (pd.DataFrame): The stored rows.
+        fresh (pd.DataFrame): The rows that would replace them.
         key_cols (Sequence[str]): The identifying columns. With the vintage
             among them each vintage has its own key, so none is lost.
-        vintage_col (str): The vintage column.
+        vintage_col (str): The vintage column the caller named.
+        date_cols (tuple[str, ...]): Columns holding dates.
 
     Raises:
         ValueError: If the stored rows are kept vintages.
     """
-    kind_col = vintage_col + _KIND_SUFFIX
-    if vintage_col in key_cols or kind_col not in stored.columns:
+    name = _kept_vintage_col(stored, fresh, key_cols, vintage_col, date_cols)
+    if name is None:
         return
-    if stored[kind_col].dropna().astype(str).ne("").any():
-        msg = (
-            f"The stored rows are kept vintages (column {vintage_col!r}): "
-            "replacing revised rows would delete the older ones, so nothing "
-            "was changed. Pass revisions='keep' to go on keeping every "
-            "vintage. To hold only the latest values instead, start another "
-            f"file from as_of(stored, key_cols, vintage_col={vintage_col!r})"
-            f".drop(columns=[{vintage_col!r}, {kind_col!r}])."
-        )
-        raise ValueError(msg)
+    columns = [c for c in (name, name + _KIND_SUFFIX) if c in stored.columns]
+    dates = "" if date_cols == ("date",) else f", date_cols={date_cols!r}"
+    msg = (
+        f"The stored rows are kept vintages (column {name!r}): replacing "
+        "revised rows would delete the older ones, so nothing was changed. "
+        f"Pass revisions='keep' and vintage_col={name!r} to go on keeping "
+        "every vintage. To hold only the latest values instead, start another "
+        "file from as_of(rows, key_cols, "
+        f"vintage_col={name!r}{dates}).drop(columns={columns!r}), where rows "
+        "is what read_existing returns for this file."
+    )
+    raise ValueError(msg)
+
+
+def _kept_vintage_col(
+    stored: pd.DataFrame,
+    fresh: pd.DataFrame,
+    key_cols: Sequence[str],
+    vintage_col: str,
+    date_cols: tuple[str, ...],
+) -> str | None:
+    """
+    This function finds the vintage column of stored rows written with ``revisions="keep"``.
+
+    The kind column marks them. A column called ``vintage`` alone does not: a
+    source may have a data column of that name.
+
+    Args:
+        stored (pd.DataFrame): The stored rows.
+        fresh (pd.DataFrame): The rows that would replace them.
+        key_cols (Sequence[str]): The identifying columns.
+        vintage_col (str): The vintage column the caller named.
+        date_cols (tuple[str, ...]): Columns holding dates.
+
+    Returns:
+        str | None: The column, or ``None`` when the rows are no kept
+        vintages.
+    """
+    for name in stored.columns:
+        if name in key_cols or f"{name}{_KIND_SUFFIX}" not in stored.columns:
+            continue
+        kinds = stored[f"{name}{_KIND_SUFFIX}"].dropna().astype(str)
+        if name == vintage_col and kinds.ne("").any():
+            return name
+        # Another column than the one named: the caller may have forgotten to
+        # name it again.
+        if name not in fresh.columns and kinds.isin(_KINDS).any():
+            return name
+    if (
+        vintage_col in stored.columns
+        and vintage_col not in key_cols
+        and vintage_col not in fresh.columns
+    ):
+        # wrapkit 0.10.1 and earlier wrote no kind column. Several rows of one
+        # key tell its vintages from a column that no longer arrives.
+        text = _text_keys(key_cols, stored, fresh)
+        keys = key_strings(stored, key_cols, date_cols=date_cols, text_cols=text)
+        if keys.duplicated().any():
+            return vintage_col
+    return None
 
 
 def _with_vintage_cols(frame: pd.DataFrame, vintage_col: str) -> pd.DataFrame:
@@ -1171,7 +1231,7 @@ def update_frame(  # ruff: ignore[too-many-parameters,too-many-locals] - keyword
     stamp = _vintage_text(vintage) if keep else None
     stored = read_existing(path, fresh, number_cols, text_cols=text_cols)
     if revisions == "replace":
-        _refuse_kept_vintages(stored, key_cols, vintage_col)
+        _refuse_kept_vintages(stored, fresh, key_cols, vintage_col, dates)
     created = stored.empty
     if not allow_schema_change:
         # A header-only file holds no rows but still names its columns: check
