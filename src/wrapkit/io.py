@@ -7,6 +7,14 @@ wrapper writes the same way: no index, an Excel sheet named ``data`` with
 timezone-naive datetimes (Excel has no time zones), and JSON as a list of
 records with ISO dates.
 
+JSON output holds numbers and times in full. A number reads back with
+``json.loads`` as the float in the frame; a ``float32`` number has the digits
+that read back as the same ``float32``, as in a CSV file. A time has three
+digits after the seconds, or six or nine when it is finer than a millisecond or
+a microsecond, and a time with a zone is written in UTC.
+``pandas.read_json`` changes the last digits of long numbers unless it is
+called with ``precise_float=True``.
+
 Text that starts with ``=`` is written to Excel as text, never as a formula:
 the data comes from third-party APIs, and a formula such as ``=HYPERLINK(...)``
 or ``=WEBSERVICE(...)`` in a cell could send the sheet's contents elsewhere
@@ -37,7 +45,8 @@ can check a dataset by its hash:
 
 Where the bytes can differ, :func:`frame_digest` compares content instead:
 it hashes a canonical text form that is the same for a frame and its CSV or
-Parquet round trip.
+Parquet round trip. After a JSON round trip it is the same once the times,
+which JSON holds as text, are parsed again.
 
 Every write is atomic: the file is written in a temporary folder next to the
 destination and moved into place, so an interrupted run leaves the previous
@@ -51,10 +60,13 @@ import hashlib  # For the SHA-256 of frame_digest
 import json  # For encoding each line of frame_digest's canonical form
 import logging  # For the warning about formula-like text in a CSV
 import math  # For the finite and integral float checks
+import operator  # For comparing lists by the objects they hold
 import re  # For fixing the times in the .xlsx core properties
+import secrets  # For the mark around numbers in JSON that need all their digits
 import shutil  # For removing the temporary folder of an atomic write
 import tempfile  # For the temporary folder next to the destination
 import zipfile  # For rewriting the .xlsx archive with fixed timestamps
+from decimal import Decimal  # For the decimal numbers pandas 2 writes as floats
 from io import BytesIO  # For the in-memory .xlsx before it is rewritten
 from pathlib import Path  # For the destination path and its suffix
 from typing import TYPE_CHECKING, Any, Literal  # For the format and option types
@@ -84,6 +96,21 @@ _FORMULA_START = re.compile(r"[=+\-@\t\r]")
 # Leading-sign text that is only a number, or only dashes (a common "no
 # value" marker), which a spreadsheet does not run as a formula.
 _HARMLESS = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-+")
+
+# In JSON, pandas writes a number from 1e-15 to 1e16 with 10 decimals, and any
+# other with 10 digits.
+_TINY, _HUGE = 1e-15, 1e16
+# The limits of _exact_floats' test for a whole array.
+_SURE, _WIDE = 2**17, 2**19
+# Whether pandas writes a Decimal in JSON as text (pandas 3) or as a float (2).
+_DECIMAL_AS_TEXT = '"1"' in pd.Series([Decimal(1)]).to_json()
+# numpy's array type; wrapkit depends on numpy only through pandas.
+_NDARRAY: Any = type(pd.Index([]).to_numpy())
+# The values in a cell that pandas writes as a list in JSON.
+_LISTS = (list, tuple, set, frozenset, pd.Series, pd.Index, _NDARRAY)
+# The object columns, by the name pandas infers for them, that hold nothing
+# JSON output could shorten.
+_NO_FRACTIONS = frozenset({"boolean", "empty", "integer", "string"})
 
 # The created and modified times in an .xlsx core.xml, as openpyxl writes them.
 _XLSX_TIMES = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
@@ -329,19 +356,239 @@ def _write_json(frame: pd.DataFrame, path: Path) -> None:
     This function writes ``frame`` as a JSON list of records with ISO dates.
 
     pandas writes JSON as UTF-8 (non-ASCII text escaped) with ``"\n"`` line
-    endings on every operating system.
+    endings on every operating system. On its own it rounds numbers to 10
+    decimals and cuts times to milliseconds, so the cells that would lose
+    digits are given to it as text (:func:`_exact_frame`). The text of a
+    number is enclosed in a mark, which is then taken out of the JSON together
+    with the quotes.
 
     Args:
         frame (pd.DataFrame): The data.
         path (Path): The destination.
     """
-    frame.to_json(
-        path,
-        orient="records",
-        date_format="iso",
-        indent=2,
-        compression=_compression(path),
+    # The function DataFrame.to_json itself opens a path with. It is not part of
+    # pandas' documented interface, so nothing but JSON output depends on it.
+    from pandas.io.common import get_handle  # ty: ignore[import-not-found]
+
+    # Random, so that no text in the data starts or ends with it.
+    mark = secrets.token_hex(8)
+    text = _exact_frame(frame, mark).to_json(
+        orient="records", date_format="iso", indent=2
     )
+    text = text.replace(f'"{mark}', "").replace(f'{mark}"', "")
+    with get_handle(path, "w", compression=_compression(path)) as handles:
+        handles.handle.write(text)
+
+
+def _exact_frame(frame: pd.DataFrame, mark: str) -> pd.DataFrame:
+    """
+    This function replaces the numbers and times pandas would shorten in JSON with text that holds them exactly.
+
+    Args:
+        frame (pd.DataFrame): The data.
+        mark (str): Put before and after the text of a number.
+
+    Returns:
+        pd.DataFrame: ``frame`` itself when pandas writes all of it exactly,
+        else a changed copy.
+    """
+    columns = {
+        i: cells
+        for i in range(frame.shape[1])
+        if (cells := _exact_column(frame.iloc[:, i], mark)) is not None
+    }
+    # pandas writes labels as text: only those that are times lose digits.
+    old = list(frame.columns)
+    labels = [_exact_time(label) for label in old]
+    if not columns and _same(old, labels):
+        return frame
+    out = frame.copy(deep=False)
+    for i, cells in columns.items():
+        column: Any = pd.Series(cells, index=frame.index, dtype=object)
+        out.isetitem(i, column)
+    if not _same(old, labels):
+        out.columns = pd.Index(labels, dtype=object)
+    return out
+
+
+def _exact_column(column: pd.Series[Any], mark: str) -> list[object] | None:
+    """
+    This function does the work of :func:`_exact_frame` for the cells of one column.
+
+    Args:
+        column (pd.Series[Any]): The column.
+        mark (str): Put before and after the text of a number.
+
+    Returns:
+        list[object] | None: The cells to write instead, or ``None`` when
+        pandas writes the column exactly.
+    """
+    dtype: Any = column.dtype
+    if pd.api.types.is_integer_dtype(dtype):
+        # Not read below: an array of nullable integers can turn into floats.
+        return None
+    values: Any
+    if isinstance(dtype, pd.DatetimeTZDtype):
+        values = column.to_numpy(f"M8[{dtype.unit}]")
+    elif pd.api.types.is_float_dtype(dtype) and hasattr(dtype, "numpy_dtype"):
+        # A nullable or Arrow column. A missing value becomes NaN, and pandas
+        # writes both as null.
+        values = column.astype(dtype.numpy_dtype).to_numpy()
+    else:
+        values = column.to_numpy()
+    if values.dtype.kind == "f":
+        floats: Any = _exact_floats(values, mark)
+        return None if floats is values else list(floats)
+    if values.dtype.kind == "M":
+        if (pd.isna(values) | (values == values.astype("M8[ms]"))).all():
+            return None
+        values = column.astype(object)
+    elif (
+        values.dtype.kind not in "Oc"
+        or pd.api.types.infer_dtype(values) in _NO_FRACTIONS
+    ):
+        return None
+    cells = values.tolist()
+    exact = [_exact_value(cell, mark) for cell in cells]
+    return None if _same(cells, exact) else exact
+
+
+def _exact_floats(numbers: object, mark: str) -> object:
+    """
+    This function turns the numbers of a float array that pandas would round in JSON into marked text.
+
+    Args:
+        numbers (object): A numpy array of floats.
+        mark (str): Put before and after the text of a number.
+
+    Returns:
+        object: ``numbers`` itself when pandas writes all of it exactly, else
+        an array of objects.
+    """
+    values: Any = numbers
+    size = abs(values.astype("float64"))
+    # From _WIDE on, neighbouring floats are more than 1e-10 apart, so 10
+    # decimals always tell them apart. A smaller number is written exactly if
+    # numpy's rounding to 10 decimals leaves it as it is. If not, it can still
+    # be written exactly when it is below _TINY, where pandas counts digits
+    # instead of decimals, or from _SURE on, where that rounding is not exact.
+    small = size.copy()
+    small[~(size < _WIDE)] = 0
+    rounded = small.round(10).astype(values.dtype) != small.astype(values.dtype)
+    rounded |= size >= _HUGE
+    unsure = rounded & ((size < _TINY) | (size >= _SURE))
+    rounded[unsure] = [_is_rounded(number) for number in values[unsure]]
+    if not rounded.any():
+        return numbers
+    exact = values.astype(object)
+    texts = values[rounded].astype(str).tolist()
+    exact[rounded] = [f"{mark}{text}{mark}" for text in texts]
+    return exact
+
+
+def _exact_value(value: object, mark: str) -> object:
+    """
+    This function replaces the numbers and times in a cell that pandas would shorten in JSON.
+
+    Args:
+        value (object): The cell, or a value in a list, array or mapping in
+            it.
+        mark (str): Put before and after the text of a number.
+
+    Returns:
+        object: ``value`` itself when pandas writes it exactly; else the
+        marked text of a number, the text of a time, or a list or dict that
+        holds them.
+    """
+    if value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, Decimal) or pd.api.types.is_float(value):
+        return f"{mark}{value!s}{mark}" if _is_rounded(value) else value
+    parts: dict[object, object] | list[object]
+    if isinstance(value, dict):
+        parts = value
+    elif type(value) is complex or isinstance(value, pd.Interval):
+        # pandas writes these as a mapping of their public attributes.
+        names = [name for name in dir(value) if not name.startswith("_")]
+        fields = {name: getattr(value, name) for name in names}
+        parts = {name: field for name, field in fields.items() if not callable(field)}
+    elif isinstance(value, _LISTS) and pd.api.types.is_list_like(value):
+        if isinstance(value, _NDARRAY) and value.dtype.kind == "f":
+            return _exact_floats(value, mark)
+        parts = list(value)
+    else:
+        return _exact_time(value)
+    old = list(parts.values()) if isinstance(parts, dict) else parts
+    new = [_exact_value(part, mark) for part in old]
+    if _same(old, new):
+        return value
+    return dict(zip(parts, new, strict=True)) if isinstance(parts, dict) else new
+
+
+def _exact_time(value: object) -> object:
+    """
+    This function turns a time finer than a millisecond into ISO text, in the form pandas gives times in JSON.
+
+    Args:
+        value (object): A cell or a column label.
+
+    Returns:
+        object: The text, with six digits after the seconds, or nine when the
+        time has nanoseconds; a time with a zone is in UTC and ends in ``Z``.
+        ``value`` itself when it is not such a time.
+    """
+    time: Any = value
+    if getattr(getattr(value, "dtype", None), "kind", "") == "M":
+        # A numpy time. Those pandas writes exactly may be out of the range
+        # of its Timestamp.
+        if pd.isna(time) or time == time.astype("M8[ms]"):
+            return value
+    elif value is pd.NaT or not isinstance(value, dt.datetime):
+        return value
+    stamp = pd.Timestamp(time)
+    if stamp.microsecond % 1000 == 0 and stamp.nanosecond == 0:
+        return value
+    if stamp.tzinfo is None:
+        return stamp.isoformat()
+    return f"{stamp.tz_convert(None).isoformat()}Z"
+
+
+def _is_rounded(number: object) -> bool:
+    """
+    This function tells whether a number loses digits when pandas writes it in JSON.
+
+    pandas writes 10 decimals, or 10 digits for a number below 1e-15 or above
+    1e16. That is enough for a ``float32`` when the text reads back as the same
+    ``float32``, as it is in a CSV file.
+
+    Args:
+        number (object): A Python or numpy float, or a ``Decimal``, which
+            pandas 2 writes as a float and pandas 3 as text.
+
+    Returns:
+        bool: ``True`` when the text pandas writes reads back as another
+        number.
+    """
+    if isinstance(number, Decimal) and _DECIMAL_AS_TEXT:
+        return False
+    value: Any = float(number) if isinstance(number, Decimal) else number
+    size = abs(float(value))
+    text = f"{value:.10f}" if _TINY <= size < _HUGE else f"{value:.10g}"
+    return math.isfinite(value) and type(value)(text) != value
+
+
+def _same(old: list[Any], new: list[Any]) -> bool:
+    """
+    This function tells whether two lists of the same length hold the same objects.
+
+    Args:
+        old (list[Any]): The first list.
+        new (list[Any]): The second list.
+
+    Returns:
+        bool: ``True`` when every object is the same one, not just equal.
+    """
+    return not any(map(operator.is_not, old, new))
 
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:

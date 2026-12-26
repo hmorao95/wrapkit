@@ -2,8 +2,10 @@
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import datetime as dt  # For the times written to JSON
 import json  # For reading back the JSON output
-from typing import TYPE_CHECKING  # For importing Path for type hints only
+from decimal import Decimal  # For the decimal numbers written to JSON
+from typing import TYPE_CHECKING, Any  # For the type hints
 
 import pandas as pd  # For the frames written and read back
 import pytest  # For parametrize and raises
@@ -189,6 +191,250 @@ def test_csv_formula_guard(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> 
     strings = pd.DataFrame({"s": pd.array(["=x", "y"], dtype="string")})
     io.write_frame(strings, path, formula_guard=True)
     assert path.read_text(encoding="utf-8") == "s\n'=x\ny\n"
+
+
+# Numbers that 10 decimals do not hold.
+LONG = [
+    3.3e-11,
+    1e-15,
+    1.23456789012e-07,
+    0.123456789012345,
+    -1 / 3,
+    5e-324,
+    1.2345678901e20,
+]
+
+
+def _json_cells(column: object, tmp_path: Path) -> list[Any]:
+    """
+    This function writes one column to JSON and returns its cells as ``json.loads`` reads them.
+
+    Args:
+        column (object): The cells.
+        tmp_path (Path): The folder of the file.
+
+    Returns:
+        list[Any]: The cells.
+    """
+    path = io.write_frame(pd.DataFrame({"a": column}), tmp_path / "a.json")
+    return [record["a"] for record in json.loads(path.read_text("utf-8"))]
+
+
+def _pandas_json(frame: pd.DataFrame) -> str:
+    """
+    This function returns the JSON text pandas gives a frame, the reference for the layout.
+
+    Args:
+        frame (pd.DataFrame): The data.
+
+    Returns:
+        str: The text.
+    """
+    return frame.to_json(orient="records", date_format="iso", indent=2)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["float64", "Float64", "double[pyarrow]", "object", "category"]
+)
+def test_json_keeps_every_digit(tmp_path: Path, dtype: str) -> None:
+    """This function checks that a number in JSON reads back as the same float, and a missing one as null."""
+    assert _json_cells(pd.Series([*LONG, None], dtype=dtype), tmp_path) == [*LONG, None]
+
+
+def test_json_writes_numbers_that_are_not_finite_as_null(tmp_path: Path) -> None:
+    """This function checks NaN and the infinities next to a number that needs all its digits."""
+    values = [float("nan"), float("inf"), -float("inf"), 1 / 3]
+    expected = [None, None, None, 1 / 3]
+    assert _json_cells(values, tmp_path) == expected
+    assert _json_cells([values], tmp_path) == [expected]
+
+
+def test_json_keeps_every_digit_inside_a_cell(tmp_path: Path) -> None:
+    """This function checks numbers in lists, mappings, arrays and intervals."""
+    array = pd.Series([1 / 3, 0.5]).to_numpy()
+    cells = [
+        [1 / 3, "x", None, (0.5, {"k": [1 / 7]})],
+        {"a": 1 / 3, "b": {1: 3.3e-11}},
+        array,
+        pd.Series([array, array.astype("float32")]).to_numpy(),
+        {1 / 3},
+        complex(1 / 3, 1),
+        "0.3333333333333333",
+    ]
+    assert _json_cells(pd.Series(cells, dtype=object), tmp_path) == [
+        [1 / 3, "x", None, [0.5, {"k": [1 / 7]}]],
+        {"a": 1 / 3, "b": {"1": 3.3e-11}},
+        [1 / 3, 0.5],
+        [[1 / 3, 0.5], [0.3333333433, 0.5]],
+        [1 / 3],
+        {"imag": 1.0, "real": 1 / 3},
+        "0.3333333333333333",
+    ]
+    (cut,) = _json_cells(pd.arrays.IntervalArray.from_tuples([(0, 1 / 3)]), tmp_path)
+    assert (cut["left"], cut["right"], cut["closed"]) == (0.0, 1 / 3, "right")
+
+
+@pytest.mark.parametrize("dtype", ["float32", "Float32", "float[pyarrow]"])
+def test_json_float32_reads_back_as_float32(tmp_path: Path, dtype: str) -> None:
+    """This function checks that a float32 number has the digits a float32 needs, no more."""
+    column = pd.Series([0.1, 3.3e-11, 16777216.0, 1.2345678e-05], dtype=dtype)
+    path = io.write_frame(pd.DataFrame({"a": column}), tmp_path / "a.json")
+    texts = [line[8:] for line in path.read_text("utf-8").split("\n") if ":" in line]
+    assert texts == ["0.1000000015", "3.3e-11", "16777216.0", "1.2345678e-05"]
+    back = pd.Series(_json_cells(column, tmp_path), dtype="float32")
+    assert back.tolist() == column.astype("float32").tolist()
+
+
+@pytest.mark.parametrize("dtype", ["object", "decimal128(20, 15)[pyarrow]"])
+def test_json_keeps_decimals(tmp_path: Path, dtype: str) -> None:
+    """This function checks Decimal numbers, which pandas 2 writes as numbers and pandas 3 as text."""
+    import pyarrow as pa  # For the decimal type of an Arrow column
+
+    numbers = [Decimal("0.100000000000000"), Decimal("0.123456789012345")]
+    arrow = pd.ArrowDtype(pa.decimal128(20, 15))
+    column = pd.Series(numbers, dtype=dtype if dtype == "object" else arrow)
+    cells = _json_cells(column, tmp_path)
+    assert [float(cell) for cell in cells] == [0.1, 0.123456789012345]
+    kept = pd.DataFrame({"a": column.iloc[:1]})
+    path = io.write_frame(kept, tmp_path / "b.json")
+    assert path.read_text("utf-8") == _pandas_json(kept)
+
+
+def test_json_keeps_times_finer_than_a_millisecond(tmp_path: Path) -> None:
+    """This function checks that a time has the digits it needs: three, six or nine."""
+    texts = ["2024-07-01 12:00", "2024-07-01 12:00:00.5", "2024-07-01 12:00:00.123456"]
+    texts += ["1969-12-31 23:59:59.999999999", "NaT"]
+    times = pd.Series(pd.to_datetime(texts, format="ISO8601"))
+    expected = [
+        "2024-07-01T12:00:00.000",
+        "2024-07-01T12:00:00.500",
+        "2024-07-01T12:00:00.123456",
+        "1969-12-31T23:59:59.999999999",
+        None,
+    ]
+    assert _json_cells(times, tmp_path) == expected
+    assert _json_cells(times.astype(object), tmp_path) == expected
+    assert _json_cells([[times[2], times.to_numpy()]], tmp_path) == [
+        [expected[2], expected]
+    ]
+    zoned = times.dt.tz_localize("UTC").dt.tz_convert("Europe/Lisbon")
+    utc = [text and f"{text}Z" for text in expected]
+    assert _json_cells(zoned, tmp_path) == utc
+    assert _json_cells(zoned.astype(object), tmp_path) == utc
+    back = pd.Series(pd.to_datetime(pd.Series(utc)))
+    assert back.dropna().tolist() == zoned.dropna().tolist()
+
+
+def test_json_keeps_column_labels_that_are_times(tmp_path: Path) -> None:
+    """This function checks a label with microseconds, next to one without and to other labels."""
+    fine = pd.Timestamp("2024-01-01 00:00:00.000001")
+    frame = pd.DataFrame([[1, 2, 3, 4]], columns=[fine, dt.date(2024, 1, 2), 1 / 3, 5])
+    path = io.write_frame(frame, tmp_path / "a.json")
+    assert list(json.loads(path.read_text("utf-8"))[0].items()) == [
+        ("2024-01-01T00:00:00.000001", 1),
+        ("2024-01-02T00:00:00.000", 2),
+        ("0.3333333333333333", 3),
+        ("5", 4),
+    ]
+
+
+def _unchanged() -> pd.DataFrame:
+    """
+    This function returns a frame of many types that pandas writes to JSON without losing anything.
+
+    Returns:
+        pd.DataFrame: Three rows, an index that repeats and labels that are
+        not all text.
+    """
+    numbers = [0.1, 1234567.89, 306428.3505424645]
+    frame = pd.DataFrame(
+        {
+            "a/é": ["x/y", 'quote "', None],
+            1: numbers,
+            2.5: pd.array([1e20, None, 1e-7], dtype="Float64"),
+            "small": pd.array([0.1, 1e-9, 2.5], dtype="float32"),
+            "int": pd.array([2**62, None, 1], dtype="Int64"),
+            "big": [2**64, 1, True],
+            "flag": [True, False, True],
+            "cat": pd.Categorical(["b", None, "a"]),
+            "time": pd.to_datetime(
+                ["2024-01-01", "NaT", "2024-01-01 00:00:00.5"], format="ISO8601"
+            ),
+            "span": pd.to_timedelta([1, 1500, None], unit="us"),
+            "cell": [[0.5, {"k": (1, None)}, []], {}, dt.time(1, 2, 3, 4)],
+            "day": [dt.date(2024, 1, 1), None, b"bytes"],
+        },
+        index=[7, 7, 8],
+    )
+    zoned = pd.to_datetime(["2024-07-01", "NaT", "2024-07-02"]).tz_localize("UTC")
+    return frame.assign(zoned=zoned.tz_convert("Europe/Lisbon"))
+
+
+def test_json_bytes_are_those_of_pandas(tmp_path: Path) -> None:
+    """This function checks that data pandas writes exactly gives the bytes pandas gives it."""
+    many = _unchanged()
+    limits = pd.DataFrame({"a": [-0.0, 1e15, 1e16, 9e-16, 1.7e300]})
+    for frame in (many, many.iloc[:0], many[[]], pd.DataFrame(), limits):
+        before = frame.copy()
+        path = io.write_frame(frame, tmp_path / "a.json")
+        assert path.read_bytes() == _pandas_json(frame).encode("ascii")
+        pd.testing.assert_frame_equal(frame, before)
+
+
+def test_json_changes_only_the_cells_that_lost_digits(tmp_path: Path) -> None:
+    """This function checks the text around a number and a time that need more digits."""
+    frame = _unchanged()
+    before = _pandas_json(frame)
+    frame.isetitem(1, [0.1, 1234567.89, 1 / 3])
+    frame.isetitem(8, [*frame["time"][:2], pd.Timestamp("2024-01-01 00:00:00.000001")])
+    copy = frame.copy()
+    path = io.write_frame(frame, tmp_path / "a.json")
+    expected = before.replace("306428.3505424645", "0.3333333333333333")
+    expected = expected.replace("T00:00:00.500", "T00:00:00.000001")
+    assert path.read_text("utf-8") == expected
+    pd.testing.assert_frame_equal(frame, copy)
+
+
+def test_json_file_holds_the_data_its_record_names(tmp_path: Path) -> None:
+    """This function checks that the digest in the record is that of the data read back from the JSON file."""
+    fine = pd.to_datetime(["2024-01-01T00:00:00.000", "2024-01-01T00:00:00.123456"])
+    frame = pd.DataFrame(
+        {"share": [3.3e-11, 0.123456789012345], "time": fine, "count": [1, 2]}
+    ).assign(zoned=fine.tz_localize("Europe/Lisbon"))
+    path = io.write_frame(frame, tmp_path / "a.json", record=[])
+    digest = provenance.read_record(path).data_sha256
+    assert digest == io.frame_digest(frame)
+    text = path.read_text("utf-8")
+    for back in (
+        pd.DataFrame(json.loads(text)),
+        pd.read_json(path, precise_float=True, convert_dates=False),
+    ):
+        parsed = back.assign(
+            time=pd.to_datetime(back["time"]), zoned=pd.to_datetime(back["zoned"])
+        )
+        assert io.frame_digest(parsed) == digest
+
+
+@pytest.mark.parametrize("value", [0.5, 1 / 3])
+def test_json_keeps_the_compression_of_its_name(tmp_path: Path, value: float) -> None:
+    """This function checks a ``.gz`` name: one member named after the file, no time of writing."""
+    import gzip  # For decompressing the output
+
+    frame = pd.DataFrame({"a": [value]})
+    raw = io.write_frame(frame, tmp_path / "a.json.gz", "json").read_bytes()
+    assert raw[4:8] == b"\0\0\0\0"  # the gzip header's MTIME field
+    assert b"a.json\0" in raw[:32]
+    plain = io.write_frame(frame, tmp_path / "a.dat", "json").read_bytes()
+    assert gzip.decompress(raw) == plain
+    assert json.loads(plain) == [{"a": value}]
+
+
+def test_json_refuses_duplicate_columns(tmp_path: Path) -> None:
+    """This function checks that two columns of one name are refused as pandas refuses them."""
+    frame = pd.DataFrame([[1 / 3, 0.5]], columns=["a", "a"])
+    with pytest.raises(ValueError, match="columns must be unique for orient='records'"):
+        io.write_frame(frame, tmp_path / "a.json")
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_csv_is_utf8(tmp_path: Path) -> None:
