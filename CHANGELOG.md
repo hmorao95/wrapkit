@@ -90,7 +90,8 @@ All notable changes to this project are documented here. The format follows
   times to milliseconds, without a warning. The provenance record's
   `data_sha256` then described data the file did not hold. A number now reads
   back with `json.loads` as the same float, and a time has six or nine digits
-  after the seconds when it needs them. **JSON files with such values change
+  after the seconds when it needs them. (An infinity is still written as
+  `null`.) **JSON files with such values change
   once**, when they are next written; all other JSON files keep their bytes.
   Digits missing from a file already written cannot be recovered from it: fetch
   the data again. To read long numbers exactly with pandas, call

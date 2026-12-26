@@ -11,7 +11,8 @@ JSON output holds numbers and times in full. A number reads back with
 ``json.loads`` as the float in the frame; a ``float32`` number has the digits
 that read back as the same ``float32``, as in a CSV file. A time has three
 digits after the seconds, or six or nine when it is finer than a millisecond or
-a microsecond, and a time with a zone is written in UTC.
+a microsecond, and a time with a zone is written in UTC. JSON has no infinity:
+like a missing value, it is written as ``null``.
 ``pandas.read_json`` changes the last digits of long numbers unless it is
 called with ``precise_float=True``.
 
@@ -45,8 +46,9 @@ can check a dataset by its hash:
 
 Where the bytes can differ, :func:`frame_digest` compares content instead:
 it hashes a canonical text form that is the same for a frame and its CSV or
-Parquet round trip. After a JSON round trip it is the same once the times,
-which JSON holds as text, are parsed again.
+Parquet round trip. After a JSON round trip of text, integers, ``float64``
+numbers and times it is the same once the times, which JSON holds as text, are
+parsed again.
 
 Every write is atomic: the file is written in a temporary folder next to the
 destination and moved into place, so an interrupted run leaves the previous
@@ -503,7 +505,9 @@ def _exact_value(value: object, mark: str) -> object:
     if value is None or isinstance(value, (str, int)):
         return value
     if isinstance(value, Decimal) or pd.api.types.is_float(value):
-        return f"{mark}{value!s}{mark}" if _is_rounded(value) else value
+        # A subclass of float, such as an Enum, can print itself as anything.
+        number = float(value) if isinstance(value, float) else value
+        return f"{mark}{number!s}{mark}" if _is_rounded(number) else value
     parts: dict[object, object] | list[object]
     if isinstance(value, dict):
         parts = value
@@ -571,10 +575,11 @@ def _is_rounded(number: object) -> bool:
     """
     if isinstance(number, Decimal) and _DECIMAL_AS_TEXT:
         return False
-    value: Any = float(number) if isinstance(number, Decimal) else number
+    exact: Any = number
+    value: Any = float(exact) if isinstance(exact, Decimal) else exact
     size = abs(float(value))
     text = f"{value:.10f}" if _TINY <= size < _HUGE else f"{value:.10g}"
-    return math.isfinite(value) and type(value)(text) != value
+    return math.isfinite(value) and type(exact)(text) != exact
 
 
 def _same(old: list[Any], new: list[Any]) -> bool:

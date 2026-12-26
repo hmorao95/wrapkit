@@ -143,9 +143,10 @@ fixed timestamps inside Excel files). Parquet and Excel bytes also depend on
 the pyarrow and openpyxl versions, which is why the record keeps
 `frame_digest`.
 
-A JSON file holds every number and time in full. Read it with `json.loads`, or
-with `pandas.read_json(path, precise_float=True)`: without that option pandas
-changes the last digits of long numbers.
+A JSON file holds numbers and times in full. Times with a zone are written in
+UTC, and infinities, which JSON does not have, as `null`. Read the file with
+`json.loads`, or with `pandas.read_json(path, precise_float=True)`: without
+that option pandas changes the last digits of long numbers.
 
 A CSV file holds text exactly as the API sent it. A spreadsheet that opens
 the file runs a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage

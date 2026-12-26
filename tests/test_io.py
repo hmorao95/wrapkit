@@ -3,6 +3,7 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import datetime as dt  # For the times written to JSON
+import enum  # For a float with a name
 import json  # For reading back the JSON output
 from decimal import Decimal  # For the decimal numbers written to JSON
 from typing import TYPE_CHECKING, Any  # For the type hints
@@ -200,6 +201,7 @@ LONG = [
     1.23456789012e-07,
     0.123456789012345,
     -1 / 3,
+    100 / 3,
     5e-324,
     1.2345678901e20,
 ]
@@ -298,6 +300,34 @@ def test_json_keeps_decimals(tmp_path: Path, dtype: str) -> None:
     kept = pd.DataFrame({"a": column.iloc[:1]})
     path = io.write_frame(kept, tmp_path / "b.json")
     assert path.read_text("utf-8") == _pandas_json(kept)
+
+
+def test_json_decimals_get_no_digits_of_a_float(tmp_path: Path) -> None:
+    """This function checks Decimal numbers that no float holds, which pandas 2 writes as the nearest float."""
+    texts = ["588108565953.135", "89352182972487.7", "1234567890123456.78", "0.1"]
+    frame = pd.DataFrame({"a": pd.Series([Decimal(t) for t in texts], dtype=object)})
+    path = io.write_frame(frame, tmp_path / "a.json")
+    records = json.loads(path.read_text("utf-8"), parse_float=Decimal)
+    assert [Decimal(record["a"]) for record in records] == [Decimal(t) for t in texts]
+
+
+def test_json_of_a_float_that_prints_itself_in_another_way(tmp_path: Path) -> None:
+    """This function checks subclasses of ``float`` with their own text, which is no number in JSON."""
+
+    class Share(float):
+        """This class prints a share in percent."""
+
+        def __str__(self) -> str:
+            """This function returns the share in percent."""
+            return f"{float(self):.1%}"
+
+    class Level(float, enum.Enum):
+        """This class names a number that needs all its digits."""
+
+        LOW = 1 / 3
+
+    cells = pd.Series([Share(1 / 3), Level.LOW], dtype=object)
+    assert _json_cells(cells, tmp_path) == [1 / 3, 1 / 3]
 
 
 def test_json_keeps_times_finer_than_a_millisecond(tmp_path: Path) -> None:
