@@ -147,12 +147,28 @@ content (`frame_digest`, which ignores file format, row and column order),
 the row count and column types, and the Python and package versions. A
 replication package can cite its sources with access dates from it, and a
 later build can tell from the hashes whether a provider has revised the data.
+If you write the file again without `record`, the old record stays, and a
+warning says that it does not describe the new file. Where a method of the
+wrapper writes the file, replace the record with
+`provenance.write_record(path, log.since(mark))` after it.
+
+A Parquet file does not keep when its data were fetched, so that the same data
+give the same bytes; its record does. For a file you make from it, pass
+`record=provenance.read_record("data/abc.parquet").retrievals`. With
+`record=True` on the frame read back, the new record lacks the access dates,
+and a warning says so.
 
 `write_frame` writes the same bytes for the same data on every run and
-operating system (`\n` line endings in CSV, no write time in gzip headers,
+operating system (`\n` line endings in CSV, no write time in compressed files,
 fixed timestamps inside Excel files). Parquet and Excel bytes also depend on
 the pyarrow and openpyxl versions, which is why the record keeps
-`frame_digest`.
+`frame_digest`. `pandas.read_csv` changes some values, such as the code `01`
+or a time in a local zone; the documentation of `frame_digest` says how to
+read a CSV back so that its digest is that of the record.
+
+The file name chooses the format, also before a compression ending:
+`data.json.gz` is compressed JSON. Excel has no time zones and no dates before
+1900: times lose their zone, and dates before 1900 are written as text.
 
 A JSON file holds numbers and times in full. Times with a zone are written in
 UTC, and infinities, which JSON does not have, as `null`. Read the file with
@@ -161,8 +177,9 @@ that option pandas changes the last digits of long numbers.
 
 A CSV file holds text exactly as the API sent it. A spreadsheet that opens
 the file runs a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage
-return as a formula, so `write_frame` logs a warning on the `wrapkit.io`
-logger naming the columns that hold such text. For a file meant to be opened
+return as a formula, and some also when the sign follows spaces, so
+`write_frame` logs a warning on the `wrapkit.io` logger naming the columns
+that hold such text. For a file meant to be opened
 in a spreadsheet, `write_frame(frame, path, formula_guard=True)` writes those
 cells with a leading `'`, which spreadsheets show as text; that file no
 longer holds the data exactly as sent. Excel output always stores such text
@@ -483,7 +500,7 @@ with separate limits per endpoint declares them in a `rate_limits` table of
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` |
 | `wrapkit.incremental` | `update_frame`, the whole update of a stored CSV (dry run, column guard, run log, status line), with `read_existing`, `select_new`, `upsert`, `lookback_start` and `last_date`; `revisions="keep"`, `import_vintages`, `as_of` and `revision_report` for vintages |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON; byte-stable, atomic, optionally with a provenance record) and `frame_digest` |
-| `wrapkit.provenance` | `Retrieval` records of the answers clients accept, `Recorder` / `session_recorder`, and `write_record` / `read_record` for `<file>.provenance.json` |
+| `wrapkit.provenance` | `Retrieval` records of the answers clients accept, `Recorder` / `session_recorder`, `write_record` / `read_record` for `<file>.provenance.json`, and `record_matches` (whether it still describes the file) |
 | `wrapkit.snapshot` | `Snapshot`: records raw answers and replays them without the network or a key; `python -m wrapkit.snapshot` lists and verifies one |
 | `wrapkit.cli` | python-fire helpers: `run` (a short `Error: ...` line and exit 1 for expected errors), `resolve_out`, `bind_bool_flags`, `set_parse_fns` and others |
 | `wrapkit.testing` | pytest plugin for wrapper test suites (`pytest_plugins = ["wrapkit.testing"]`, `testing` extra): a clock without real sleeps, fresh throttles, a scripted local HTTP server, fake sessions and responses |

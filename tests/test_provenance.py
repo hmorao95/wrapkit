@@ -2,6 +2,7 @@
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import dataclasses  # For a retrieval without its time
 import hashlib  # For the expected digests
 import importlib.metadata  # For faking a missing package
 import json  # For reading and tampering with record files
@@ -363,6 +364,44 @@ def test_recorder_basics() -> None:
         recorder.since(-1)
 
 
+def test_recorder_mark_outlives_clear() -> None:
+    """This function checks that a mark taken before clear gives every retrieval recorded after it."""
+    recorder = provenance.Recorder()
+    old, first, second = (_make(content=bytes([n])) for n in range(3))
+    recorder.record(old)
+    mark = recorder.mark()
+    recorder.clear()
+    recorder.record(first)
+    recorder.record(second)
+    assert recorder.since(mark) == (first, second)
+    later = recorder.mark()
+    recorder.record(old)
+    assert recorder.since(later) == (old,)
+    recorder.clear()
+    assert recorder.since(later) == ()
+    assert recorder.since(recorder.mark()) == ()
+
+
+def test_recorder_mark_counts_every_clear() -> None:
+    """This function checks marks taken before and after a log that is emptied more than once."""
+    recorder = provenance.Recorder()
+    items = [_make(content=bytes([n])) for n in range(6)]
+    recorder.record(items[0])
+    early = recorder.mark()
+    recorder.record(items[1])
+    recorder.clear()
+    for item in items[2:5]:
+        recorder.record(item)
+    # More was recorded since than the mark lies behind what clear() removed.
+    assert recorder.since(early) == tuple(items[2:5])
+    recorder.clear()
+    assert recorder.mark() == 5
+    late = recorder.mark()
+    recorder.record(items[5])
+    assert recorder.since(late) == (items[5],)
+    assert recorder.since(early) == (items[5],)
+
+
 def test_recorder_from_several_threads() -> None:
     """This function checks that no retrieval is lost when threads record at once."""
     recorder = provenance.Recorder()
@@ -629,6 +668,105 @@ def test_write_record_failure_removes_temp_file(
     assert [p.name for p in tmp_path.iterdir()] == ["gdp.csv"]
 
 
+def _refuse_replace(
+    monkeypatch: pytest.MonkeyPatch, data: Path, times: int
+) -> list[float]:
+    """
+    This function makes Windows' refusal of a file in use happen on any system.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Undoes the patches after the test.
+        data (Path): Any path; its class gets the refusing ``replace``.
+        times (int): How many calls of ``replace`` fail.
+
+    Returns:
+        list[float]: The waits asked for so far, in seconds.
+    """
+    waits: list[float] = []
+    left = [times]
+    real = type(data).replace
+
+    def refuse(self: Path, target: Path) -> Path:
+        if left[0] > 0:
+            left[0] -= 1
+            raise PermissionError(13, "Access is denied", str(self), 5, str(target))
+        return real(self, target)
+
+    monkeypatch.setattr("wrapkit._files._WINDOWS", True)
+    monkeypatch.setattr("wrapkit._files.time.sleep", waits.append)
+    monkeypatch.setattr(type(data), "replace", refuse)
+    return waits
+
+
+def test_write_record_waits_for_a_record_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    This function checks that a record another program has open for a moment is still replaced.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+        monkeypatch (pytest.MonkeyPatch): Refuses the first renames.
+    """
+    data = _data_file(tmp_path)
+    provenance.write_record(data, [_make()])
+    waits = _refuse_replace(monkeypatch, data, 3)
+    provenance.write_record(data, [_make(content=b"new")])
+    assert len(waits) == 3
+    assert provenance.read_record(data).retrievals == (_make(content=b"new"),)
+
+
+def test_write_record_raises_when_the_record_stays_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    This function checks that a record that stays open is an error within a second, and stays as it was.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+        monkeypatch (pytest.MonkeyPatch): Refuses every rename.
+    """
+    data = _data_file(tmp_path)
+    provenance.write_record(data, [_make()])
+    waits = _refuse_replace(monkeypatch, data, 1_000)
+    with pytest.raises(PermissionError, match="Cannot replace the file") as caught:
+        provenance.write_record(data, [_make(content=b"new")])
+    assert caught.value.filename == str(provenance.record_path(data))
+    assert 0 < sum(waits) <= 1.0
+    assert provenance.read_record(data).retrievals == (_make(),)
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_write_record_in_a_folder_that_refuses_new_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    This function checks that a folder without the right to write is an error at once, not a hang.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+        monkeypatch (pytest.MonkeyPatch): Refuses every new file.
+    """
+    data = _data_file(tmp_path)
+    provenance.write_record(data, [_make()])
+    tried: list[str] = []
+
+    def refuse(path: object, *_args: object, **_kwargs: object) -> int:
+        tried.append(str(path))
+        if len(tried) > 100:
+            pytest.fail("still trying other names")
+        raise PermissionError(13, "Access is denied", str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr("wrapkit._files.open", refuse, raising=False)
+        with pytest.raises(PermissionError, match="Cannot create a file") as caught:
+            provenance.write_record(data, [_make(content=b"new")])
+    assert caught.value.filename == str(tmp_path)
+    assert len(tried) == 1
+    assert provenance.read_record(data).retrievals == (_make(),)
+    assert len(list(tmp_path.iterdir())) == 2
+
+
 def test_write_record_needs_the_data_file(tmp_path: Path) -> None:
     """
     This function checks that a missing data file (or a folder) is refused.
@@ -748,6 +886,66 @@ def test_read_record_missing_file(tmp_path: Path) -> None:
     """
     with pytest.raises(FileNotFoundError):
         provenance.read_record(tmp_path / "none.csv")
+
+
+def test_write_record_warns_about_unknown_times(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    This function checks the warning for requests whose time a Parquet file did not keep.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+        caplog (pytest.LogCaptureFixture): Catches the warning.
+    """
+    data = _data_file(tmp_path)
+    provenance.write_record(data, [_make()])
+    assert caplog.records == []
+    unknown = dataclasses.replace(_make(content=b"old"), retrieved_at="")
+    provenance.write_record(data, [_make(), unknown])
+    (record,) = caplog.records
+    assert record.name == "wrapkit.provenance"
+    message = record.getMessage()
+    assert message.startswith("The provenance record of gdp.csv does not say when 1 of")
+    assert "Parquet" in message
+    assert "read_record(" in message
+
+
+def test_read_record_with_an_unknown_time(tmp_path: Path) -> None:
+    """
+    This function checks a retrieval read from a Parquet file, which does not hold its time.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+    """
+    item = dataclasses.replace(_make(), retrieved_at="")
+    data = _data_file(tmp_path)
+    provenance.write_record(data, [item])
+    assert provenance.read_record(data).retrievals == (item,)
+    with pytest.raises(ValueError, match="retrieved_at"):
+        _make(retrieved_at="")
+
+
+def test_record_matches_the_file_it_was_written_for(tmp_path: Path) -> None:
+    """
+    This function checks that a record counts only while it describes the data file as it is.
+
+    Args:
+        tmp_path (Path): A scratch folder.
+    """
+    data = _data_file(tmp_path)
+    assert not provenance.record_matches(data)  # no record
+    record = provenance.write_record(data, [_make()])
+    assert provenance.record_matches(data)
+    data.write_bytes(data.read_bytes() + b"2024-02-01,3\n")
+    assert not provenance.record_matches(data)  # another version of the file
+    provenance.write_record(data, [])
+    assert provenance.record_matches(data)
+    record.write_text("{not json", encoding="utf-8")
+    assert not provenance.record_matches(data)
+    provenance.write_record(data, [])
+    data.unlink()
+    assert not provenance.record_matches(data)
 
 
 def test_session_recorder_is_one_process_wide_log() -> None:

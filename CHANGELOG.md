@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `provenance.record_matches(path)` tells whether a data file has a provenance
+  record that describes it as it is now. A wrapper that calls it must require
+  this release.
 - `http.RedirectGate.hooks_for` returns the `hooks` argument that paces the
   redirects of one request, and `snapshot.Snapshot.recorded_in_this_run` tells
   whether this Python process recorded an entry. wrapkit's own clients use them.
@@ -15,6 +18,59 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `write_frame` without `record` left an old provenance record beside the new
+  file without a word. It now logs a warning. To replace the record, write the
+  file with `record=` or call `write_record` after it; or delete the record.
+- `write_frame` and `write_record` failed at once when another program had the
+  file open. They now try for up to a second, then raise a `PermissionError`
+  that says so, and the file that could not be replaced stays as it was. If only
+  the record is open, `write_frame(record=...)` has already written the new data
+  file.
+- On Windows, both could hang in a folder that refuses new files. They now raise
+  a clear `PermissionError` at once.
+- On Windows, a file from `write_frame` could be opened only by its owner and
+  administrators, also when it replaced a file that others could open. New and
+  rewritten files now have the access rights of their folder. Files written
+  before get them when they are written again. Rights given by hand to a single
+  file are not kept: give them to the folder.
+- On Linux and macOS, a file that `write_frame` writes again keeps its mode, and
+  a provenance record can be read by those who can read its data file. Records
+  were readable by their owner only.
+- `formula_guard` and its warning missed formulas after spaces, a byte order
+  mark or a line break, with full-width signs, and in some columns and headers.
+  They now find them, and no longer mark numbers such as `-1,234.5` or `-3%`.
+  Write files meant for a spreadsheet again. A formula after a semicolon is
+  still not found, which matters where Excel splits CSV files at semicolons:
+  write an `.xlsx` file there.
+- Excel files with repeated column names, or with dates before 1900 or in
+  several time zones, failed or held wrong cells. Early dates and times of
+  several zones are now text. Write these files again.
+- Parquet files of the same data differed between runs, because they held the
+  time and the source of each request. They no longer do, and change once. The
+  provenance record beside the file has both. **A frame read back from such a
+  Parquet file has no access dates**, so a record made from it with
+  `record=True` lacks them, and a warning says so. Pass
+  `record=read_record("data.parquet").retrievals` instead. wrapkit 0.11.9 and
+  older cannot read requests without a time.
+- `.zip` and `.tar.gz` files held the time of writing. They no longer do, and
+  change once.
+- `data.json.gz` held CSV. It now holds JSON, as do the other compressed `.json`
+  names. Rename older files to `.csv.gz` or write them again. A compressed Excel
+  or Parquet name, such as `data.xlsx.gz` or `data.parquet.gz`, is now an error;
+  `fmt="parquet"` still allows the latter.
+- Files named `.TAR.BZ2` or `.TAR.XZ` in capitals were not compressed. They now
+  are.
+- After `Recorder.clear()`, an earlier `mark()` lost later requests. It now
+  holds.
+- `frame_digest` skipped most of an array of more than 1,000 values in a cell,
+  so different data could have the same digest. Digests of such data change; all
+  others stay. Its documentation now says how to read a CSV back so that the
+  digest is the same.
+- On pandas 2, durations not held in nanoseconds were wrong in JSON by a factor
+  of 1,000 or more, and on every version durations of 292 years or more could be
+  wrong. Both are now right. Write these files again.
+- On pandas 2, dates before the year 1000 were written to CSV as `1-01-01`. They
+  now have four digits. Write these files again.
 - Two GET requests with different bodies, or one that follows redirects and one
   with `allow_redirects=False`, no longer share a cached or recorded answer.
   Their cached answers are fetched once more. A plain GET can still get such an
