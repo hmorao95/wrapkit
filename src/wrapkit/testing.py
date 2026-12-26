@@ -54,6 +54,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import asyncio  # For the async sleep the fake clock replaces
 import dataclasses  # For the ReceivedRequest dataclass
 import http as _http_status  # For the standard reason phrase of a status code
+import io  # For the open stream of a FakeResponse
 import json as _json  # For the JSON body of a FakeResponse
 import logging  # For resetting a CLI's logger and closing its handlers
 import math  # For rounding the fake clock's start up to a whole second
@@ -69,6 +70,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, override  # For type hints and 
 
 import pytest  # For the fixtures this plugin provides
 import requests  # For the Response and Session the fakes subclass
+import urllib3  # For the open stream of a FakeResponse (a dependency of requests)
 from requests.adapters import Retry  # For finding urllib3's retry module
 from requests.structures import CaseInsensitiveDict  # For case-insensitive headers
 
@@ -134,16 +136,18 @@ def reset_throttles() -> None:
 
 @pytest.fixture
 def wrapkit_fresh_throttles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
     """
     This function gives the test a fresh throttle history and a temporary daily ledger.
 
-    Clears the shared throttle state before and after the test, and keeps the
-    daily-quota ledgers of throttles built without a ``ledger_dir`` under
-    ``tmp_path / "rate_limits"`` instead of ``~/.cache/wrapkit``. A throttle
-    given its own ``ledger_dir`` keeps it. Turn it on for every test in
-    ``conftest.py``::
+    Clears the shared throttle state for the test and puts it back afterwards,
+    and keeps the daily-quota ledgers of throttles built without a
+    ``ledger_dir`` under ``tmp_path / "rate_limits"`` instead of
+    ``~/.cache/wrapkit``. A throttle given its own ``ledger_dir`` keeps it.
+    Tests marked ``live`` are left alone: their requests count towards the
+    provider's limit, so each waits for the ones before it and is written to
+    the real ledger. Turn it on for every test in ``conftest.py``::
 
         pytest_plugins = ["wrapkit.testing"]
 
@@ -152,12 +156,16 @@ def wrapkit_fresh_throttles(
         def _fresh(wrapkit_fresh_throttles: None) -> None: ...
 
     Args:
+        request (pytest.FixtureRequest): Tells whether the test is ``live``.
         tmp_path (Path): The test's temporary directory.
         monkeypatch (pytest.MonkeyPatch): Redirects the ledger path.
 
     Yields:
         None: Control to the test.
     """
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
     default_path = http._ledger_path  # ruff: ignore[private-member-access] - wrapkit.testing owns these internals
     ledgers = tmp_path / "rate_limits"
 
@@ -165,9 +173,9 @@ def wrapkit_fresh_throttles(
         return default_path(key, ledger_dir or ledgers)
 
     monkeypatch.setattr(http, "_ledger_path", ledger_path)
-    reset_throttles()
+    # A new record for the test, so that the one of the live tests is kept.
+    monkeypatch.setattr(http, "_SHARED", {})
     yield
-    reset_throttles()
 
 
 class _FakeClock:
@@ -593,7 +601,9 @@ class FakeResponse(requests.Response):
     as it would on a live answer: ``.json()`` raises a ``ValueError`` (a
     ``requests.JSONDecodeError``) when the body is not JSON, ``.ok``,
     ``.text``, ``.content``, ``.encoding``, case-insensitive ``.headers`` and
-    ``raise_for_status()``. For example::
+    ``raise_for_status()``, and reading it in pieces (``iter_content``,
+    ``iter_lines``) or in a ``with`` block. Only ``encoding`` has a default of
+    its own, UTF-8. For example::
 
         FakeResponse(json={"data": []})
         FakeResponse(429, headers={"Retry-After": "5"})
@@ -620,17 +630,18 @@ class FakeResponse(requests.Response):
             json (object): A body to serialise as JSON (``None`` gives ``null``).
                 Sets ``Content-Type: application/json`` unless ``headers``
                 gives one.
-            text (str | None): A text body, encoded with ``encoding`` (UTF-8
-                when ``None``).
+            text (str | None): A text body, encoded with the encoding that
+                ``.text`` reads it with (UTF-8 when it has to guess).
             content (bytes | None): A raw body, such as a file download.
             headers (Mapping[str, str] | None): Response headers.
             reason (str | None): The reason phrase; the standard one for the
                 status when ``None`` (empty for an unknown status).
             url (str): The URL the answer came from, shown by
                 ``raise_for_status``.
-            encoding (str | None): What ``.text`` decodes with; ``None`` lets
-                ``requests`` guess, as it does for a live answer without a
-                charset.
+            encoding (str | None): What ``.text`` decodes with, whatever
+                ``headers`` says. ``None`` takes it from the ``Content-Type``,
+                as for a live answer: its charset, ISO-8859-1 for a text
+                without one, and a guess from the body without that header.
 
         Raises:
             ValueError: If more than one of ``json``, ``text`` and ``content``
@@ -644,7 +655,6 @@ class FakeResponse(requests.Response):
         self.status_code = status_code
         self.headers = CaseInsensitiveDict(headers or {})
         self.url = url
-        self.encoding = encoding
         if reason is None:
             try:
                 reason = _http_status.HTTPStatus(status_code).phrase
@@ -652,13 +662,23 @@ class FakeResponse(requests.Response):
                 reason = ""
         self.reason = reason
         if json is not _UNSET:
-            body = _json.dumps(json).encode("utf-8")
             self.headers.setdefault("Content-Type", "application/json")
+        self.encoding = encoding or requests.utils.get_encoding_from_headers(
+            self.headers
+        )
+        if json is not _UNSET:
+            body = _json.dumps(json).encode("utf-8")
         elif text is not None:
-            body = text.encode(encoding or "utf-8")
+            body = text.encode(self.encoding or "utf-8")
         else:
             body = content or b""
+        # The body as a response that has been read keeps it, and once more as
+        # the open stream that a live answer has.
         self._content = body
+        self._content_consumed = True
+        self.raw = urllib3.HTTPResponse(
+            io.BytesIO(body), status=status_code, preload_content=False
+        )
 
 
 class FakeSession(requests.Session):

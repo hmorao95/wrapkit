@@ -3,6 +3,7 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the async retry and throttle test
+import contextlib  # For closing a scripted server
 import email.utils  # For an HTTP-date Retry-After header
 import io  # For the empty body of a urllib3 response
 import json  # For reading the daily ledger file
@@ -176,8 +177,10 @@ def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
 
     The conftest imports names before ``pytest_plugins`` loads the module
     (no rewrite warning, even with warnings as errors) and builds the CLI
-    logger fixture; a ``live`` test keeps the real clock, sleeps and jitter.
+    logger fixture; a ``live`` test keeps the real clock, sleeps and jitter,
+    and the request history of the live tests before it.
     """
+    reset_throttles()
     pytester.makeini(
         "[pytest]\nfilterwarnings =\n    error\n"
         "markers =\n    live: hits the real API\n"
@@ -208,6 +211,28 @@ def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
             assert wrapkit_sleeps == []
 
 
+        LIMIT = http.RateLimit(requests_per_second=100)
+
+
+        @pytest.mark.live
+        def test_live_request(wrapkit_fresh_throttles, tmp_path):
+            http.Throttle(limit=LIMIT, key="live.example").wait()
+            ledger = http._ledger_path("live.example", None)
+            assert ledger is not None and tmp_path not in ledger.parents
+
+
+        def test_offline_between(wrapkit_fresh_throttles, tmp_path):
+            assert http._SHARED == {}
+            http.Throttle(limit=LIMIT, key="offline.example").wait()
+            ledger = http._ledger_path("offline.example", None)
+            assert ledger is not None and tmp_path in ledger.parents
+
+
+        @pytest.mark.live
+        def test_next_live_request_counts_the_first(wrapkit_fresh_throttles):
+            assert list(http._SHARED) == ["live.example"]
+
+
         def test_offline(wrapkit_sleeps):
             assert http.time is not time
             assert http._jitter() == 1.0
@@ -226,7 +251,8 @@ def test_plugin_in_a_wrapper_suite(pytester: pytest.Pytester) -> None:
         """
     )
     result = pytester.runpytest_inprocess("-p", "no:cov", "-p", "no:cacheprovider")
-    result.assert_outcomes(passed=4)
+    reset_throttles()
+    result.assert_outcomes(passed=7)
 
 
 # --------------------------------------------------------------------------- #
@@ -316,6 +342,60 @@ def test_fake_response_content_reason_and_encoding() -> None:
     assert latin.content == b"\xe9"
     assert latin.text == "é"
     assert FakeResponse(text="é", encoding=None).content == "é".encode()
+
+
+@pytest.mark.parametrize(
+    ("content_type", "text"),
+    [
+        ("text/csv", "é"),  # ISO-8859-1, which HTTP gives a text without a charset
+        ("text/csv; charset=utf-8", "Łódź"),
+        ("text/html; charset=windows-1250", "Łódź"),
+        ("application/json", "Łódź"),
+    ],
+)
+def test_fake_response_text_comes_back_as_given(content_type: str, text: str) -> None:
+    """This function checks that a text body is encoded with the encoding that ``.text`` then reads it with."""
+    headers = {"content-type": content_type}
+    assert FakeResponse(text=text, headers=headers, encoding=None).text == text
+
+
+@pytest.mark.parametrize(
+    ("content_type", "expected"),
+    [
+        ("text/csv", "ISO-8859-1"),
+        ("text/csv; charset=windows-1250", "windows-1250"),
+        ("application/json", "utf-8"),
+        (None, None),
+    ],
+)
+def test_fake_response_reads_the_encoding_of_the_headers(
+    content_type: str | None, expected: str | None
+) -> None:
+    """This function checks that ``encoding=None`` reads the text as a live answer with the same headers is read."""
+    body = "Região".encode()
+    headers = {"Content-Type": content_type} if content_type else {}
+    with contextlib.closing(ScriptedServer()) as server:
+        server.reply(200, body, headers)
+        live = requests.get(server.url, timeout=5)
+    fake = FakeResponse(content=body, headers=headers, encoding=None)
+    assert fake.encoding == expected
+    if content_type:  # the test server names a type of its own
+        assert (fake.encoding, fake.text) == (live.encoding, live.text)
+    assert FakeResponse(content=body, headers=headers).text == "Região"
+
+
+def test_fake_response_streams_and_closes() -> None:
+    """This function checks that a fake is read in pieces and closed as a live answer is, more than once."""
+    resp = FakeResponse(text="a\nbé", headers={"Content-Type": "text/csv"})
+    for _ in range(2):  # a FakeSession may hand one response out again
+        with resp:
+            assert b"".join(resp.iter_content(2)) == "a\nbé".encode()
+            assert list(resp.iter_lines()) == [b"a", "bé".encode()]
+            assert list(resp.iter_lines(decode_unicode=True)) == ["a", "bé"]
+            assert resp.text == "a\nbé"
+    assert resp.raw.read(decode_content=True) == "a\nbé".encode()
+    with FakeSession(FakeResponse(404)).get("https://x.test", stream=True) as unread:
+        assert not unread.ok
 
 
 def test_fake_response_rejects_two_bodies() -> None:

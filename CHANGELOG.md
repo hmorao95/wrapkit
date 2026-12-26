@@ -21,6 +21,66 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A misspelt option stops the program before the command runs. `tool update-csv
+  out.csv --towns=Oeiras` used to fetch and store the unfiltered data, and only
+  then reported `--towns` with exit code 2. The exit code is the same; the file
+  is no longer touched. This covers commands whose return annotation is plain
+  data (`str`, `dict[str, Any]`, `None`); Fire handles any other command as
+  before. **A file updated by such a call holds rows that were not asked for:**
+  delete it, then fetch it again. If it is kept with `revisions="keep"`, rename
+  it instead, because its past values cannot be fetched again.
+- `tidy_frame` writes a whole number in a dimension as `110`, also when the
+  column has a missing value or decimals (`1.0` next to `2.5` is now `1`).
+  Before, one gap turned the column into `110.0`, and the next update stored
+  those rows twice. **If a dimension of a stored tidy file holds values such as
+  `110.0` that were fetched as numbers,** the next update raises `ValueError`
+  and says how to repair the file, instead of adding those rows a second time as
+  `110`.
+- `period_start`, `period_end` and `tidy_frame` raise `ValueError` for a date in
+  digits that does not start with its four-digit year. `01/11/2026` was read as
+  11 January but `13/11/2026` as 13 November, and `26-11-01` as 26 November
+  2001. Write `2026-11-01`, or read a column with `pandas.to_datetime(column,
+  format="%d/%m/%Y")` first. **Tidy files made from such dates may hold swapped
+  days and months:** delete the file, then fetch it again; an update alone
+  leaves the wrong rows beside the right ones. Rename a file kept with
+  `revisions="keep"` instead, and start a new one.
+- `tidy_frame` reads period labels as `period_start` does. `201112` became 20
+  November 2012, `2024-M06` six seconds past midnight on 1 January, and the
+  number `2024` a moment in 1970. **Delete files with such dates, then fetch
+  them again;** an update alone leaves the wrong rows in the file. Rename a file
+  kept with `revisions="keep"` instead, and start a new one.
+- `period_start` and `period_end` read `2Q2024` and `24Q2` as a whole quarter;
+  an end bound used to stop at its first day. Labels that do not give their year
+  and period for certain (`2024-T2`, `M06 2024`, `Jun-24`, `06/24`, `Jun`) raise
+  `ValueError` instead of giving a wrong date. The message shows how to write a
+  period.
+- `tidy_frame` keeps dates before 1678 and after 2261, as `datetime64[us]`,
+  instead of raising `OutOfBoundsDatetime`.
+- With pandas 2, `tidy_frame` reads numbers given as text exactly; the last
+  digit could be off. **The first update of a stored file may therefore report
+  such values as revised, once,** although the source did not change them. With
+  `revisions="keep"` they stay in the file as past values.
+- `snake` spells umlauts in capitals as one word: `GRÖSSE` gives `groesse`, not
+  `groe_sse`. **A column of that kind gets a new name:** rename it in stored
+  files, or `update_frame` raises `SchemaChangeError`.
+- `as_text` returns a decimal number as typed, so `--start 2024.10` is October,
+  not January.
+- `literal_keeping_codes` keeps codes such as `16E0603` as text (they became
+  `inf`), and no longer puts quotes into plain text or joins `[01 02]` into one
+  code.
+- `bind_bool_flags` accepts `--no-cache False`; it used to switch the flag on.
+- `set_parse_fns` also applies to `*args` and class methods.
+- `run` masks keys in usage errors and in everything else a command writes to
+  stderr.
+- `run` explains what to do when the output cannot hold a letter, as in a file
+  or a pipe on Windows: the message names the letter, the encoding and the
+  setting `PYTHONUTF8=1`. The exit code is still 1, and the output is not
+  altered.
+- `wrapkit_fresh_throttles` leaves tests marked `live` alone, so they keep to
+  the provider's limit.
+- `FakeResponse` can be streamed and closed. With `encoding=None` it takes its
+  encoding from the headers, as a live answer does, and encodes a `text` body
+  with it.
 - An update no longer revises or duplicates rows whose values the CSV only
   spells differently: numbers of 10^16 and more, `float32` values, and datetime
   columns not named in `date_cols`. With `revisions="replace"`, rows stored
