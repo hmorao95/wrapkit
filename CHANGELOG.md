@@ -18,6 +18,58 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Observations of one series whose period label was not recognised (`2024-T1`,
+  `2024-01-01T01:00:00`) all got a blank date, so `sdmx.to_wide` and any update
+  by key and date kept only one of them. `sdmx.with_dates` and
+  `sdmx.typed_frame` now date SDMX's trimesters, days of the year, times and
+  ranges. A time with a zone is dated in UTC, so it can fall on the day before.
+  Such labels are still refused as the start or end of a query, since "T2" often
+  means the second quarter. Delete a stored file with blank dates and fetch it
+  again.
+- Period labels that are still unknown leave the date blank, and the log of
+  `wrapkit.sdmx` now names them. `sdmx.to_tidy` and `sdmx.to_wide` raise a
+  `ValueError` when a series has several, instead of returning rows that cannot
+  be told apart. An update of a long file by key and date still keeps only one
+  of them per series.
+- Two periods of one series that start on the same day (`2024-Q1` and `2024-T1`)
+  now raise a `ValueError` when one of them is a trimester, a day of the year, a
+  time or a range, since a table by date would lose one.
+- With pandas 2, `sdmx.typed_frame` and `sdmx.with_dates` misread the last digit
+  of about one long decimal in eight. They now read decimals exactly; the first
+  update may report such stored values as revised once.
+- One period outside the years 1678 to 2261 failed a whole SDMX-CSV answer. The
+  dates of such an answer now have microsecond resolution.
+- When several attribute rows described the same series, only the last one was
+  used. They are now joined.
+- An SDMX-CSV answer without labels whose component ids are not in capitals lost
+  every second column, and its series were merged. It is now read whole. Delete
+  a file stored from such an answer and fetch it again.
+- The measure dimension was left out of the key, and dimensions were sorted by
+  their stated positions. Dimensions now follow the order of the message, as
+  SDMX defines.
+- `Availability` used one region of a constraint in SDMX-JSON, counted excluded
+  codes as available and read `2024-M06` as 1 January. It now joins the included
+  regions, leaves out excluded codes and reads period labels.
+- `parse_structure_xml` and `parse_structure_json` returned the first version
+  sent, whatever version was asked for. They now return that version or raise.
+- A deletion of a whole series was dropped, and its text could fill an attribute
+  of live rows. `sdmx.deleted` now returns it. A deletion that fills an
+  attribute is about that attribute only.
+- `end="9999"` with a start raised an error about the year 10000. It is now
+  accepted.
+- A web page or an answer that ends inside a quoted cell raised a pandas error,
+  and an SDMX error message sent with status 200 gave an empty list. All raise
+  the wrapper's own error with the service's text, which `statsuite.error_text`
+  now reads too.
+- A dimension called `UNIT`, `VALUE`, `DATE` or `KEY` raised. Its column now has
+  an underscore after the name (`unit_`). A component called `ACTION` whose
+  codes cannot be told from the marks of deleted observations raises a clear
+  error instead of deleting rows.
+- `FlowRef.text` with a version and no agency named another dataflow;
+  `unit_label` gave `USD x 10^6.0` for a multiplier read back as `6.0`;
+  `build_key` turned missing values and `5.0` into wrong keys; a code list set
+  on the concept was reported as free text; text observations disappeared
+  without a word. All five are fixed.
 - `write_frame` without `record` left an old provenance record beside the new
   file without a word. It now logs a warning. To replace the record, write the
   file with `record=` or call `write_record` after it; or delete the record.

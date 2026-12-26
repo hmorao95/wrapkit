@@ -308,6 +308,25 @@ def test_error_text_json() -> None:
     assert statsuite.error_text("{not json") == "{not json"
 
 
+def test_error_text_of_an_sdmx_error_message() -> None:
+    """This function checks that a standard SDMX error message gives its text, in XML and in JSON."""
+    xml = (
+        '<mes:Error xmlns:mes="http://www.sdmx.org/resources/sdmxml/schemas/v2_1/message"'
+        ' xmlns:com="http://www.sdmx.org/resources/sdmxml/schemas/v2_1/common">'
+        '<mes:ErrorMessage code="100"><com:Text>No results found</com:Text></mes:ErrorMessage></mes:Error>'
+    )
+    assert statsuite.error_text(xml) == "No results found (code 100)"
+    french = '<com:Text xml:lang="fr">Rien</com:Text><com:Text xml:lang="en">'
+    both = xml.replace("<com:Text>", french)
+    assert statsuite.error_text(both) == "No results found (code 100)"
+    body = '{"errors": [{"code": 500, "title": "Internal server error"}]}'
+    assert statsuite.error_text(body) == "Internal server error (code 500)"
+    with pytest.raises(
+        sdmx.SDMXError, match=r"with HTTP 404: No results found \(code 100\)\.$"
+    ):
+        statsuite.answer_text(404, xml, what="data/x")
+
+
 def test_error_text_html() -> None:
     """This function checks that an HTML page gives its title, or says it was one."""
     page = "<html><head><title>404 - File &amp; dir</title></head><body>x</body>"
