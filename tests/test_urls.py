@@ -7,6 +7,7 @@ from urllib3.util import parse_url  # For the host requests connects to
 
 from wrapkit._urls import (  # ruff: ignore[import-private-name] - tests the private module itself
     leaves_origin,  # For the origin rule
+    next_page_link,  # For the link of a next page
     same_origin_link,  # For the next-link rule
     without_user_info,  # For cleaning recorded URLs
 )
@@ -90,6 +91,27 @@ def test_same_origin_link_keeps_the_requests_own_user_info() -> None:
         "https://api.example.org/n?a=x@y"
     )
     assert same_origin_link("https://other:pass@api.example.org/n", ref) is None
+
+
+def test_next_page_link() -> None:
+    """This function checks that a relative link is resolved against the context, else the request, and kept on its origin."""
+    url = "https://api.example.org/v1/things?$top=2"
+
+    def link(sent: str, requested: str | None, context: str | None = None) -> str:
+        """This function returns the next link, with errors as ``LookupError``."""
+        return next_page_link(
+            sent, requested, context=context, source="S", error=LookupError
+        )
+
+    assert link("things?p=2", url) == "https://api.example.org/v1/things?p=2"
+    assert link("b?p=2", url, "/v2/$metadata") == "https://api.example.org/v2/b?p=2"
+    assert link("https://x.example/b", None) == "https://x.example/b"
+    with pytest.raises(LookupError, match=r"S sent .* another host \(x.example\)"):
+        link("https://x.example/b", url)
+    for broken in ("http://[x/", "//api.example.org:99999/b", "https://a:b/"):
+        for requested in (url, None):
+            with pytest.raises(LookupError, match=r"S sent .* that is not a URL"):
+                link(broken, requested)
 
 
 @pytest.mark.parametrize(

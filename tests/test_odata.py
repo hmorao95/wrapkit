@@ -5,7 +5,9 @@ from __future__ import annotations  # For postponed evaluation of annotations
 import datetime as dt  # For the date and time values written as literals
 import decimal  # For the decimal values written as literals
 import json  # For a page given as JSON text and bytes
+import random  # For pages with gaps in any place
 import uuid  # For the GUID written as a literal
+import warnings  # For checking that no pandas behaviour due for removal is used
 from typing import Any, cast  # For type hints and for passing a value of the wrong type
 
 import numpy as np  # For the NumPy scalars written as literals
@@ -433,6 +435,28 @@ def test_parse_page_keeps_the_next_link_on_the_requested_host() -> None:
     assert page.next_url == "https://elsewhere.test/x"
 
 
+@pytest.mark.parametrize("url", ["https://example.test/svc/Things", None])
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"@odata.nextLink": "http://example.test:99999/x"},
+        {"@odata.nextLink": "https://example.test:abc/x"},
+        {"@odata.nextLink": "http://[x/"},
+        {"@odata.nextLink": "Things", "@odata.context": "http://[x/$metadata"},
+    ],
+)
+def test_parse_page_refuses_a_next_link_that_is_no_url(
+    page: dict[str, Any], url: str | None
+) -> None:
+    """This function checks that a next link with a bad port or a broken host is the caller's error."""
+    with pytest.raises(
+        _ServiceError, match="HMRC sent a next-page link that is not a URL"
+    ):
+        odata.parse_page(
+            {"value": [], **page}, url=url, source="HMRC", error=_ServiceError
+        )
+
+
 def test_parse_page_v4_text_and_bytes() -> None:
     """This function checks that JSON text and bytes are decoded first."""
     text = json.dumps(_V4_PAGE)
@@ -740,6 +764,66 @@ def test_to_frame_verbose_dates() -> None:
     assert pd.api.types.is_datetime64_any_dtype(frame["When"])
     assert frame["Mixed"].tolist()[:2] == ["/Date(0)/", "later"]
     assert frame["Iso"].tolist()[:2] == ["2024-06-01", "2024-06-02"]
+
+
+def test_to_frame_reads_verbose_dates_nanoseconds_cannot_hold() -> None:
+    """This function checks .NET's empty and last dates, which pandas 2 refuses in a column of nanoseconds."""
+    millis = (1717200000000, -62135596800000, 253402214400000)
+    rows = [{"When": f"/Date({ms})/"} for ms in millis]
+    when = odata.to_frame([*rows, {"When": None}])["When"]
+    assert pd.api.types.is_datetime64_any_dtype(when)
+    assert [d.isoformat() for d in when.dropna()] == [
+        "2024-06-01T00:00:00",
+        "0001-01-01T00:00:00",
+        "9999-12-31T00:00:00",
+    ]
+    assert when.isna().tolist() == [False, False, False, True]
+
+
+@pytest.mark.parametrize("millis", [-40000000000, -62135596800000])
+def test_to_frame_reads_verbose_dates_beside_gaps_every_time(millis: int) -> None:
+    """This function checks many short pages: pandas 2 fails on some float columns with gaps, at random."""
+    draw = random.Random(0)  # ruff: ignore[suspicious-non-cryptographic-random-usage] - pages for a test
+    for _ in range(100):
+        sent = draw.choices([None, 1717200000123, millis], k=draw.randint(20, 40))
+        rows = [{"When": None if ms is None else f"/Date({ms})/"} for ms in sent]
+        when = odata.to_frame(rows)["When"]
+        assert when.isna().tolist() == [ms is None for ms in sent]
+        read = when.dropna().dt.as_unit("ms").astype("int64").tolist()
+        assert read == [ms for ms in sent if ms is not None]
+
+
+def test_to_frame_finds_text_columns_without_a_deprecated_rule() -> None:
+    """This function checks that /Date(ms)/ columns are found without pandas counting text as objects."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        frame = odata.to_frame([{"When": "/Date(0)/", "Name": "a", "N": 1, "L": [1]}])
+    assert pd.api.types.is_datetime64_any_dtype(frame["When"])
+    assert frame[["Name", "N", "L"]].to_dict("records") == [
+        {"Name": "a", "N": 1, "L": [1]}
+    ]
+
+
+def test_to_frame_keeps_long_whole_numbers() -> None:
+    """This function checks that a number above 2**53 is exact next to a null, and small ones keep their dtype."""
+    meter, huge = 571313174000000017, 2**63
+    rows: list[dict[str, Any]] = [
+        {"Meter": meter, "Huge": huge, "Small": 5, "Price": 1e17, "Flag": True},
+        {"Meter": None, "Huge": None, "Small": None, "Price": None, "Flag": None},
+        {"Meter": -meter, "Huge": -huge, "Small": 7, "Price": 2.5, "Flag": False},
+        {},
+    ]
+    frame = odata.to_frame(rows)
+    assert frame["Meter"].dtype == "Int64"
+    assert frame["Meter"].dropna().tolist() == [meter, -meter]
+    assert frame["Huge"].dropna().tolist() == [huge, -huge]
+    assert frame["Small"].dtype == "float64"
+    assert frame["Price"].dtype == "float64"
+    assert frame["Flag"].tolist()[:3] == [True, None, False]
+    assert frame.isna().all(axis=1).tolist() == [False, True, False, True]
+    whole = odata.to_frame([{"Meter": meter}, {"Meter": 1}])["Meter"]
+    assert whole.dtype == "int64"
+    assert whole.tolist() == [meter, 1]
 
 
 def test_to_frame_all_null_column() -> None:

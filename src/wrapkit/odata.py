@@ -47,14 +47,11 @@ import re  # For the property-path and verbose-date patterns
 import uuid  # For GUID literals
 from collections.abc import Iterable, Mapping  # For spotting lists and JSON objects
 from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and the Page tuple
-from urllib.parse import (
-    urljoin,  # For resolving the next-page link
-    urlsplit,  # For naming the host of a refused link
-)
 
 import pandas as pd  # For the entity frames and verbose dates
 
-from wrapkit._urls import same_origin_link  # For checking the next link's host
+from wrapkit._columns import keep_long_numbers  # For whole numbers floats round
+from wrapkit._urls import next_page_link  # For checking the next link's host
 
 if TYPE_CHECKING:
     from collections.abc import Sequence  # For type hints of option lists
@@ -809,7 +806,8 @@ def parse_page(
 
     Raises:
         error: If the answer is an OData error, is not JSON, is not a
-            collection of objects, or links its next page on another host.
+            collection of objects, or links its next page on another host or
+            with an address that cannot be read.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     data = _decode(payload, source, error)
     if (message := error_message(data)) is not None:
@@ -843,16 +841,13 @@ def parse_page(
         raise error(msg)
     next_url = None
     if isinstance(link, str) and link:
-        base = urljoin(url or "", context) if isinstance(context, str) else url or ""
-        next_url = same_origin_link(urljoin(base, link), url)
-        if next_url is None:
-            # A wrapper sends the next request with its key: never to a host
-            # the server names.
-            msg = (
-                f"{source} sent a next-page link to another host "
-                f"({urlsplit(urljoin(base, link)).netloc}); it is not followed."
-            )
-            raise error(msg)
+        next_url = next_page_link(
+            link,
+            url,
+            context=context if isinstance(context, str) else None,
+            source=source,
+            error=error,
+        )
     return Page(rows, next_url, _total(total))
 
 
@@ -952,7 +947,7 @@ def _verbose_dates(column: pd.Series) -> pd.Series | None:
     This function converts a column of OData 2 / 3 verbose dates (``/Date(ms)/``), if it is one.
 
     Args:
-        column (pd.Series): An object column.
+        column (pd.Series): A text or object column.
 
     Returns:
         pd.Series | None: The instants as naive UTC ``datetime64``, or
@@ -963,14 +958,19 @@ def _verbose_dates(column: pd.Series) -> pd.Series | None:
         isinstance(v, str) and _VERBOSE_DATE.fullmatch(v) for v in values
     ):
         return None
-    millis = column.map(
-        lambda v: (
-            int(m[1])
-            if isinstance(v, str) and (m := _VERBOSE_DATE.fullmatch(v))
-            else None
-        )
+    # Whole numbers, with zeros in the gaps: missing values would make them
+    # floats, and pandas 2 fails on some columns of those at random.
+    found = [_VERBOSE_DATE.fullmatch(text) for text in column.fillna("")]
+    millis = pd.Series(
+        [int(m[1]) if m else 0 for m in found], index=column.index, dtype="int64"
     )
-    return pd.to_datetime(millis, unit="ms")
+    try:
+        dates = pd.to_datetime(millis, unit="ms")
+    except pd.errors.OutOfBoundsDatetime:
+        # pandas 2 reads into nanoseconds, which span 1677 to 2262, and .NET
+        # writes an empty date as year 1 and an open end as year 9999.
+        dates = millis.astype("datetime64[ms]").dt.as_unit("us")
+    return dates.mask(column.isna())
 
 
 def to_frame(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
@@ -984,7 +984,10 @@ def to_frame(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
     ``Edm.DateTimeOffset``'s offset is dropped, the instant kept). Other
     values are left as the JSON gave them: ISO dates stay text, and so do the
     ``Edm.Int64`` and ``Edm.Decimal`` strings of OData 2 and 3, because only
-    ``$metadata`` says what they are.
+    ``$metadata`` says what they are. Numbers take the type pandas gives them
+    (whole numbers with a missing value are ``float64``), except whole
+    numbers above 2**53 beside a missing value: those are ``Int64`` (Python
+    integers past 64 bits), because floats would round them.
 
     Args:
         rows (Iterable[Mapping[str, Any]]): The entities, from one page or
@@ -993,8 +996,11 @@ def to_frame(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
     Returns:
         pd.DataFrame: The rows; an empty frame without columns for no rows.
     """
-    frame = pd.DataFrame([strip_metadata(r) for r in rows])
-    for name in frame.select_dtypes(include="object").columns:
-        if (dates := _verbose_dates(frame[name])) is not None:
+    entities = [strip_metadata(r) for r in rows]
+    frame = keep_long_numbers(pd.DataFrame(entities), entities)
+    for name, dtype in frame.dtypes.items():
+        # Text columns are objects in pandas 2 and a string type in pandas 3.
+        text = isinstance(dtype, pd.StringDtype) or pd.api.types.is_object_dtype(dtype)
+        if text and (dates := _verbose_dates(frame[name])) is not None:
             frame[name] = dates
     return frame
