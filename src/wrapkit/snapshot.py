@@ -91,6 +91,7 @@ recorded again.
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import argparse  # For the list and verify command line
+import contextlib  # For keeping the first error when the cleanup fails too
 import dataclasses  # For the frozen StoredAnswer record
 import hashlib  # For the SHA-256 digest that names an object
 import json  # For the entry files
@@ -148,9 +149,10 @@ _LOGGER = logging.getLogger("wrapkit.snapshot")
 
 # What a recording writes to .gitattributes in the snapshot folder. Git reads
 # the file closest to an answer first, and "-text" overrides any "eol" rule, so
-# it holds against core.autocrlf and the rules of the repository around it. The
-# rules name what wrapkit writes, not "*": the snapshot folder may hold other
-# files, a whole project even. The first keeps this file itself unchanged.
+# it holds against core.autocrlf and the "text" and "eol" rules of the
+# repository around it. The rules name what wrapkit writes, not "*": the
+# snapshot folder may hold other files, a whole project even. The first keeps
+# this file itself unchanged.
 _GIT_ATTRIBUTES = (
     b"# These answers are checked against their SHA-256: git must not convert"
     b" their line endings.\n"
@@ -302,7 +304,10 @@ def _write_atomic(path: Path, data: bytes) -> None:
             stream.write(data)
         retry_while_in_use(temp.replace, path)
     except BaseException:
-        retry_while_in_use(temp.unlink, missing_ok=True)
+        # The error that stopped the write is the one to raise, Ctrl+C above
+        # all, even if the temp file cannot be removed.
+        with contextlib.suppress(OSError):
+            retry_while_in_use(temp.unlink, missing_ok=True)
         raise
 
 
@@ -609,9 +614,9 @@ class Snapshot:
 
         The first put also writes a ``.gitattributes`` that stops git from
         converting line endings in what is stored here. One that is already
-        there, whatever it holds, is left alone. If it cannot be written, a
-        warning on the ``wrapkit.snapshot`` logger says so and the answer is
-        stored all the same.
+        there is left alone. If it switches no conversion off, or if the file
+        cannot be written, a warning on the ``wrapkit.snapshot`` logger says
+        so and the answer is stored all the same.
 
         Args:
             namespace (str): The namespace, a safe file name (see :meth:`get`).
@@ -657,7 +662,9 @@ class Snapshot:
             content=bytes(content),
             retrieved_at=_checked_retrieved_at(retrieved_at),
             content_sha256=hashlib.sha256(content).hexdigest(),
-            request=dict(request or {}),
+            # As it reads back: JSON has lists where Python may have tuples. A
+            # request JSON cannot encode raises here, before any file exists.
+            request=json.loads(json.dumps(dict(request or {}))),
         )
         record = {
             "schema": SCHEMA,
@@ -669,8 +676,6 @@ class Snapshot:
             "retrieved_at": answer.retrieved_at,
             "request": answer.request,
         }
-        # Encode first: a request JSON cannot encode raises before any file
-        # exists.
         text = json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False)
         data = (text + "\n").encode("utf-8")
         self._write_git_rules()
@@ -771,25 +776,30 @@ class Snapshot:
         This method writes ``.gitattributes``, once per snapshot object and only where there is none.
 
         A symlink at that name counts as one, so nothing is written through
-        it. A failure is a warning: only a snapshot committed to git needs
-        the file.
+        it. A failure is a warning, and so is a file that does not mention
+        ``-text`` or ``binary``, git's two ways to switch the conversion off:
+        only a snapshot committed to git needs the rules.
         """
         if self._git_rules_done:
             return
+        self._git_rules_done = True
         path = self.directory / ".gitattributes"
+        problem = "does not switch off git's conversion of line endings"
         try:
             if not path.exists(follow_symlinks=False):
                 _write_atomic(path, _GIT_ATTRIBUTES)
         except OSError as exc:
-            _LOGGER.warning(
-                "Could not write %s (%s). The answers are recorded, but git may"
-                " damage them by converting line endings: before committing"
-                " the snapshot, add that file with the lines"
-                " '/entries/** -text' and '/objects/** -text'.",
-                path,
-                exc,
-            )
-        self._git_rules_done = True
+            problem = f"could not be written ({exc})"
+        rules = _read_regular(path) or b""
+        if b"-text" in rules or b"binary" in rules:
+            return
+        _LOGGER.warning(
+            "%s %s. The answers are recorded, but git may damage them: before"
+            " committing the snapshot, put the lines '/entries/** -text' and"
+            " '/objects/** -text' in that file.",
+            path,
+            problem,
+        )
 
     def _entry_path(self, namespace: str, key: str) -> Path:
         """

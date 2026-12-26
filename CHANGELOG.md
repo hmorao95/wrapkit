@@ -35,7 +35,8 @@ All notable changes to this project are documented here. The format follows
   worked, but every later one from the cache, and every replay from a snapshot,
   raised `httpx.DecodingError`, because the stored body was decompressed a
   second time. The rebuilt answer no longer carries `Content-Encoding` and
-  `Transfer-Encoding`, and its `Content-Length` is the size of the stored body.
+  `Transfer-Encoding`, and its `Content-Length` is the size of the stored body
+  (an empty body has none).
   Caches and snapshots already written become readable; nothing has to be
   fetched or recorded again.
 - Two requests that differ only in their own `Accept` or `Accept-Language`
@@ -48,8 +49,11 @@ All notable changes to this project are documented here. The format follows
   may lack a format:** they still replay, and an INFO line says when an answer
   comes from such a snapshot, but they hold only the last format recorded for
   each address. If a build asks for one address in two formats or languages,
-  record the snapshot again. wrapkit 0.11.8 and earlier cannot replay requests
-  with these headers from a snapshot recorded with this version.
+  record the snapshot again, into an empty folder: the old answers stay in a
+  folder that is recorded into again. Replay a snapshot with the version that
+  recorded it or a later one. wrapkit 0.11.8 and earlier do not find the answers
+  this version records for requests with these headers: they stop with
+  `SnapshotMiss`, or return the old answer if the folder still holds one.
 - On Windows, threads or programs that share a cache folder or a snapshot no
   longer lose answers to `PermissionError`. Windows refuses to replace a file
   that is open elsewhere, even for reading, and the request then failed although
@@ -65,8 +69,9 @@ All notable changes to this project are documented here. The format follows
   usually converts line endings, and so does a `* text=auto` rule; the answers
   then no longer matched their hashes, and replay stopped with "the snapshot is
   damaged". Recording now writes a `.gitattributes` into the snapshot folder
-  that switches the conversion off for the stored answers, unless there is one
-  already. Commit it with the snapshot. Digests do not change. **Snapshots
+  that switches the conversion off for the stored answers. A file already there
+  is left alone, with a warning if it does not do so. Commit it with the
+  snapshot. Digests do not change. **Snapshots
   already in git may be damaged:** run `python -m wrapkit.snapshot verify` on a
   fresh clone. The README ("Replaying a build offline") gives the commands that
   repair it, and says when an answer has to be recorded again.

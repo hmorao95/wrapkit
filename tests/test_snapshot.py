@@ -808,8 +808,10 @@ def test_request_description_is_returned_and_left_out_of_the_digest(
     plain = _put(snap)
     assert plain.request == {}
     digest = snap.digest()
-    described = _put(snap, request={"method": "GET", "accept_headers": {}})
-    assert described.request == {"method": "GET", "accept_headers": {}}
+    described = _put(
+        snap, request={"method": "GET", "params": [("a", "1")], "accept_headers": {}}
+    )
+    assert described.request["params"] == [["a", "1"]]  # lists, as get returns them
     assert snap.get("pkg", "k1") == described
     assert snap.digest() == digest
     entry = tmp_path / "entries" / "pkg" / "k1.json"
@@ -954,6 +956,27 @@ def test_put_waits_for_a_file_in_use(
     assert snap.get("pkg", "k1") == stored
     assert snap.verify() == []
     assert [f for f in _all_files(tmp_path) if f.endswith(".tmp")] == []
+
+
+def test_put_interrupted_with_the_temp_file_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a cleanup that fails does not hide the Ctrl+C that stopped the recording."""
+    snap = _record(tmp_path)
+
+    def _interrupted(*_a: object, **_k: object) -> None:
+        """This function simulates Ctrl+C during the swap."""
+        raise KeyboardInterrupt
+
+    def _in_use(*_a: object, **_k: object) -> None:
+        """This function simulates another program holding the temp file open."""
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: None)
+    monkeypatch.setattr("pathlib.Path.replace", _interrupted)
+    monkeypatch.setattr("pathlib.Path.unlink", _in_use)
+    with pytest.raises(KeyboardInterrupt):
+        _put(snap)
 
 
 def test_put_accepts_an_object_another_thread_stored(
@@ -1235,6 +1258,22 @@ def test_an_existing_gitattributes_is_left_alone(tmp_path: Path, rules: bytes) -
     (tmp_path / ".gitattributes").write_bytes(rules)
     _put(_record(tmp_path))
     assert (tmp_path / ".gitattributes").read_bytes() == rules
+
+
+@pytest.mark.parametrize(
+    ("rules", "warnings"),
+    [(b"* text=auto\n", 1), (b"", 1), (b"* -text\n", 0), (b"objects/** binary\n", 0)],
+)
+def test_a_gitattributes_that_protects_nothing_is_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, rules: bytes, warnings: int
+) -> None:
+    """This function checks that one warning says when the file already there lets git convert line endings."""
+    (tmp_path / ".gitattributes").write_bytes(rules)
+    snap = _record(tmp_path)
+    _put(snap)
+    _put(snap, key="k2")
+    assert len(caplog.records) == warnings
+    assert all("does not switch off" in text for text in caplog.messages)
 
 
 def test_a_linked_gitattributes_is_left_alone(tmp_path: Path) -> None:

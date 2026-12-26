@@ -16,6 +16,7 @@ and :meth:`DiskCache.put`; :func:`cache_key` gives the default one.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import contextlib  # For keeping the first error when the cleanup fails too
 import enum  # For the one-member DefaultCacheDir enum
 import hashlib  # For the SHA-256 digest that names a cache file
 import json  # For the key digest input and the cached answers
@@ -376,7 +377,10 @@ class DiskCache:
             # included, without following it.
             retry_while_in_use(temp.replace, file)
         except BaseException:
-            retry_while_in_use(temp.unlink, missing_ok=True)
+            # The error that stopped the write is the one to raise, Ctrl+C
+            # above all, even if the temp file cannot be removed.
+            with contextlib.suppress(OSError):
+                retry_while_in_use(temp.unlink, missing_ok=True)
             raise
 
     def _debug(self, msg: str, *args: object) -> None:

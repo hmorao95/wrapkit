@@ -175,8 +175,9 @@ Two requests to one address that ask for different formats or languages (their
 own `Accept` or `Accept-Language` headers) are stored apart. A snapshot
 recorded with wrapkit 0.11.8 or earlier still replays, but it holds only the
 last of such answers: if the build asks for one address in two formats, record
-it again. Replay a snapshot with the wrapkit version that recorded it or a
-later one.
+it again. Record into an empty folder, because recording into the old one
+leaves its answers there and an earlier wrapkit would replay them. Replay a
+snapshot with the wrapkit version that recorded it or a later one.
 
 A client also takes a `snapshot=Snapshot(directory, mode)` option, and
 `python -m wrapkit.snapshot verify snapshot` checks every stored answer
@@ -192,10 +193,12 @@ against the hashes.
 
 Recording also writes `snapshot/.gitattributes`, which stops git from
 converting line endings in the stored answers. Commit it with the snapshot: a
-converted answer no longer matches its hash, and replay stops. A snapshot
-recorded with wrapkit 0.11.8 or earlier has no such file, so git may have
-damaged it already. To repair it, write these lines to
-`snapshot/.gitattributes`:
+converted answer no longer matches its hash, and replay stops. If the folder
+already has such a file, it is left as it is, and a warning says when the lines
+below are missing from it. A snapshot recorded with wrapkit 0.11.8 or earlier
+has no such file, so git may have damaged it already, and recording into the
+same folder again does not repair what git holds. To repair it, write these
+lines to `snapshot/.gitattributes`:
 
 ```text
 /entries/** -text

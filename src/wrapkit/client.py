@@ -3894,8 +3894,9 @@ def _httpx_response(stored: Mapping[str, Any], method: str) -> httpx.Response:
         describe the bytes as sent (``Content-Encoding``,
         ``Transfer-Encoding`` and ``Content-Length``): the stored body is
         already decompressed, and ``httpx`` would decompress it again.
-        ``httpx`` sets ``Content-Length`` to the size of the stored body. An
-        answer to HEAD keeps its own, the size of the body a GET would get.
+        ``httpx`` sets ``Content-Length`` to the size of the stored body, and
+        leaves it out when that is empty. An answer to HEAD keeps its own, the
+        size of the body a GET would get.
     """
     url = str(stored["url"])
     dropped = _TRANSFER_HEADERS - ({"content-length"} if method == "HEAD" else set())

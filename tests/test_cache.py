@@ -158,6 +158,27 @@ def test_disk_cache_put_leaves_no_partial_file(
     assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
 
 
+def test_disk_cache_put_interrupted_with_the_temp_file_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a cleanup that fails does not hide the Ctrl+C that stopped the write."""
+    store = cache.DiskCache(tmp_path, 60.0)
+
+    def _interrupted(*_a: object, **_k: object) -> None:
+        """This function simulates Ctrl+C during the swap."""
+        raise KeyboardInterrupt
+
+    def _in_use(*_a: object, **_k: object) -> None:
+        """This function simulates another program holding the temp file open."""
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: None)
+    monkeypatch.setattr("pathlib.Path.replace", _interrupted)
+    monkeypatch.setattr("pathlib.Path.unlink", _in_use)
+    with pytest.raises(KeyboardInterrupt):
+        store.put("e", [], {"a": 1})
+
+
 def test_disk_cache_put_waits_for_an_entry_in_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
