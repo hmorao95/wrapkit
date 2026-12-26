@@ -23,8 +23,9 @@ through ``_send``, which takes care of:
   causes (:class:`TransportCause`);
 * an optional on-disk cache of answers (of any method), off unless the
   caller passes a ``cache_dir``;
-* a provenance record of every answer (:mod:`wrapkit.provenance`), kept in
-  the client's ``recorder`` and in the process-wide
+* a provenance record of every answer not raised as an error
+  (:mod:`wrapkit.provenance`; of a streamed one, only with a snapshot), kept
+  in the client's ``recorder`` and in the process-wide
   :func:`~wrapkit.provenance.session_recorder`;
 * a snapshot (:mod:`wrapkit.snapshot`, chosen with the ``snapshot`` option
   or the ``WRAPKIT_SNAPSHOT`` and ``WRAPKIT_SNAPSHOT_DIR`` environment

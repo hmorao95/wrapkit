@@ -113,13 +113,16 @@ answer that cannot be written there is still returned, with a warning.
 
 ### Where the data came from
 
-Every answer a client receives is recorded as a
+Every answer a client accepts is recorded as a
 `wrapkit.provenance.Retrieval`: the method, the URL and parameters without
 the key, the status, when it was fetched, the SHA-256 of the body and the
 provider's `Last-Modified` and `ETag`. A cached or replayed answer keeps the
-time it was first fetched. The records go to the client's `recorder` and to
-`session_recorder()`, which every client in the process shares, so this
-works with any wrapper, including one that builds its clients internally:
+time it was first fetched. An answer raised as an error is not recorded. Nor
+is a file downloaded as a stream, whose body the client does not read, unless
+the build records or replays a snapshot (see below). The records go to the
+client's `recorder` and to `session_recorder()`, which every client in the
+process shares, so this works with any wrapper, including one that builds its
+clients internally:
 
 ```python
 from wrapkit import io, provenance
@@ -417,10 +420,10 @@ The client gets a session it closes on exit, a User-Agent naming
 `example-client` and its installed version, a timeout, the throttle and the
 retries. The key comes from the `api_key` argument or `EXAMPLE_API_KEY` and
 is masked wherever it could show. An error status is raised as
-`ExampleError`, and every answer is recorded for provenance. Where an API
-differs, the subclass overrides a documented hook (`_check`, `_decode_json`,
-`_retry_answer` and the others the `wrapkit.client` module lists) rather
-than `_send`.
+`ExampleError`, and every other answer is recorded for provenance (a streamed
+one only with a snapshot). Where an API differs, the subclass overrides a
+documented hook (`_check`, `_decode_json`, `_retry_answer` and the others the
+`wrapkit.client` module lists) rather than `_send`.
 
 Every wrapper defines its provider's limit as a `RateLimit`, with the page
 that states it in `source`, so the code enforces what its README says. An API
@@ -442,7 +445,7 @@ with separate limits per endpoint declares them in a `rate_limits` table of
 | `wrapkit.frames` | `tidy_frame` / `empty_tidy` (date, dimensions, value, unit), `as_polars`, `snake`, `period_start` / `period_end` |
 | `wrapkit.incremental` | `update_frame`, the whole update of a stored CSV (dry run, column guard, run log, status line), with `read_existing`, `select_new`, `upsert`, `lookback_start` and `last_date`; `revisions="keep"`, `import_vintages`, `as_of` and `revision_report` for vintages |
 | `wrapkit.io` | `write_frame` (CSV, Excel, Parquet or JSON; byte-stable, atomic, optionally with a provenance record) and `frame_digest` |
-| `wrapkit.provenance` | `Retrieval` records of every answer, `Recorder` / `session_recorder`, and `write_record` / `read_record` for `<file>.provenance.json` |
+| `wrapkit.provenance` | `Retrieval` records of the answers clients accept, `Recorder` / `session_recorder`, and `write_record` / `read_record` for `<file>.provenance.json` |
 | `wrapkit.snapshot` | `Snapshot`: records raw answers and replays them without the network or a key; `python -m wrapkit.snapshot` lists and verifies one |
 | `wrapkit.cli` | python-fire helpers: `run` (a short `Error: ...` line and exit 1 for expected errors), `resolve_out`, `bind_bool_flags`, `set_parse_fns` and others |
 | `wrapkit.testing` | pytest plugin for wrapper test suites (`pytest_plugins = ["wrapkit.testing"]`, `testing` extra): a clock without real sleeps, fresh throttles, a scripted local HTTP server, fake sessions and responses |
@@ -622,7 +625,8 @@ network. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 Semantic versioning. Wrappers depend on a minor range such as
 `wrapkit>=0.11,<0.12`, so a new minor release only reaches a wrapper when its
-range is bumped.
+range is bumped. The floor may name a patch release (`wrapkit>=0.11.6,<0.12`),
+so that earlier ones, without its fixes, cannot be installed.
 
 ## License
 
