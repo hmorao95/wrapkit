@@ -39,9 +39,12 @@ import pandas as pd  # For the validity times of constraints
 from wrapkit.sdmx import (
     FlowRef,  # For dataflow references
     SDMXError,  # For the default error class
+    _json_errors,  # For the errors of an SDMX-JSON message
+    _xml_errors,  # For the errors of an SDMX-ML message
     key_text,  # For checking series keys
     parse_flow,  # For parsing dataflow arguments
     parse_period,  # For the first day of the start period
+    parse_xml,  # For reading an SDMX-ML error message
     period_after,  # For the day after the end period
     period_bound,  # For checking the start and end periods
 )
@@ -617,8 +620,9 @@ def error_text(body: str | bytes, reason: str = "") -> str:
     This function extracts a short, one-line message from an error answer.
 
     The NSI web service writes errors as plain text (``Could not find
-    Dataflow and/or DSD related with this data request``); gateways in front
-    of it write JSON (``{"message": "..."}``) or HTML pages.
+    Dataflow and/or DSD related with this data request``), or as an SDMX
+    error message in XML or JSON; gateways in front of it write JSON
+    (``{"message": "..."}``) or HTML pages.
 
     Args:
         body (str | bytes): The body.
@@ -634,14 +638,34 @@ def error_text(body: str | bytes, reason: str = "") -> str:
             data = json.loads(text)
         except (ValueError, RecursionError):  # not JSON, or nested too deeply
             data = None
-        if isinstance(data, dict) and data.get("message"):
-            text = str(data["message"])
+        if isinstance(data, dict):
+            text = str(data.get("message") or "") or _json_errors(data) or text
+    elif errors := _error_message(text):
+        text = errors
     elif text.startswith("<"):
         title = _TITLE.search(text)
         text = html.unescape(title[1]) if title else ""
         text = text.strip() or f"{reason or 'error'} (an HTML error page)"
     text = _SPACES.sub(" ", text).strip()
     return text[:_DETAIL_CHARS] or reason or "no details"
+
+
+def _error_message(text: str) -> str:
+    """
+    This function reads the errors of an SDMX-ML error message.
+
+    Args:
+        text (str): The body.
+
+    Returns:
+        str: The errors in one line, ``""`` for any other body.
+    """
+    if not text.startswith("<") or "ErrorMessage" not in text:
+        return ""
+    try:
+        return _xml_errors(parse_xml(text))
+    except SDMXError:  # a web page, or an answer cut short
+        return ""
 
 
 def answer_text(
