@@ -8,6 +8,38 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A key pasted over two lines was printed in full by the error it caused,
+  because the HTTP library quotes it with the break written as `\n`. Secrets are
+  now also masked with the escapes Python's `repr` and JSON write (`\n`, `\x2f`,
+  `\u200b`), with HTML references (`&#x2F;`, `&#43;`, `&amp;`) as an error page
+  writes them, and where the accents of a key were misread. **A snapshot
+  recorded from such an answer before this release may hold the key** in one of
+  these spellings, where a search for the key as you type it finds nothing.
+  Record it again before publishing it, or search it for the longest run of
+  letters and digits in the key.
+- Over HTTP/2, the `hpack` library logged the key header at DEBUG in clear. Its
+  loggers are now in `HTTP_LOGGERS`, and a `RedactFilter` with a parameter name
+  or a registered secret shows the compressed header blocks, from which the key
+  can be read back, by their size only. **Log files written at DEBUG over HTTP/2
+  before this release may hold the key:** delete them, or replace the key if
+  they were shared.
+- A secret made only of digits, such as a client number, was masked inside
+  longer numbers, so `9120250331.5` was stored in a snapshot as `91***.5`. It is
+  now masked only where it stands by itself or is padded with zeros. A snapshot
+  damaged this way must be recorded again.
+- A registered secret that holds `&`, a quote or a space was cut after
+  `api_key=`, and its end stayed in the log line. It is now masked whole.
+- `RedactFilter` never matched a parameter name that starts with a symbol, such
+  as `$$app_token`. It now does, also percent-encoded as `%24%24app_token`.
+- A log call with the wrong number of arguments stopped the program once a
+  `RedactFilter` was installed. `logging` now reports it on stderr and the
+  program goes on, as without the filter; secrets in the reported arguments are
+  masked.
+- With more than 256 secrets registered in one filter, every log line took about
+  a second. It no longer does.
+- The documentation now says that a key shorter than eight characters is not
+  looked for in the answers a snapshot stores, and which spellings of a key are
+  not recognised (base64, UTF-16, a `+` read back as a space).
 - The layout checker no longer crashes on Windows when its output is redirected
   and a message quotes a character outside the code page (an emoji, a Greek or a
   Polish letter). The report was lost and the exit code was 1 even for warnings.

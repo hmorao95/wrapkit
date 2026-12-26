@@ -14,8 +14,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator  # For the fixtures' type hints
     from pathlib import Path  # For the tmp_path type hints
 
-# Every logger in urllib3 2.x and httpcore 1.x that writes a request URL or HTTP
-# headers. A filter on a parent logger does not run on its children's records,
+# Every logger in urllib3 2.x, httpcore 1.x and hpack 4.x that writes a request
+# URL or HTTP headers. A filter on a parent logger does not run on its children's records,
 # so install() must cover each of these names exactly.
 URL_OR_HEADER_LOGGERS = (
     "urllib3.connectionpool",
@@ -25,6 +25,8 @@ URL_OR_HEADER_LOGGERS = (
     "urllib3.poolmanager",
     "httpcore.http11",
     "httpcore.http2",
+    "hpack.hpack",
+    "hpack.table",
 )
 
 SECRET = "supersecretkey123"  # ruff: ignore[hardcoded-password-string] - a dummy key
@@ -85,6 +87,41 @@ def test_redact_masks_overlapping_secrets_whole() -> None:
     for secret in ("username1", "username1-password", "1-password"):
         flt.register(secret)
     assert flt.redact("login username1-password") == "login ***"
+
+
+@pytest.mark.parametrize("mark", ["&", "'", '"', " "])
+def test_redact_masks_the_whole_of_a_secret_that_ends_a_parameter(mark: str) -> None:
+    """
+    This function checks that a secret holding a character that ends a value is masked whole.
+
+    Args:
+        mark (str): The character.
+    """
+    secret = f"FAKE{mark}KEY0123456789"
+    flt = log.RedactFilter(["api_key"])
+    flt.register(secret)
+    assert flt.redact(f"bad api_key={secret} here") == "bad api_key=*** here"
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "masked"),
+    [
+        ("$$app_token", "/r.json?$$app_token=TOK&x=1", "/r.json?$$app_token=***&x=1"),
+        ("$$app_token", "/r.json?%24%24app_token=TOK", "/r.json?%24%24app_token=***"),
+        ("$token", "/r?a$token=TOK", "/r?a$token=***"),
+        ("auth[key]", "/r?auth%5Bkey%5D=TOK", "/r?auth%5Bkey%5D=***"),
+    ],
+)
+def test_redact_matches_names_with_symbols(name: str, text: str, masked: str) -> None:
+    """
+    This function checks that a parameter name with symbols matches, percent-encoded too.
+
+    Args:
+        name (str): The parameter name.
+        text (str): A URL with the parameter.
+        masked (str): The URL as it must be logged.
+    """
+    assert log.RedactFilter([name]).redact(text) == masked
 
 
 def test_register_ignores_short_and_none() -> None:
@@ -213,6 +250,90 @@ def test_install_masks_child_http_loggers(
         assert SECRET not in message
         assert "api_key=***" in message
     assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("name", "msg", "args", "masked"),
+    [
+        # hpack/hpack.py: each header of a request, then the block they make.
+        (
+            "hpack.hpack",
+            "Adding %s=%s to the header table, sensitive:%s, huffman:%s",
+            (b"x-api-key", SECRET.encode(), False, True),
+            "Adding b'x-api-key'=b'***' to the header table, sensitive:False, huffman:True",
+        ),
+        (
+            "hpack.hpack",
+            "Encoded header block to %s",
+            (b"\x82@\x86\xf2\xb1",),
+            "Encoded header block to <5 bytes of compressed headers>",
+        ),
+        ("hpack.hpack", "Decoded %d, consumed %d bytes", (3, 1), None),
+        # hpack/table.py: a header dropped from the table.
+        (
+            "hpack.table",
+            "Evicting %s: %s from the header table",
+            (b"x-api-key", SECRET.encode()),
+            "Evicting b'x-api-key': b'***' from the header table",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("installed")
+def test_install_masks_http2_header_loggers(
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    msg: str,
+    args: tuple[object, ...],
+    masked: str | None,
+) -> None:
+    """
+    This function checks that the key header is masked in the lines hpack writes over HTTP/2.
+
+    Args:
+        caplog (pytest.LogCaptureFixture): Captures the records.
+        name (str): The logger.
+        msg (str): The format of the line.
+        args (tuple[object, ...]): Its arguments.
+        masked (str | None): The line expected, or ``None`` for it unchanged.
+    """
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logging.getLogger(name).debug(msg, *args)
+    assert caplog.messages == [msg % args if masked is None else masked]
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+@pytest.mark.parametrize(
+    ("params", "secret", "hidden"),
+    [
+        (["api_key"], None, True),
+        ([], SECRET, True),
+        ([], None, False),
+    ],
+)
+def test_a_header_block_is_hidden_by_a_filter_with_something_to_mask(
+    kind: type[bytes | bytearray | memoryview],
+    params: list[str],
+    secret: str | None,
+    hidden: bool,
+) -> None:
+    """
+    This function checks when the compressed headers of an HTTP/2 request are left out of the log.
+
+    Args:
+        kind (type[bytes | bytearray | memoryview]): The type of the block.
+        params (list[str]): The filter's parameter names.
+        secret (str | None): Its registered secret.
+        hidden (bool): Whether the block is replaced by its size.
+    """
+    flt = log.RedactFilter(params)
+    flt.register(secret)
+    block = kind(b"\x82@\x86\xf2\xb1")
+    record = logging.LogRecord(
+        "hpack.hpack", logging.DEBUG, __file__, 1, "Decoding %s", (block,), None
+    )
+    assert flt.filter(record)
+    shown = "<5 bytes of compressed headers>" if hidden else str(block)
+    assert record.getMessage() == f"Decoding {shown}"
 
 
 def test_loggable_hides_names() -> None:
@@ -373,3 +494,73 @@ def test_filter_redacts_a_cached_traceback() -> None:
     record.exc_text = "Traceback ... ValueError: /x?token=abc"
     assert flt.filter(record)
     assert record.exc_text == "Traceback ... ValueError: /x?token=***"
+
+
+class _Unprintable:
+    """This class is a log argument that cannot be turned into text."""
+
+    def __repr__(self) -> str:
+        """
+        This method fails.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        msg = "no text"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("msg", "args"),
+    [
+        ("50% done %s", (SECRET,)),
+        ("%s and %s", (URL,)),
+        ("%s", (URL, {"key": SECRET})),
+        ("%d rows", (SECRET.encode(),)),
+        ("%(url)s %(rows)d", ({"url": URL, "rows": SECRET},)),
+        (f"{SECRET} %s %s", (1,)),
+        ("%s", (_Unprintable(),)),
+        (_Unprintable(), ()),
+    ],
+)
+def test_a_wrong_log_call_is_reported_and_masked(
+    logger: logging.Logger,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    msg: object,
+    args: tuple[object, ...],
+) -> None:
+    """
+    This function checks that a log call whose message cannot be built does not stop the program.
+
+    ``logging`` reports it on stderr with its arguments, which are masked.
+
+    Args:
+        logger (logging.Logger): The logger, with a filter and a handler.
+        capsys (pytest.CaptureFixture[str]): Reads stderr.
+        monkeypatch (pytest.MonkeyPatch): Keeps pytest's own handler, which
+            raises such errors, away from the record.
+        msg (object): The format.
+        args (tuple[object, ...]): Arguments that do not fit it.
+    """
+    monkeypatch.setattr(logger, "propagate", False)
+    flt = log.RedactFilter(["api_key"])
+    flt.register(SECRET)
+    logger.addFilter(flt)
+    logger.addHandler(logging.StreamHandler())
+    logger.warning(msg, *args)
+    logger.warning("went on")
+    err = capsys.readouterr().err
+    assert "--- Logging error ---" in err
+    assert err.endswith("went on\n")
+    assert SECRET not in err
+
+
+def test_filter_keeps_a_record_with_a_wrong_exc_info() -> None:
+    """This function checks that an ``exc_info`` that is no exception info does not stop the program."""
+    flt = log.RedactFilter(["api_key"])
+    for info in ((1,), (ValueError, ValueError("x"), "no traceback")):
+        record = logging.LogRecord("n", logging.ERROR, __file__, 1, "m", (), None)
+        vars(record)["exc_info"] = info
+        assert flt.filter(record)
+        assert vars(record)["exc_info"] is info
