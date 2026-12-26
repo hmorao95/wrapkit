@@ -64,8 +64,8 @@ paths = ["src/example/compat.py"]
 reason = "compatibility shim; re-exports only"
 ```
 
-Every exception needs a `reason`. One that no longer matches any finding is
-reported (X1), so it does not outlive its reason.
+Every exception needs a `reason`. One that no longer matches any finding, with
+or without `--release`, is reported (X1), so it does not outlive its reason.
 
 ### Rules and settings
 

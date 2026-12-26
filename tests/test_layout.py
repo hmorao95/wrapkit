@@ -3,6 +3,7 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import ast  # For reading the checker's string constants and an import statement
+import io  # For a stdout with the encoding of Windows
 import json  # For reading the JSON output
 import re  # For the :exclude-members: line and the badge link patterns
 import runpy  # For running the module as ``python -m`` does
@@ -30,6 +31,8 @@ _MAJOR, _MINOR = (int(part) for part in wrapkit.__version__.split(".")[:2])
 RANGE = f">={_MAJOR}.{_MINOR},<{_MAJOR}.{_MINOR + 1}"
 #: A range that leaves the running wrapkit out.
 OLD_RANGE = ">=0.1,<0.2"
+#: The running wrapkit's minor, from the running version on.
+PATCH_RANGE = f">={wrapkit.__version__},<{_MAJOR}.{_MINOR + 1}"
 
 _EXCLUDE = ",\n      ".join(client.SETTINGS_ATTRIBUTES)
 
@@ -493,6 +496,32 @@ class ExampleKeyError(ExampleError):
     "tests/fixtures/nested.py": "VALUE = 1\n",
 }
 
+#: A ci.yml that leaves the checks to wrapkit's shared workflow; the value of
+#: ``python-versions`` follows it.
+SHARED_CI = f"""\
+name: CI
+on: [push]
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: example/wrapkit/.github/workflows/wrapper-ci.yml@{SHA} # v0.9.0
+    with:
+      layout-check: true
+      python-versions: """
+
+#: A matrix with its list of Python versions written over several lines.
+MATRIX = """\
+    strategy:
+      matrix:
+        python: [
+          "3.12",
+          "3.13",
+        ]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+"""
+
 #: A change to one file: new content, ``(old, new)`` replacements, or ``None``
 #: to leave the file out.
 type Edit = str | tuple[str, str] | list[tuple[str, str]] | None
@@ -547,6 +576,23 @@ def run(
         list[layout.Finding]: The findings.
     """
     return layout.check(build(root, edits), git=False, tag=tag)
+
+
+def restate(old: str, new: str) -> Edits:
+    """
+    This function changes the wrapkit range wherever the fake repository states it.
+
+    Args:
+        old (str): The range to replace.
+        new (str): The new one.
+
+    Returns:
+        Edits: The edits, for ``pyproject.toml`` and the docs.
+    """
+    return dict.fromkeys(
+        ("pyproject.toml", "AGENTS.md", "README.md", "docs/installation.md"),
+        (f"wrapkit{old}", f"wrapkit{new}"),
+    )
 
 
 def rules(findings: Sequence[layout.Finding]) -> set[str]:
@@ -730,6 +776,15 @@ FAILING: list[tuple[str, Edits]] = [
     ("A5", {"tests/fixtures/NOTICE.md": None}),
     ("A6", {"tests/test_live.py": None}),
     ("A7", {".github/dependabot.yml": ('"github-actions"', "npm")}),
+    (
+        "A7",
+        {
+            ".github/dependabot.yml": (
+                "  - package-ecosystem: uv\n    directory: /\n",
+                "  # - package-ecosystem: uv\n  #   directory: /\n",
+            )
+        },
+    ),
     ("B1", {"src/example/__main__.py": None}),
     (
         "B2",
@@ -746,6 +801,15 @@ FAILING: list[tuple[str, Edits]] = [
             "src/example/cli.py": (
                 "def cli",
                 "class Failure(OSError):\n    pass\n\n\ndef cli",
+            )
+        },
+    ),
+    (
+        "B2",
+        {
+            "src/example/client.py": (
+                "class Helper:",
+                "class TimeoutError(Exception):\n    pass\n\n\nclass Helper:",
             )
         },
     ),
@@ -805,6 +869,9 @@ FAILING: list[tuple[str, Edits]] = [
         {"tests/test_client.py": "import wrapkit\n\nwrapkit.http._THROTTLES.clear()\n"},
     ),
     ("B7", {"tests/test_client.py": "from wrapkit.http import _jitter\n"}),
+    ("B7", {"tests/test_client.py": "from wrapkit._secrets import mask_bytes\n"}),
+    ("B7", {"tests/test_client.py": "from wrapkit import _urls\n"}),
+    ("B7", {"tests/test_client.py": "import wrapkit._urls\n"}),
     ("B8", {"tests/conftest.py": "pytest_plugins = ['other.plugin']\n"}),
     ("B8", {"tests/conftest.py": None}),
     ("C1", {"README.md": ("<!-- docs-layout-end -->", "")}),
@@ -833,6 +900,14 @@ FAILING: list[tuple[str, Edits]] = [
     ),
     ("D1", {"pyproject.toml": (f'"wrapkit{RANGE}"', '"wrapkit>=0.7"')}),
     ("D1", {"pyproject.toml": (f'"wrapkit{RANGE}"', '"wrapkit>=0.7,<0.9"')}),
+    (
+        "D1",
+        {"pyproject.toml": (f'"wrapkit{RANGE}"', '"wrapkit>=0.7.2,<0.9"')},
+    ),
+    (
+        "D1",
+        {"pyproject.toml": (f'"wrapkit{RANGE}"', '"wrapkit>=0.7.2.1,<0.8"')},
+    ),
     ("D2", {"uv.lock": (f'version = "{wrapkit.__version__}"', 'version = "0.1.0"')}),
     ("D2", {"uv.lock": ('name = "wrapkit"', 'name = "other"')}),
     (
@@ -916,6 +991,15 @@ FAILING: list[tuple[str, Edits]] = [
         },
     ),
     ("G1", {"README.md": ("pypi/v/example-client.svg", "pypi/v/other-client.svg")}),
+    (
+        "G1",
+        {
+            "README.md": (
+                "v/release/example/example-client",
+                "v/release/example/other-client",
+            )
+        },
+    ),
     (
         "G1",
         {
@@ -1008,6 +1092,35 @@ FAILING: list[tuple[str, Edits]] = [
         },
     ),
     ("H1", {"docs/api.rst": ("      logger,\n", "")}),
+    (
+        "H1",
+        {
+            "docs/api.rst": ("      logger,\n", ""),
+            "src/example/client.py": [
+                (
+                    "from wrapkit import client\n",
+                    "from wrapkit.client import BaseClient as WrapkitClient\n",
+                ),
+                ("client.BaseClient", "WrapkitClient"),
+            ],
+        },
+    ),
+    (
+        "H1",
+        {
+            "docs/api.rst": [
+                ("example.ExampleClient", "example.BaseClient"),
+                ("      logger,\n", ""),
+            ],
+            "src/example/client.py": ("class ExampleClient(", "class BaseClient("),
+        },
+    ),
+    (
+        "H1",
+        {
+            "docs/api.rst": ".. automodule:: example.client\n   :members:\n   :inherited-members:\n"
+        },
+    ),
     ("H2", {"docs/api.rst": ("      logger,\n", "      logger, extra_name,\n")}),
     (
         "I1",
@@ -1076,9 +1189,20 @@ FAILING: list[tuple[str, Edits]] = [
         },
     ),
     (
+        "I8",
+        {
+            "pyproject.toml": (
+                '    "Typing :: Typed",\n',
+                '    "Programming Language :: Python :: 3.13",\n    "Typing :: Typed",\n',
+            ),
+            ".github/workflows/ci.yml": SHARED_CI + "'[\"3.12\"]'  # 3.13 later\n",
+        },
+    ),
+    (
         "I9",
         {"pyproject.toml": ('addopts = ["-v", "-m", "not live"]', 'addopts = "-v"')},
     ),
+    ("I9", {"pyproject.toml": ('"not live"', '"not (live and slow)"')}),
     ("I10", {"pyproject.toml": ('python_version = "3.12"\n', "")}),
     (
         "I11",
@@ -1096,12 +1220,26 @@ FAILING: list[tuple[str, Edits]] = [
             "AGENTS.md": ("uv run deptry src\n", ""),
         },
     ),
+    (
+        "J1",
+        {
+            ".github/workflows/ci.yml": (
+                "      - run: uv run deptry src\n",
+                f"  # ci:\n  #   uses: example/wrapkit/.github/workflows/wrapper-ci.yml@{SHA}\n",
+            ),
+            "AGENTS.md": ("uv run deptry src\n", ""),
+        },
+    ),
     ("J2", {"AGENTS.md": ("uv run ty check\n", "")}),
     (
         "J2",
         {"AGENTS.md": ("## Quality gate (must pass before every commit)", "## Checks")},
     ),
     ("J3", {".github/workflows/ci.yml": ('UV_PYTHON: "3.12"', 'UV_PYTHON: "3.13"')}),
+    (
+        "J3",
+        {".github/workflows/ci.yml": ('    env:\n      UV_PYTHON: "3.12"\n', MATRIX)},
+    ),
     (
         "J4",
         {
@@ -1133,6 +1271,15 @@ FAILING: list[tuple[str, Edits]] = [
     ),
     ("J6", {".pre-commit-config.yaml": ("frozen: v0.17.6", "frozen: v0.17.7")}),
     ("K2", {"README.md": ("## Logging\n", "## Logs\n")}),
+    (
+        "K2",
+        {
+            "README.md": (
+                "## Logging\n\nOn stderr.\n",
+                "```bash\n# Logging goes to stderr\nexample-client 2> log.txt\n```\n",
+            )
+        },
+    ),
     ("K3", {"AGENTS.md": ("## Tests\n", "## Testing notes\n")}),
     ("K4", {".gitignore": "# nothing\n"}),
     (
@@ -1172,6 +1319,162 @@ def test_rule_fails(tmp_path: Path, rule: str, edits: Edits) -> None:
         assert finding.message
         if not layout.RULES[rule].mixed:
             assert finding.severity == layout.RULES[rule].severity
+
+
+#: Other valid ways to write what a rule asks for, each with that rule.
+PASSING: list[tuple[str, Edits]] = [
+    (
+        "A7",
+        {
+            ".github/dependabot.yml": [
+                ("ecosystem: uv\n", "ecosystem: uv  # uv.lock\n"),
+                (
+                    '  - package-ecosystem: "github-actions"\n    directory: /\n',
+                    "  - {package-ecosystem: 'github-actions', directory: /}\n",
+                ),
+            ]
+        },
+    ),
+    ("D1", restate(RANGE, PATCH_RANGE)),
+    ("D1", restate(RANGE, f"{PATCH_RANGE}.0")),
+    ("E1", {"src/example/__init__.py": ("__version__ =", "__version__: str =")}),
+    (
+        "E1",
+        {
+            "src/example/__init__.py": (
+                "__version__ =",
+                "__version__: str\n__version__ =",
+            )
+        },
+    ),
+    (
+        "E1",
+        {"src/example/__init__.py": ('"""The', '\ufeff"""The')},
+    ),
+    (
+        "F1",
+        {
+            "CHANGELOG.md": [
+                ("# Changelog\n", "\ufeff# Changelog\n"),
+                (
+                    "- A bug.\n",
+                    "- A bug: pages now start with\n\n```markdown\n## Results\n### Table 1\n~~~\n```\n",
+                ),
+            ]
+        },
+    ),
+    (
+        "F2",
+        {
+            "CHANGELOG.md": (
+                "- A [linked][docs] feature.\n",
+                "- A [linked][docs] feature:\n\n  ```python\n  client.series()\n",
+            )
+        },
+    ),
+    (
+        "G1",
+        {
+            "README.md": (
+                "v/release/example/example-client",
+                "v/release/example/example-client.svg",
+            )
+        },
+    ),
+    (
+        "I1",
+        {
+            "pyproject.toml": [
+                (
+                    '    "ruff>=0.4.8",\n    "mypy>=1.8",\n',
+                    '    {include-group = "Static_Checks"},\n',
+                ),
+                (
+                    "typing = [",
+                    'static-checks = ["ruff>=0.4.8", {include-group = "types"}]\ntypes = ["mypy>=1.8", {include-group = "static-checks"}]\ntyping = [',
+                ),
+            ]
+        },
+    ),
+    (
+        "I8",
+        {
+            ".github/workflows/ci.yml": ('    env:\n      UV_PYTHON: "3.12"\n', MATRIX),
+            "pyproject.toml": (
+                '    "Typing :: Typed",\n',
+                '    "Programming Language :: Python :: 3.13",\n    "Typing :: Typed",\n',
+            ),
+        },
+    ),
+    ("I9", {"pyproject.toml": ('"not live"', '"not (slow or live)"')}),
+    (
+        "J1",
+        {
+            ".github/workflows/ci.yml": (
+                "      - run: uv run ruff format --check .\n",
+                "      - run: |\n          uv run ruff format \\\n            --check .\n",
+            ),
+            "AGENTS.md": ("ruff format --check .\n", "ruff format \\\n    --check .\n"),
+        },
+    ),
+    (
+        "J1",
+        {
+            ".github/workflows/ci.yml": [
+                (
+                    "      - run: uv run ruff format --check .\n",
+                    "      - run: >-\n          uv run ruff format\n          --check .\n",
+                ),
+                (
+                    "      - run: uv run mypy\n",
+                    "      - run:\n          uv run mypy\n",
+                ),
+            ]
+        },
+    ),
+    (
+        "J3",
+        {
+            ".github/workflows/ci.yml": (
+                "      - run: uv run pytest\n",
+                '      - run: uv run --python=3.12 pytest\n      - run: uv run --with "pandas>=2.2,<3.0" --with numpy==3.1 pytest\n',
+            )
+        },
+    ),
+    (
+        "J3",
+        {
+            ".github/workflows/ci.yml": (
+                "  quality:\n",
+                "  python:\n    name: Checks for release 3.14\n",
+            )
+        },
+    ),
+    ("J4", {".github/workflows/docs.yml": ("permissions:\n", '"permissions":\n')}),
+    (
+        "J4",
+        {
+            ".github/workflows/docs.yml": (
+                "persist-credentials: false",
+                'persist-credentials: "false"',
+            ),
+            ".github/workflows/publish.yml": (
+                "        with:\n          persist-credentials: false\n",
+                "        with: {fetch-depth: 0, persist-credentials: False}\n",
+            ),
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [edits for _, edits in PASSING],
+    ids=[f"{rule}-{index}" for index, (rule, _) in enumerate(PASSING)],
+)
+def test_valid_forms_pass(tmp_path: Path, edits: Edits) -> None:
+    """This function checks that another valid way to write what a rule asks for is no finding."""
+    assert run(tmp_path, edits) == []
 
 
 def test_messages_name_the_place(tmp_path: Path) -> None:
@@ -1224,17 +1527,53 @@ def test_imports_cli(source: str, expected: bool) -> None:
 
 def test_d4_warns_when_the_checker_is_newer(tmp_path: Path) -> None:
     """This function checks that a range that leaves the running wrapkit out is a D4 warning."""
-    edits: Edits = {
-        "pyproject.toml": (f'"wrapkit{RANGE}"', f'"wrapkit{OLD_RANGE}"'),
-        "uv.lock": (f'version = "{wrapkit.__version__}"', 'version = "0.1.5"'),
-        "AGENTS.md": (f"wrapkit{RANGE}", f"wrapkit{OLD_RANGE}"),
-        "README.md": (f"wrapkit{RANGE}", f"wrapkit{OLD_RANGE}"),
-        "docs/installation.md": (f"wrapkit{RANGE}", f"wrapkit{OLD_RANGE}"),
+    edits = restate(RANGE, OLD_RANGE) | {
+        "uv.lock": (f'version = "{wrapkit.__version__}"', 'version = "0.1.5"')
     }
     findings = run(tmp_path, edits)
     assert [(finding.rule, finding.severity) for finding in findings] == [
         ("D4", "warning")
     ]
+
+
+def test_a_patch_floor_bounds_the_lock_and_the_checker(tmp_path: Path) -> None:
+    """This function checks that with a floor such as 0.11.6, D2 and D4 refuse an earlier 0.11 release and D3 compares the whole range."""
+    major, minor, patch = layout._version(wrapkit.__version__)
+    later = f">={major}.{minor}.{patch + 1},<{major}.{minor + 1}"
+    findings = run(tmp_path, restate(RANGE, later))
+    assert [(finding.rule, finding.path) for finding in findings] == [
+        ("D4", "pyproject.toml"),
+        ("D2", "uv.lock"),
+    ]
+    edits = restate(RANGE, PATCH_RANGE)
+    del edits["AGENTS.md"]
+    assert {(finding.rule, finding.path) for finding in run(tmp_path, edits)} == {
+        ("D3", "AGENTS.md")
+    }
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (">=1.2,<1.3", ((1, 2, 0), (1, 3, 0))),
+        (">= 1.2.7, < 1.3", ((1, 2, 7), (1, 3, 0))),
+        (">=1.2.0,<1.3", ((1, 2, 0), (1, 3, 0))),
+        (">=1.2,<1.4", None),
+        (">=1.2.7,<1.4", None),
+        (">=1.2.7,<2.0", None),
+        (">=1.2,<1.3.0", ((1, 2, 0), (1, 3, 0))),
+        (">=1.2.7,<1.3.0", ((1, 2, 7), (1, 3, 0))),
+        (">=1.2.7,<1.3.1", None),
+        (">=1.2.7", None),
+        ("~=1.2.7", None),
+        ("==1.2.7", None),
+    ],
+)
+def test_minor_range(
+    spec: str, expected: tuple[tuple[int, int, int], tuple[int, int, int]] | None
+) -> None:
+    """This function checks that a minor range may start at a patch release and must end at the next minor."""
+    assert layout._minor_range(spec) == expected
 
 
 # --------------------------------------------------------------------------- #
@@ -1272,6 +1611,27 @@ def test_mid_bump_warns_then_fails_in_release_mode(tmp_path: Path) -> None:
         ("E2", "warning")
     ]
     assert rules(layout.check(tmp_path, git=False, release=True)) == {"E2", "E3"}
+
+
+def test_an_exception_that_only_release_mode_needs_is_not_stale(tmp_path: Path) -> None:
+    """This function checks that an exception for a finding only --release reports is no X1, and one no mode needs still is."""
+    edits: Edits = dict(MID_BUMP) | {
+        "CITATION.cff": [
+            ('version: "1.2.0"', 'version: "1.3.0"'),
+            ("2026-12-01", "2026-12-20"),
+        ],
+        "pyproject.toml": [
+            ('version = "1.2.0"', 'version = "1.3.0"'),
+            (
+                "[tool.mypy]",
+                '[[tool.wrapkit.layout.exceptions]]\nrule = "E3"\nreason = "dated ahead"\n\n[[tool.wrapkit.layout.exceptions]]\nrule = "K4"\nreason = "old"\n\n[tool.mypy]',
+            ),
+        ],
+    }
+    findings = run(tmp_path, edits)
+    assert [finding.rule for finding in findings] == ["E2", "X1"]
+    assert "K4" in findings[1].message
+    assert rules(layout.check(tmp_path, git=False, release=True)) == {"E2", "X1"}
 
 
 def test_version_ahead_with_nothing_unreleased(tmp_path: Path) -> None:
@@ -1575,18 +1935,7 @@ def test_unknown_selection(tmp_path: Path) -> None:
 
 def test_shared_ci_workflow(tmp_path: Path) -> None:
     """This function checks that a ci.yml that calls wrapper-ci.yml runs every gate tool, on the versions it passes."""
-    ci = f"""\
-name: CI
-on: [push]
-permissions:
-  contents: read
-jobs:
-  ci:
-    uses: example/wrapkit/.github/workflows/wrapper-ci.yml@{SHA} # v0.9.0
-    with:
-      python-versions: '["3.12", "3.13"]'
-      layout-check: true
-"""
+    ci = SHARED_CI + '\'["3.12", "3.13"]\'\n'
     edits: Edits = {
         ".github/workflows/ci.yml": ci,
         "pyproject.toml": (
@@ -1595,6 +1944,13 @@ jobs:
         ),
     }
     assert run(tmp_path, edits) == []
+    for value in (
+        '>-\n        ["3.12", "3.13"]\n',
+        '\'["3.12",\n        "3.13"]\'\n',
+        '\n        \'["3.12", "3.13"]\'\n',
+    ):
+        edits[".github/workflows/ci.yml"] = SHARED_CI + value
+        assert run(tmp_path, edits) == [], value
     edits = {
         ".github/workflows/ci.yml": ci.replace(
             '      python-versions: \'["3.12", "3.13"]\'\n',
@@ -1654,6 +2010,47 @@ def test_unparsable_files(tmp_path: Path) -> None:
     assert rules(run(tmp_path, edits)) == {"D2"}
 
 
+def test_a_byte_order_mark_hides_no_violation(tmp_path: Path) -> None:
+    """This function checks that a Python file saved with a byte-order mark is checked like any other."""
+    cli = BASE["src/example/cli.py"].replace("-> None", "-> int")
+    cli = cli.replace(
+        "        pass", "        requests.post('https://api.example.org')"
+    )
+    plain = run(tmp_path, {"src/example/cli.py": cli})
+    assert rules(plain) == {"B3", "B4"}
+    assert run(tmp_path, {"src/example/cli.py": f"\ufeff{cli}"}) == plain
+
+
+def test_automodule_page(tmp_path: Path) -> None:
+    """This function checks which client classes an automodule page renders, and that its other exclusions are no H2."""
+    excluded = f"   :exclude-members: Rows, {', '.join(client.SETTINGS_ATTRIBUTES)}\n"
+    page = ".. automodule:: example.client\n   :members:\n   :inherited-members:\n"
+    assert run(tmp_path, {"docs/api.rst": page + excluded}) == []
+    findings = run(tmp_path, {"docs/api.rst": page})
+    assert [(finding.rule, finding.line) for finding in findings] == [
+        ("H1", 1),
+        ("H2", 1),
+    ]
+    assert "example.client.ExampleClient renders" in findings[0].message
+    for exports in ("__all__ =", "__all__: list[str] ="):
+        exported = run(
+            tmp_path,
+            {
+                "docs/api.rst": page.replace("example.client", "example"),
+                "src/example/__init__.py": BASE["src/example/__init__.py"]
+                + f'\n{exports} ["ExampleClient"]\n',
+            },
+        )
+        assert rules(exported) == {"H1", "H2"}, exports
+    for unrendered in (
+        page.replace("example.client", "example.exceptions"),
+        page.replace("   :members:\n", ""),
+        page.replace(":members:\n", ":members: Helper\n", 1),
+        page + "   :exclude-members: ExampleClient\n",
+    ):
+        assert run(tmp_path, {"docs/api.rst": unrendered}) == [], unrendered
+
+
 def test_api_page_options(tmp_path: Path) -> None:
     """This function checks that classes without :members: render nothing and options end at a blank line."""
     api = "API\n===\n\n.. autoclass:: example.ExampleClient\n   :show-inheritance:\n\n   :members:\n"
@@ -1695,12 +2092,13 @@ def test_misc_parsers() -> None:
     assert layout._version("v1.2.3rc1") == (1, 2, 3)
     assert not layout._requirement_name("  ")
     assert layout._line_of(None, "x") == 1
-    assert layout._minor_range(">=1.2,<1.4") is None
     assert layout._tree_entries("no tree here") == {}
     assert layout._code_lines("# a\nkey: value  # note\n") == [(2, "key: value")]
     assert layout._run_commands(
         "steps:\n  - run: |\n      a\n      b\n  - run: c\n"
     ) == ["a\nb", "c"]
+    # A key after the block, at the same indent, is not part of the command.
+    assert layout._run_commands("- run: |\n    a\n  name: mypy\n") == ["a"]
     assert layout._escape("50%: a,b\n", prop=True) == "50%25%3A a%2Cb%0A"
 
 
@@ -1762,6 +2160,29 @@ def test_cli_text_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
         == 0
     )
     assert capsys.readouterr().out == "All layout checks passed.\n"
+
+
+@pytest.mark.parametrize(
+    ("encoding", "heading"),
+    [
+        ("cp1252", "Fix\xe9 \\U0001f41b \\u0142"),
+        ("utf-8", "Fix\xe9 \U0001f41b \u0142"),
+    ],
+)
+def test_cli_output_in_the_encoding_of_the_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, heading: str
+) -> None:
+    """This function checks that a character the output's encoding lacks (a redirected stdout on Windows is cp1252) is escaped, the rest unchanged."""
+    build(tmp_path, {"CHANGELOG.md": ("### Fixed", "### Fix\xe9 \U0001f41b \u0142")})
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert layout.main(["check", str(tmp_path), "--no-git"]) == 0
+    stream.flush()
+    lines = raw.getvalue().decode(encoding).splitlines()
+    assert lines[0].startswith(f"CHANGELOG.md:15:1: F3 warning ### {heading} is not a")
+    assert lines[1] == "Found 0 error(s) and 1 warning(s)."
+    assert (stream.encoding, stream.errors) == (encoding, "strict")
 
 
 def test_cli_json_and_github_output(

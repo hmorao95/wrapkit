@@ -6,6 +6,49 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The layout checker no longer crashes on Windows when its output is redirected
+  and a message quotes a character outside the code page (an emoji, a Greek or a
+  Polish letter). The report was lost and the exit code was 1 even for warnings.
+  Such a character is now written as an escape (`\U0001f41b`); other output is
+  unchanged.
+- The layout checker reads files saved with a byte-order mark. It skipped such a
+  Python file, so its violations passed, and reported a correct `__init__.py` or
+  CHANGELOG.
+- The layout checker finds violations it used to miss. **A repository with one of
+  these now gets a finding:**
+  - a release badge that shows another repository (G1);
+  - settings attributes on the API page when `BaseClient` is imported under
+    another name or the page uses `automodule` (H1, H2);
+  - an exception class outside `exceptions.py` that has the name of a built-in
+    one or derives from one imported under another name (B2);
+  - imports of wrapkit's private modules (B7);
+  - a README section that exists only as a comment in a code block (K2);
+  - Dependabot entries, Python versions and calls of `wrapper-ci.yml` that are
+    commented out (A7, I8, J1).
+- The layout checker no longer reports these valid forms:
+  - `include-group` in the `dev` group, and a dependency such as `pandas<3.0` in
+    a CI command;
+  - a list of Python versions or a command written over several lines, also with
+    a backslash;
+  - `"permissions":` in quotes and `persist-credentials: "false"`;
+  - a comment after a Dependabot entry, and a `##` line in a CHANGELOG code
+    block;
+  - an annotated `__version__`, and `-m "not (live or slow)"`;
+  - an exception that only `--release` needs, which it called stale (X1).
+- The README and the `wrapkit.client` docstring say which answers are recorded
+  for provenance. An answer raised as an error is not, and a streamed download is
+  recorded only when a snapshot records or replays it. The code is unchanged.
+
+### Changed
+
+- The layout checker accepts a wrapkit range that starts at a patch release,
+  `wrapkit>=0.11.6,<0.12`, besides `wrapkit>=0.11,<0.12`, and a ceiling written
+  `<0.12.0` (D1). `uv.lock` and the running wrapkit must then be at or above that
+  release (D2, D4), and the docs must state the range as `pyproject.toml` writes
+  it (D3).
+
 ## [0.11.9] - 2026-12-26
 
 ### Fixed

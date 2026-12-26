@@ -44,8 +44,8 @@ in :data:`CONFIG_KEYS`::
     paths = ["src/example/compat.py"]
     reason = "compatibility shim; re-exports only"
 
-An exception that no longer matches any finding is reported (rule X1), so
-it does not outlive its reason.
+An exception that no longer matches any finding, with or without
+``--release``, is reported (rule X1), so it does not outlive its reason.
 
 :func:`check` runs the rules from Python and returns the
 :class:`Finding` objects; :func:`main` is the command line.
@@ -265,8 +265,8 @@ RULES: Mapping[str, Rule] = _rules(
         "B7",
         "W",
         (
-            "No `wrapkit.<module>._private` names in src/ or tests/ (use "
-            "`wrapkit.testing`)."
+            "No private wrapkit names (`wrapkit._module`, "
+            "`wrapkit.<module>._private`) in src/ or tests/ (use `wrapkit.testing`)."
         ),
     ),
     ("B8", "W", '`tests/conftest.py` sets `pytest_plugins = ["wrapkit.testing"]`.'),
@@ -289,7 +289,10 @@ RULES: Mapping[str, Rule] = _rules(
     (
         "D1",
         "E",
-        "The wrapkit dependency is a minor range `wrapkit>=X.Y,<X.(Y+1)`, not a URL.",
+        (
+            "The wrapkit dependency is a minor range `wrapkit>=X.Y,<X.(Y+1)`, not a URL. "
+            "Its floor may name a patch release: `wrapkit>=X.Y.Z,<X.(Y+1)`."
+        ),
     ),
     ("D2", "E", "uv.lock resolves wrapkit inside that range."),
     (
@@ -529,7 +532,10 @@ RULES: Mapping[str, Rule] = _rules(
     (
         "X1",
         "W",
-        "Every `[[tool.wrapkit.layout.exceptions]]` entry still matches a finding.",
+        (
+            "Every `[[tool.wrapkit.layout.exceptions]]` entry still matches a finding, of "
+            "this run or of `--release`."
+        ),
     ),
 )
 
@@ -676,11 +682,20 @@ _GATE_TOOLS: dict[str, re.Pattern[str]] = {
 #: The tools J1 requires in CI (ty is I4's concern).
 _CI_REQUIRED = tuple(tool for tool in _GATE_TOOLS if tool != "ty")
 
-_SHARED_CI = re.compile(r"uses:\s*\S+/\.github/workflows/wrapper-ci\.ya?ml@")
+_SHARED_CI = re.compile(r"/\.github/workflows/wrapper-ci\.ya?ml@")
 _SHARED_CI_VERSIONS = ("3.12",)
+#: A YAML ``false``, or the string ``"false"``, which an action's input takes as well.
+_FALSE = re.compile(r"[\"']?false\b", re.IGNORECASE)
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _PY_VERSION = re.compile(r"(?<![\w.])3\.(\d{1,2})(?![\w.])")
+#: A requirement on another package (``pandas>=2.2,<3.0``), whose numbers are
+#: not Python versions.
+_REQUIREMENT = re.compile(
+    r"(?<![\w.-])(?![\w.-]*python)[a-z][\w.-]*(?:\[[^\]]*\])?"
+    r"(?:\s*,?\s*(?:[<>=!~]=|[<>])\s*\d[\w.*]*)+",
+    re.IGNORECASE,
+)
 _RANGE = re.compile(r">=\s*\d+(?:\.\d+)+\s*,\s*<\s*\d+(?:\.\d+)+")
 _LINK_DEF = re.compile(r"^\[([^\]]+)\]:\s*(\S+)")
 _RELEASE = re.compile(r"^## \[(\d+\.\d+\.\d+)\]")
@@ -1114,7 +1129,7 @@ class _Repo:
 
     def text(self, path: str) -> str | None:
         """
-        This method reads a checked file, with its line endings normalised.
+        This method reads a checked file, with its line endings normalised and without a byte-order mark.
 
         Args:
             path (str): Relative path, with ``/``.
@@ -1125,7 +1140,7 @@ class _Repo:
         if path not in self._texts:
             known = path in self._fileset
             self._texts[path] = (
-                (self.root / path).read_text(encoding="utf-8", errors="replace")
+                (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
                 if known
                 else None
             )
@@ -1288,6 +1303,79 @@ def _code_lines(text: str) -> list[tuple[int, str]]:
     return kept
 
 
+def _yaml_values(lines: Sequence[tuple[int, str]], key: str) -> list[str]:
+    """
+    This function collects the values given to a key in a YAML file, at any depth.
+
+    It reads a key on its own line and a key inside a mapping written on one
+    line (``{key: value}``). The lines indented below a key belong to its
+    value: a ``|`` or ``>`` block, or a value split over several lines.
+
+    Args:
+        lines (Sequence[tuple[int, str]]): The file's lines, from
+            :func:`_code_lines`.
+        key (str): The key, or a regular expression that matches it in full.
+
+    Returns:
+        list[str]: One value per occurrence, quotes kept. The lines of a
+        ``|`` block are joined by newlines, the others by spaces.
+    """
+    name = rf"[\"']?{key}[\"']?:"
+    block = re.compile(rf"(\s*(?:-\s+)*){name}(?:\s+(.*))?$")
+    inline = re.compile(rf"[{{,]\s*{name}\s+(\"[^\"]*\"|'[^']*'|[^,}}]*)")
+    values: list[str] = []
+    for index, (_, line) in enumerate(lines):
+        found = block.match(line)
+        if found is None:
+            values.extend(value.strip() for value in inline.findall(line))
+            continue
+        first = (found.group(2) or "").strip()
+        parts = [] if first.startswith(("|", ">")) else [first]
+        for _, inner in lines[index + 1 :]:
+            if inner.strip() and len(inner) - len(inner.lstrip()) <= len(
+                found.group(1)
+            ):
+                break
+            parts.append(inner.strip())
+        joint = "\n" if first.startswith("|") else " "
+        values.append(joint.join(parts).strip())
+    return values
+
+
+def _without_fenced_code(text: str) -> str:
+    """
+    This function blanks the contents of a Markdown text's fenced code blocks, keeping the line numbers.
+
+    Args:
+        text (str): The Markdown text.
+
+    Returns:
+        str: The text; the fences themselves stay. A block in a list item
+        ends with the item at the latest, and the contents of any other
+        block that is never closed stay too.
+    """
+    lines = text.split("\n")
+    kept: list[str] = []
+    fence, depth, opened = "", 0, 0
+    for line in lines:
+        body = line.lstrip()
+        indent = len(line) - len(body)
+        if body and indent < depth:
+            fence, depth = "", 0
+        mark = re.match(r"(`{3,}|~{3,})([^`]*)$", body)
+        if fence and not (
+            mark and mark.group(1).startswith(fence) and not mark.group(2).strip()
+        ):
+            kept.append("")
+            continue
+        if fence:
+            fence, depth = "", 0
+        elif mark:
+            fence, depth, opened = mark.group(1), indent, len(kept) + 1
+        kept.append(line)
+    return "\n".join(kept[:opened] + lines[opened:] if fence else kept)
+
+
 # --------------------------------------------------------------------------- #
 # Checking
 # --------------------------------------------------------------------------- #
@@ -1363,17 +1451,40 @@ def _check_files(ctx: _Context) -> None:
             "tests/fixtures/ has no NOTICE.md stating where its files come from.",
         )
     dependabot = repo.text(".github/dependabot.yml")
+    ecosystems = {
+        value.strip("\"', ")
+        for value in _yaml_values(_code_lines(dependabot or ""), "package-ecosystem")
+    }
     for ecosystem in ("uv", "github-actions"):
-        if dependabot is not None and not re.search(
-            rf"package-ecosystem:\s*[\"']?{ecosystem}[\"']?\s*$",
-            dependabot,
-            re.MULTILINE,
-        ):
+        if dependabot is not None and ecosystem not in ecosystems:
             ctx.add(
                 "A7",
                 ".github/dependabot.yml",
                 f"Dependabot does not cover the {ecosystem!r} ecosystem.",
             )
+
+
+def _module_value(tree: ast.Module | None, name: str) -> tuple[ast.expr, int] | None:
+    """
+    This function finds what a module gives a name at its top level, with or without a type annotation.
+
+    Args:
+        tree (ast.Module | None): The module.
+        name (str): The name, such as ``"__version__"``.
+
+    Returns:
+        tuple[ast.expr, int] | None: The first value and its line, or
+        ``None`` when there is none.
+    """
+    for node in tree.body if tree is not None else ():
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == name for target in targets
+        ):
+            return node.value, node.lineno
+    return None
 
 
 def _base_name(node: ast.expr) -> str:
@@ -1394,7 +1505,7 @@ def _base_name(node: ast.expr) -> str:
     return node.id if isinstance(node, ast.Name) else ""
 
 
-def _classes(repo: _Repo) -> list[tuple[str, ast.ClassDef]]:
+def _classes(repo: _Repo) -> list[tuple[str, ast.ClassDef, set[str]]]:
     """
     This function lists the classes defined in the package.
 
@@ -1402,22 +1513,31 @@ def _classes(repo: _Repo) -> list[tuple[str, ast.ClassDef]]:
         repo (_Repo): The repository.
 
     Returns:
-        list[tuple[str, ast.ClassDef]]: ``(path, class)`` pairs, at any depth.
+        list[tuple[str, ast.ClassDef, set[str]]]: ``(path, class, bases)``
+        for each class, at any depth. ``bases`` holds the last names of its
+        base classes; one imported under another name (``import BaseClient
+        as Base``) is there under both.
     """
-    found: list[tuple[str, ast.ClassDef]] = []
+    found: list[tuple[str, ast.ClassDef, set[str]]] = []
     for path in repo.under(f"src/{repo.pkg}/", ".py"):
-        tree = repo.module(path)
-        if tree is not None:
-            found.extend(
-                (path, node)
-                for node in ast.walk(tree)
-                if isinstance(node, ast.ClassDef)
-            )
+        nodes = list(ast.walk(repo.module(path) or ast.Module([], [])))
+        imported = {
+            alias.asname: alias.name
+            for node in nodes
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if alias.asname
+        }
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                bases = {_base_name(base) for base in node.bases}
+                bases |= {imported[name] for name in bases if name in imported}
+                found.append((path, node, bases))
     return found
 
 
 def _subclasses(
-    classes: Sequence[tuple[str, ast.ClassDef]],
+    classes: Sequence[tuple[str, ast.ClassDef, set[str]]],
     roots: frozenset[str],
     *,
     suffixes: tuple[str, ...] = (),
@@ -1426,32 +1546,30 @@ def _subclasses(
     This function finds the classes that derive, in the package, from some root classes.
 
     Args:
-        classes (Sequence[tuple[str, ast.ClassDef]]): The package's classes.
+        classes (Sequence[tuple[str, ast.ClassDef, set[str]]]): The
+            package's classes, from :func:`_classes`.
         roots (frozenset[str]): Names of the root classes.
         suffixes (tuple[str, ...]): A base whose name ends with one of these
             also counts as a root.
 
     Returns:
-        list[tuple[str, ast.ClassDef]]: The derived classes.
+        list[tuple[str, ast.ClassDef]]: The derived classes, one that takes
+        the name of a root class among them.
     """
     known = set(roots)
-    changed = True
-    while changed:
-        changed = False
-        for _, node in classes:
-            if node.name in known:
-                continue
+    while True:
+        derived = [
+            (path, node)
+            for path, node, bases in classes
             if any(
                 name in known or (suffixes and name.endswith(suffixes))
-                for name in map(_base_name, node.bases)
-            ):
-                known.add(node.name)
-                changed = True
-    return [
-        (path, node)
-        for path, node in classes
-        if node.name in known and node.name not in roots
-    ]
+                for name in bases
+            )
+        ]
+        names = {node.name for _, node in derived}
+        if names <= known:
+            return derived
+        known |= names
 
 
 def _check_package(ctx: _Context) -> None:
@@ -1630,7 +1748,7 @@ def _check_wrapkit_use(ctx: _Context) -> None:
     repo = ctx.repo
     if not repo.config.wrapkit:
         return
-    private = re.compile(r"\bwrapkit\.[a-z]\w*\._[A-Za-z]\w*")
+    private = re.compile(r"\bwrapkit(?:\.[a-z]\w*)?\._[A-Za-z]\w*")
     for path in repo.under("src/", ".py") + repo.under("tests/", ".py"):
         text = repo.text(path) or ""
         for found in private.finditer(text):
@@ -1642,8 +1760,9 @@ def _check_wrapkit_use(ctx: _Context) -> None:
             )
         tree = repo.module(path)
         for node in ast.walk(tree) if tree is not None else ():
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
-                "wrapkit."
+            # `from wrapkit._module import ...` is a match of the pattern above.
+            if isinstance(node, ast.ImportFrom) and re.fullmatch(
+                r"wrapkit(?:\.[a-z]\w*)*", node.module or ""
             ):
                 for alias in node.names:
                     if alias.name.startswith("_") and not alias.name.startswith("__"):
@@ -1783,21 +1902,38 @@ def _check_layout_section(ctx: _Context) -> None:
             )
 
 
-def _minor_range(spec: str) -> tuple[int, int] | None:
+def _release_number(text: str) -> tuple[int, int, int]:
     """
-    This function reads a minor range ``>=X.Y,<X.(Y+1)``.
+    This function reads a version's major, minor and patch numbers.
 
     Args:
-        spec (str): The version specifier, spaces allowed.
+        text (str): A version such as ``"0.8.1"`` or ``"0.8"``.
 
     Returns:
-        tuple[int, int] | None: ``(X, Y)``, or ``None`` for any other form.
+        tuple[int, int, int]: The numbers, 0 for one that is not given.
     """
-    found = re.fullmatch(r">=(\d+)\.(\d+),<(\d+)\.(\d+)", spec.replace(" ", ""))
+    major, minor, patch = (*_version(text), 0, 0, 0)[:3]
+    return major, minor, patch
+
+
+def _minor_range(spec: str) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
+    """
+    This function reads a minor range ``>=X.Y,<X.(Y+1)`` or ``>=X.Y.Z,<X.(Y+1)``.
+
+    Args:
+        spec (str): The version specifier, spaces allowed. The ceiling may
+            end in ``.0``.
+
+    Returns:
+        tuple[tuple[int, int, int], tuple[int, int, int]] | None: The floor
+        and the excluded ceiling, or ``None`` for any other form.
+    """
+    version = r"(\d+\.\d+(?:\.\d+)?)"
+    found = re.fullmatch(rf">={version},<{version}", spec.replace(" ", ""))
     if not found:
         return None
-    major, minor, upper_major, upper_minor = map(int, found.groups())
-    return (major, minor) if (upper_major, upper_minor) == (major, minor + 1) else None
+    floor, ceiling = map(_release_number, found.groups())
+    return (floor, ceiling) if ceiling == (floor[0], floor[1] + 1, 0) else None
 
 
 def _check_wrapkit_pin(ctx: _Context) -> None:
@@ -1830,16 +1966,15 @@ def _check_wrapkit_pin(ctx: _Context) -> None:
         ctx.add(
             "D1",
             "pyproject.toml",
-            f"{requirement!r} is not a minor range wrapkit>=X.Y,<X.(Y+1) from PyPI.",
+            f"{requirement!r} is not a minor range wrapkit>=X.Y,<X.(Y+1) from PyPI (the floor may be X.Y.Z).",
             line,
         )
         return
-    lower, upper = bounds, (bounds[0], bounds[1] + 1)
+    lower, upper = bounds
     _check_wrapkit_lock(ctx, lower, upper, spec)
     stated = spec.replace(" ", "")
     _check_stated_ranges(ctx, stated)
-    running = _version(wrapkit.__version__)[:2]
-    if not lower <= running < upper:
+    if not lower <= _release_number(wrapkit.__version__) < upper:
         ctx.add(
             "D4",
             "pyproject.toml",
@@ -1875,20 +2010,20 @@ def _check_stated_ranges(ctx: _Context, stated: str) -> None:
 
 
 def _check_wrapkit_lock(
-    ctx: _Context, lower: tuple[int, int], upper: tuple[int, int], spec: str
+    ctx: _Context, lower: tuple[int, int, int], upper: tuple[int, int, int], spec: str
 ) -> None:
     """
     This function checks rule D2: uv.lock resolves wrapkit inside the range.
 
     Args:
         ctx (_Context): The run.
-        lower (tuple[int, int]): The range's floor.
-        upper (tuple[int, int]): Its excluded ceiling.
+        lower (tuple[int, int, int]): The range's floor.
+        upper (tuple[int, int, int]): Its excluded ceiling.
         spec (str): The range, for the message.
     """
     locked = _locked_versions(ctx.repo).get("wrapkit")
     if ctx.repo.has("uv.lock") and (
-        locked is None or not lower <= _version(locked)[:2] < upper
+        locked is None or not lower <= _release_number(locked) < upper
     ):
         ctx.add(
             "D2",
@@ -1974,7 +2109,7 @@ class _Changelog:
 
 def _parse_changelog(text: str) -> _Changelog:
     """
-    This function reads a Keep a Changelog file.
+    This function reads a Keep a Changelog file, leaving out what its fenced code blocks hold.
 
     Args:
         text (str): The CHANGELOG.
@@ -1986,7 +2121,7 @@ def _parse_changelog(text: str) -> _Changelog:
         title=text.lstrip().startswith("# Changelog\n") or text.strip() == "# Changelog"
     )
     section = ""
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_without_fenced_code(text).splitlines(), start=1):
         link = _LINK_DEF.match(line)
         if link:
             log.links[link.group(1).lower()] = (link.group(2), number)
@@ -2059,19 +2194,13 @@ def _init_version(repo: _Repo) -> tuple[str | None, int]:
         tuple[str | None, int]: The string literal (``None`` when it is not
         one) and its line.
     """
-    tree = repo.module(f"src/{repo.pkg}/__init__.py")
-    for node in tree.body if tree is not None else ():
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "__version__"
-            for target in node.targets
-        ):
-            value = node.value
-            return (
-                value.value
-                if isinstance(value, ast.Constant) and isinstance(value.value, str)
-                else None
-            ), node.lineno
-    return None, 1
+    found = _module_value(repo.module(f"src/{repo.pkg}/__init__.py"), "__version__")
+    if found is None:
+        return None, 1
+    value, line = found
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value, line
+    return None, line
 
 
 def _check_versions(ctx: _Context) -> None:
@@ -2394,6 +2523,10 @@ def _foreign(url: str, repo: _Repo) -> str | None:
                 name.lower(),
             ),
             (rf"{re.escape(owner)}\.github\.io/([\w.-]+)", name.lower()),
+            (
+                rf"img\.shields\.io/github/[\w/-]+?/{re.escape(owner)}/([\w.-]+?)(?:\.svg)?(?:[/?]|$)",
+                name.lower(),
+            ),
         ]
     for pattern, own in checks:
         found = re.search(pattern, url, re.IGNORECASE)
@@ -2518,25 +2651,59 @@ def _match_badges(
     return matched
 
 
-def _directives(text: str) -> list[tuple[str, int, dict[str, str]]]:
+@dataclasses.dataclass(frozen=True)
+class _Directive:
     """
-    This function reads the ``autoclass`` directives of an RST file and their options.
+    This class holds an ``autoclass`` or ``automodule`` directive of an RST file.
+
+    Attributes:
+        kind (str): ``"autoclass"`` or ``"automodule"``.
+        target (str): The class or module it documents.
+        line (int): Its line.
+        options (dict[str, str]): Its options; one continued on the next
+            lines is joined with spaces.
+    """
+
+    kind: str
+    target: str
+    line: int
+    options: dict[str, str]
+
+    def names(self, option: str) -> list[str]:
+        """
+        This method splits an option that lists names.
+
+        Args:
+            option (str): ``"members"`` or ``"exclude-members"``.
+
+        Returns:
+            list[str]: The names, separated by commas or spaces in the file.
+        """
+        return [
+            name for name in re.split(r"[\s,]+", self.options.get(option, "")) if name
+        ]
+
+
+def _directives(text: str) -> list[_Directive]:
+    """
+    This function reads the ``autoclass`` and ``automodule`` directives of an RST file.
 
     Args:
         text (str): The RST file.
 
     Returns:
-        list[tuple[str, int, dict[str, str]]]: ``(target, line, options)``;
-        an option continued on the next lines is joined with spaces.
+        list[_Directive]: The directives, in order.
     """
-    found: list[tuple[str, int, dict[str, str]]] = []
+    found: list[_Directive] = []
     options: dict[str, str] | None = None
     option = ""
     for number, line in enumerate(text.splitlines(), start=1):
-        directive = re.match(r"\.\.\s+autoclass::\s*(\S+)", line)
+        directive = re.match(r"\.\.\s+(autoclass|automodule)::\s*(\S+)", line)
         if directive:
             options = {}
-            found.append((directive.group(1), number, options))
+            found.append(
+                _Directive(directive.group(1), directive.group(2), number, options)
+            )
             continue
         if options is None or not line.startswith((" ", "\t")) or not line.strip():
             options = None
@@ -2550,12 +2717,62 @@ def _directives(text: str) -> list[tuple[str, int, dict[str, str]]]:
     return found
 
 
+def _module_members(repo: _Repo, module: str) -> set[str]:
+    """
+    This function lists what ``automodule`` documents of a module of the package.
+
+    Args:
+        repo (_Repo): The repository.
+        module (str): The module (``example.client``).
+
+    Returns:
+        set[str]: The names in its ``__all__``, or else the public classes it
+        defines.
+    """
+    base = f"src/{module.replace('.', '/')}"
+    tree = repo.module(f"{base}.py") or repo.module(f"{base}/__init__.py")
+    exported = _module_value(tree, "__all__")
+    if exported is not None:
+        return {
+            str(item.value)
+            for item in ast.walk(exported[0])
+            if isinstance(item, ast.Constant)
+        }
+    return {
+        node.name
+        for node in (tree.body if tree is not None else ())
+        if isinstance(node, ast.ClassDef) and not node.name.startswith("_")
+    }
+
+
+def _documents(repo: _Repo, directive: _Directive, name: str) -> bool:
+    """
+    This function tells whether a directive documents a class with its members.
+
+    Args:
+        repo (_Repo): The repository.
+        directive (_Directive): The directive.
+        name (str): The class's name.
+
+    Returns:
+        bool: True for the class's own ``autoclass``, or an ``automodule``
+        that shows it, with ``:members:``.
+    """
+    if "members" not in directive.options:
+        return False
+    if directive.kind == "autoclass":
+        return directive.target.rsplit(".", 1)[-1] == name
+    shown = directive.names("members") or _module_members(repo, directive.target)
+    return name in shown and name not in directive.names("exclude-members")
+
+
 def _check_api_docs(ctx: _Context) -> None:
     """
     This function checks rules H1 and H2: the client's API page and its ``:exclude-members:`` line.
 
     H1: the page renders no settings attribute. H2: its ``:exclude-members:``
-    line is exactly ``SETTINGS_ATTRIBUTES``.
+    line is exactly ``SETTINGS_ATTRIBUTES``; that of an ``automodule`` may
+    name other members of the module too.
 
     Args:
         ctx (_Context): The run.
@@ -2567,15 +2784,15 @@ def _check_api_docs(ctx: _Context) -> None:
     directives = _directives(text)
     recommended = list(SETTINGS_ATTRIBUTES)
     for _, node in _subclasses(_classes(repo), _CLIENT_BASES):
-        for target, line, options in directives:
-            if target.rsplit(".", 1)[-1] != node.name or "members" not in options:
+        for directive in directives:
+            if not _documents(repo, directive, node.name):
                 continue
-            excluded = [
-                name
-                for name in re.split(r"[\s,]+", options.get("exclude-members", ""))
-                if name
-            ]
-            if "inherited-members" in options:
+            shown = directive.target
+            excluded = directive.names("exclude-members")
+            if directive.kind == "automodule":
+                shown = f"{shown}.{node.name}"
+                excluded = [name for name in excluded if name in recommended]
+            if "inherited-members" in directive.options:
                 rendered = [name for name in recommended if name not in excluded]
             else:
                 assigned = _assigned(node)
@@ -2588,15 +2805,15 @@ def _check_api_docs(ctx: _Context) -> None:
                 ctx.add(
                     "H1",
                     "docs/api.rst",
-                    f"{target} renders the settings attributes {', '.join(rendered)}; add them to :exclude-members:.",
-                    line,
+                    f"{shown} renders the settings attributes {', '.join(rendered)}; add them to :exclude-members:.",
+                    directive.line,
                 )
             if excluded != recommended:
                 ctx.add(
                     "H2",
                     "docs/api.rst",
-                    f"The :exclude-members: line of {target} is not the one the wrapkit.client module docstring recommends.",
-                    line,
+                    f"The :exclude-members: line of {shown} is not the one the wrapkit.client module docstring recommends.",
+                    directive.line,
                 )
 
 
@@ -2620,6 +2837,34 @@ def _assigned(node: ast.ClassDef) -> set[str]:
         elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
             names.add(item.target.id)
     return names
+
+
+def _group_requirements(groups: Mapping[str, Any], name: str) -> set[str]:
+    """
+    This function lists the distributions a dependency group installs.
+
+    Args:
+        groups (Mapping[str, Any]): The ``[dependency-groups]`` table.
+        name (str): The group.
+
+    Returns:
+        set[str]: Normalised names, with those of the groups it includes
+        (``{include-group = "..."}``).
+    """
+    by_name = {_norm(key): value for key, value in groups.items()}
+    found: set[str] = set()
+    seen: set[str] = set()
+    pending = [name]
+    while pending:
+        group = _norm(pending.pop())
+        items = by_name.get(group) if group not in seen else None
+        seen.add(group)
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, str):
+                found.add(_requirement_name(item))
+            elif isinstance(item, dict):
+                pending.append(str(item.get("include-group", "")))
+    return found
 
 
 def _check_pyproject(ctx: _Context) -> None:
@@ -2669,11 +2914,7 @@ def _check_pyproject(ctx: _Context) -> None:
             "There is no docs dependency group.",
             repo.toml_line("dependency-groups"),
         )
-    dev = {
-        _requirement_name(item)
-        for item in _get(data, "dependency-groups", "dev") or []
-        if isinstance(item, str)
-    }
+    dev = _group_requirements(_get(data, "dependency-groups") or {}, "dev")
     missing = [tool for tool in _DEV_TOOLS if tool not in dev]
     if missing:
         ctx.add(
@@ -2778,7 +3019,15 @@ def _check_project_metadata(ctx: _Context) -> None:
         )
     addopts = _get(data, "tool", "pytest", "ini_options", "addopts")
     shown = " ".join(addopts) if isinstance(addopts, list) else str(addopts or "")
-    if repo.has("tests/test_live.py") and not re.search(r"not\s+live\b", shown):
+    # `not live`, or `not (...)` with live among names joined by `or`.
+    deselected = [
+        name.strip()
+        for group in re.findall(r"\bnot\s*\(([^()]*)\)", shown)
+        for name in re.split(r"\bor\b", group)
+    ]
+    if repo.has("tests/test_live.py") and not (
+        re.search(r"not\s+live\b", shown) or "live" in deselected
+    ):
         ctx.add(
             "I9",
             "pyproject.toml",
@@ -2815,26 +3064,39 @@ def _run_commands(text: str) -> list[str]:
         text (str): The workflow.
 
     Returns:
-        list[str]: One string per step (a block's lines joined by newlines).
+        list[str]: One string per step (a ``|`` block's lines joined by
+        newlines).
     """
-    commands: list[str] = []
-    lines = _code_lines(text)
-    for index, (_, line) in enumerate(lines):
-        found = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", line)
-        if not found:
-            continue
-        value = found.group(2).strip()
-        if not value.startswith(("|", ">")):
-            commands.append(value)
-            continue
-        indent = len(found.group(1))
-        block: list[str] = []
-        for _, inner in lines[index + 1 :]:
-            if inner.strip() and len(inner) - len(inner.lstrip()) <= indent:
-                break
-            block.append(inner.strip())
-        commands.append("\n".join(block))
-    return commands
+    return _yaml_values(_code_lines(text), "run")
+
+
+def _gate_tools(commands: str) -> set[str]:
+    """
+    This function finds the gate tools some shell commands run.
+
+    Args:
+        commands (str): The commands; one may go on after a backslash at the
+            end of a line.
+
+    Returns:
+        set[str]: Their names in ``_GATE_TOOLS``.
+    """
+    joined = commands.replace("\\\n", " ")
+    return {tool for tool, pattern in _GATE_TOOLS.items() if pattern.search(joined)}
+
+
+def _python_versions(text: str) -> set[str]:
+    """
+    This function finds the Python versions a workflow's text names.
+
+    Args:
+        text (str): A line or a value.
+
+    Returns:
+        set[str]: ``3.N`` versions; the numbers of a requirement on another
+        package (``pandas>=2.2,<3.0``) are not among them.
+    """
+    return {f"3.{minor}" for minor in _PY_VERSION.findall(_REQUIREMENT.sub(" ", text))}
 
 
 def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
@@ -2856,27 +3118,27 @@ def _ci_runs(repo: _Repo) -> tuple[set[str], set[str]] | None:
     text = repo.text(".github/workflows/ci.yml")
     if text is None:
         return None
-    commands = "\n".join(_run_commands(text))
-    tools = {tool for tool, pattern in _GATE_TOOLS.items() if pattern.search(commands)}
-    code = [line for _, line in _code_lines(text)]
+    tools = _gate_tools("\n".join(_run_commands(text)))
+    lines = _code_lines(text)
     versions = {
-        f"3.{minor}"
-        for line in code
+        version
+        for _, line in lines
         if "python" in line.lower() or line.strip().startswith("-")
-        for minor in _PY_VERSION.findall(line)
+        for version in _python_versions(line)
     }
-    if _SHARED_CI.search(text):
+    for value in _yaml_values(lines, r"(?i:[\w-]*python[\w-]*)"):
+        if value.startswith("["):  # a list, which may go on over several lines
+            versions |= _python_versions(value)
+    if any(_SHARED_CI.search(value) for value in _yaml_values(lines, "uses")):
         # Every gate tool, less those the caller turns off (`ty: false`, say).
         tools |= {
             tool
             for tool in _GATE_TOOLS
-            if not re.search(rf"^\s*{re.escape(tool)}:\s*false\b", text, re.MULTILINE)
+            if not any(map(_FALSE.match, _yaml_values(lines, tool)))
         }
-        listed = re.search(r"^\s*python-versions:\s*(.+)$", text, re.MULTILINE)
+        listed = _yaml_values(lines, "python-versions")
         versions |= (
-            {f"3.{minor}" for minor in _PY_VERSION.findall(listed.group(1))}
-            if listed
-            else set(_SHARED_CI_VERSIONS)
+            _python_versions(" ".join(listed)) if listed else set(_SHARED_CI_VERSIONS)
         )
     return tools, versions
 
@@ -2904,8 +3166,7 @@ def _quality_gate(repo: _Repo) -> tuple[set[str], int] | None:
     if section is None or block is None:
         return None
     code = "\n".join(line for _, line in _code_lines(block.group(1)))
-    tools = {tool for tool, pattern in _GATE_TOOLS.items() if pattern.search(code)}
-    return tools, text.count("\n", 0, section.start(1) + block.start()) + 1
+    return _gate_tools(code), text.count("\n", 0, section.start(1) + block.start()) + 1
 
 
 def _classifier_versions(repo: _Repo) -> set[str]:
@@ -2996,7 +3257,7 @@ def _check_workflows(ctx: _Context) -> None:
             continue
         text = repo.text(path) or ""
         lines = _code_lines(text)
-        if not any(re.match(r"^\s*permissions:", line) for _, line in lines):
+        if not _yaml_values(lines, "permissions"):
             ctx.add("J4", path, "The workflow sets no permissions:.")
         for index, (number, line) in enumerate(lines):
             found = re.match(r"^(\s*)(?:-\s+)?uses:\s*[\"']?([^\"'\s]+)", line)
@@ -3030,17 +3291,18 @@ def _sets_no_credentials(lines: Sequence[tuple[int, str]], indent: int) -> bool:
         indent (int): The indent of its ``uses:`` key's line.
 
     Returns:
-        bool: True when the step's own lines set it.
+        bool: True when the step's own lines set it, to ``false`` or to the
+        string ``"false"``.
     """
-    for _, line in lines:
+    step: list[tuple[int, str]] = []
+    for number, line in lines:
         if not line.strip():
             continue
         depth = len(line) - len(line.lstrip())
         if depth < indent or (depth == indent and line.lstrip().startswith("-")):
-            return False
-        if re.match(r"^\s*persist-credentials:\s*false\b", line):
-            return True
-    return False
+            break
+        step.append((number, line))
+    return any(map(_FALSE.match, _yaml_values(step, "persist-credentials")))
 
 
 def _check_pre_commit(ctx: _Context) -> None:
@@ -3106,7 +3368,9 @@ def _check_other(ctx: _Context) -> None:
             continue
         headings = [
             heading.strip().lower()
-            for heading in re.findall(r"^#+\s+(.+)$", text, re.MULTILINE)
+            for heading in re.findall(
+                r"^#+\s+(.+)$", _without_fenced_code(text), re.MULTILINE
+            )
         ]
         for section in wanted:
             if section == "Request limits" and repo.config.tool:
@@ -3236,6 +3500,33 @@ def _selected(rule: str, select: Sequence[str], ignore: Sequence[str]) -> bool:
     return (not select or any(map(named, select))) and not any(map(named, ignore))
 
 
+def _waived(
+    findings: Iterable[Finding],
+    waivers: Sequence[_Waiver],
+) -> tuple[list[Finding], set[int]]:
+    """
+    This function takes out the findings a repository's exceptions cover.
+
+    Args:
+        findings (Iterable[Finding]): Findings.
+        waivers (Sequence[_Waiver]): The exceptions; the first that covers a
+            finding is the one used.
+
+    Returns:
+        tuple[list[Finding], set[int]]: The findings left, and the
+        ``index`` of each exception used.
+    """
+    kept: list[Finding] = []
+    used: set[int] = set()
+    for finding in findings:
+        waiver = next((waiver for waiver in waivers if waiver.covers(finding)), None)
+        if waiver is None:
+            kept.append(finding)
+        else:
+            used.add(waiver.index)
+    return kept, used
+
+
 def check(
     path: str | os.PathLike[str] = ".",
     *,
@@ -3262,7 +3553,8 @@ def check(
 
     Returns:
         list[Finding]: The findings left after the repository's exceptions,
-        plus X1 for each exception that matched none, sorted by path and line.
+        plus X1 for each exception that matches none, in this run or in
+        release mode, sorted by path and line.
 
     Raises:
         LayoutError: For a missing directory, git missing or ``path``
@@ -3277,25 +3569,23 @@ def check(
     select = _rule_ids(select, "--select")
     repo = _Repo(root, _git_files(root) if git else _walked_files(root))
     ignore = (*_rule_ids(ignore, "--ignore"), *repo.config.ignore)
-    ctx = _Context(
-        repo,
-        release=release or tag is not None,
-        tag=tag.removeprefix("v") if tag else None,
-    )
-    for run in _CHECKS:
-        run(ctx)
-    kept: list[Finding] = []
-    used: set[int] = set()
-    for finding in ctx.findings:
-        if not _selected(finding.rule, select, ignore):
-            continue
-        waiver = next(
-            (waiver for waiver in repo.config.waivers if waiver.covers(finding)), None
-        )
-        if waiver is None:
-            kept.append(finding)
-        else:
-            used.add(waiver.index)
+
+    def found(*, release: bool, tag: str | None = None) -> list[Finding]:
+        ctx = _Context(repo, release, tag.removeprefix("v") if tag else None)
+        for run in _CHECKS:
+            run(ctx)
+        return [
+            finding
+            for finding in ctx.findings
+            if _selected(finding.rule, select, ignore)
+        ]
+
+    release = release or tag is not None
+    waivers = repo.config.waivers
+    kept, used = _waived(found(release=release, tag=tag), waivers)
+    if not release and len(used) < len(waivers):
+        # Release mode reports more, and an exception for that is not stale.
+        used |= _waived(found(release=True), waivers)[1]
     headers = [
         number
         for number, line in enumerate(
@@ -3303,7 +3593,7 @@ def check(
         )
         if re.match(r"^\[\[\s*tool\.wrapkit\.layout\.exceptions\s*\]\]", line)
     ]
-    for waiver in repo.config.waivers:
+    for waiver in waivers:
         if (
             waiver.index not in used
             and _selected(waiver.rule, select, ignore)
@@ -3535,6 +3825,24 @@ def _info(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _print(text: str) -> None:
+    """
+    This function writes text to stdout, whatever characters it holds.
+
+    A message quotes headings and file names, and a redirected stdout may
+    lack a character of theirs (on Windows it is often cp1252). Each such
+    character is then written as a backslash escape.
+
+    Args:
+        text (str): The text.
+    """
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding
+        sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """
     This function runs the command line.
@@ -3573,7 +3881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LayoutError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
-    sys.stdout.write(_report(findings, args.output))
+    _print(_report(findings, args.output))
     failing = {"error", "warning"} if args.strict else {"error"}
     return 1 if any(finding.severity in failing for finding in findings) else 0
 

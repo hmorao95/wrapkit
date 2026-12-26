@@ -20,7 +20,7 @@ The modules, each importable on its own:
 * :mod:`wrapkit.io`: write a frame to CSV, Excel, Parquet or JSON by extension,
   byte for byte the same on every run and OS, optionally with a provenance
   record beside it; a format-free digest of a frame's content.
-* :mod:`wrapkit.provenance`: a record of every answer a client received (URL,
+* :mod:`wrapkit.provenance`: a record of the answers a client accepted (URL,
   time, hashes) and the record file written next to a dataset.
 * :mod:`wrapkit.snapshot`: an archive of raw answers that a client records to
   and replays from, without the network or an API key.
