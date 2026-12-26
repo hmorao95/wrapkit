@@ -17,7 +17,9 @@ headers and whether the answer came from the network, the disk cache or a
 stored snapshot. :func:`retrieval` builds one from a request and its answer, a
 :class:`Recorder` keeps the ones a client made in order, and :func:`attach`
 stores them in a DataFrame's ``attrs`` so they travel with the data
-(:func:`retrievals_of` reads them back).
+(:func:`retrievals_of` reads them back). A Parquet file keeps them without
+their times (see :func:`~wrapkit.io.write_frame`); the record beside it has
+the times.
 
 When a frame is saved, :func:`write_record` writes a small JSON file next to
 it (``data.csv`` gets ``data.csv.provenance.json``) with the hash of the saved
@@ -34,11 +36,12 @@ import dataclasses  # For the frozen Retrieval and Record classes
 import hashlib  # For the SHA-256 hashes of bodies, answers and data files
 import importlib.metadata  # For the installed package versions
 import json  # For hashing request bodies and the record file
-import os  # For opening the temp file descriptor (os.fdopen)
+import logging  # For the warning about requests whose time is not known
+import os  # For telling Windows, where a file takes the rights of its folder
 import platform  # For the Python version in the environment
 import re  # For the pattern a retrieval time must match
+import shutil  # For giving a record the access rights of its data file
 import sys  # For the platform name in the environment
-import tempfile  # For the temp file a record is written through
 import threading  # For the lock that guards a Recorder
 from collections.abc import Mapping  # For telling header and body mappings apart
 from datetime import UTC, datetime  # For the current UTC time and its validation
@@ -52,6 +55,10 @@ from typing import (
 )  # For type hints and casts
 from urllib.parse import unquote_plus  # For decoding query parameter names
 
+from wrapkit._files import (
+    retry_while_in_use,  # For reading a data file another program has open
+    write_atomic,  # For writing a record in full or not at all
+)
 from wrapkit._urls import without_user_info  # For leaving a password out of a URL
 
 if TYPE_CHECKING:
@@ -70,6 +77,7 @@ __all__ = [
     "attach",
     "environment",
     "read_record",
+    "record_matches",
     "record_path",
     "retrieval",
     "retrievals_of",
@@ -89,6 +97,15 @@ ATTR: str = "wrapkit.provenance"
 
 #: What :func:`record_path` appends to a data file's name.
 RECORD_SUFFIX: str = ".provenance.json"
+
+# What a refused write says: of a folder, and of the file to replace.
+CANNOT_CREATE = "Cannot create a file in this folder"
+CANNOT_REPLACE = (
+    "Cannot replace the file: it is open in another program, or you may not write to it"
+)
+
+# The logger of the warning about requests whose time is not known.
+_LOGGER = logging.getLogger("wrapkit.provenance")
 
 # The format of a retrieval time: ISO 8601 in UTC, to the second.
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -112,13 +129,15 @@ class Retrieval:
             ``None`` when there was none.
         status (int): The HTTP status code.
         retrieved_at (str): When the answer was received, ISO 8601 in UTC to
-            the second (``"2026-12-19T10:15:30Z"``).
+            the second (``"2026-12-19T10:15:30Z"``). Empty when it is not
+            known, as for data read from a Parquet file.
         content_sha256 (str): SHA-256 hex digest of the raw answer bytes.
         size (int): Length of the answer in bytes.
         last_modified (str | None): The answer's ``Last-Modified`` header.
         etag (str | None): The answer's ``ETag`` header.
         source (Source): Whether the answer came from the network, the disk
-            cache or a snapshot.
+            cache or a snapshot. Always ``"network"`` for data read from a
+            Parquet file.
         client (str | None): The client that made the request, such as
             ``"pyfred-client 1.2.0"``.
     """
@@ -172,7 +191,8 @@ class Retrieval:
             msg = f"{where} must be a JSON object, not {type(data).__name__}."
             raise ValueError(msg)  # ruff: ignore[type-check-without-type-error] - malformed content, not a misuse
         retrieved_at = _text(data, "retrieved_at", where)
-        _check_time(retrieved_at, "retrieved_at")
+        if retrieved_at:
+            _check_time(retrieved_at, "retrieved_at")
         source = _text(data, "source", where)
         if source not in get_args(Source):
             msg = f"{where} has an unknown 'source' {source!r}."
@@ -407,11 +427,14 @@ class Recorder:
 
     :meth:`mark` and :meth:`since` pick out the retrievals of one call: take a
     mark before the call and ask for what was recorded since afterwards.
+    Another part of the program may empty the log in between: a mark counts
+    the retrievals ever recorded, so it still holds after :meth:`clear`.
     """
 
     def __init__(self) -> None:
         """This method starts an empty log."""
         self._items: list[Retrieval] = []
+        self._cleared = 0  # how many retrievals clear() has removed
         self._lock = threading.Lock()
 
     def record(self, item: Retrieval) -> None:
@@ -436,13 +459,13 @@ class Recorder:
 
     def mark(self) -> int:
         """
-        This method returns how many retrievals have been recorded so far.
+        This method returns how many retrievals have been recorded so far, those since cleared included.
 
         Returns:
             int: A mark to pass to :meth:`since`.
         """
         with self._lock:
-            return len(self._items)
+            return self._cleared + len(self._items)
 
     def since(self, mark: int) -> tuple[Retrieval, ...]:
         """
@@ -453,7 +476,7 @@ class Recorder:
 
         Returns:
             tuple[Retrieval, ...]: The retrievals recorded after it, oldest
-            first; empty when the log was cleared since.
+            first, without those :meth:`clear` has removed.
 
         Raises:
             ValueError: When ``mark`` is negative.
@@ -462,11 +485,12 @@ class Recorder:
             msg = f"A mark is a count of retrievals and cannot be negative, not {mark}."
             raise ValueError(msg)
         with self._lock:
-            return tuple(self._items[mark:])
+            return tuple(self._items[max(0, mark - self._cleared) :])
 
     def clear(self) -> None:
         """This method empties the log."""
         with self._lock:
+            self._cleared += len(self._items)
             self._items.clear()
 
     def __len__(self) -> int:
@@ -491,7 +515,13 @@ def session_recorder() -> Recorder:
     It holds the answers of every client, including those a wrapper builds
     internally, so a data-build script can collect the retrievals behind a
     dataset without access to the clients: take a :meth:`Recorder.mark`
-    before the calls and pass :meth:`Recorder.since` to :func:`write_record`.
+    before the calls and give what :meth:`Recorder.since` returns to
+    :func:`~wrapkit.io.write_frame` as its ``record``. Where a method of the
+    wrapper writes the file, call :func:`write_record` after it. When that
+    file is built again with other data, a warning first says that the old
+    record does not describe it; :func:`write_record` then replaces the
+    record.
+
     The log grows for the life of the process; :meth:`Recorder.clear` empties
     it.
 
@@ -545,6 +575,29 @@ def retrievals_of(frame: pd.DataFrame) -> tuple[Retrieval, ...]:
         msg = f"frame.attrs[{ATTR!r}] must be a list of retrievals, not {type(stored).__name__}."
         raise ValueError(msg)  # ruff: ignore[type-check-without-type-error] - malformed content, not a misuse
     return tuple(Retrieval.from_dict(entry) for entry in stored)
+
+
+def without_times(entries: object) -> object:
+    """
+    This function removes what differs between two runs that get the same answers from a frame's stored retrievals.
+
+    That is when each answer was received, and whether it came from the
+    network, the cache or a snapshot. :func:`~wrapkit.io.write_frame` puts
+    the result in a Parquet file, so the same data give the same bytes.
+
+    Args:
+        entries (object): The ``attrs`` entry :func:`attach` stores.
+
+    Returns:
+        object: The entries with an empty ``retrieved_at`` and ``"network"``,
+        where every answer first came from, as their ``source``; ``entries``
+        itself when it is not a list of dicts.
+    """
+    if not isinstance(entries, list | tuple) or not all(
+        isinstance(entry, dict) for entry in entries
+    ):
+        return entries
+    return [{**entry, "retrieved_at": "", "source": "network"} for entry in entries]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -629,7 +682,16 @@ def write_record(
     The record (see :func:`record_path`) is UTF-8 JSON indented by two spaces,
     with ``\n`` line endings on every system and a final newline. It is
     written to a temporary file in the same folder first and then renamed, so
-    a reader never sees half a record. A retrieval listed twice is written once.
+    a reader never sees half a record. If Windows refuses that because another
+    program has the old record open, it tries again for up to a second. Those
+    who may read the data file may read the record too. A retrieval listed
+    twice is written once.
+
+    Retrievals taken from a Parquet file (:func:`retrievals_of` the frame read
+    from it) have no time and no true source. The record then lacks them too,
+    and a warning on the ``wrapkit.provenance`` logger says so. The record
+    beside the Parquet file has both: pass
+    ``read_record("data.parquet").retrievals`` instead.
 
     Args:
         data_path (str | Path): The data file; it must exist.
@@ -648,6 +710,9 @@ def write_record(
 
     Raises:
         FileNotFoundError: When ``data_path`` is not an existing file.
+        PermissionError: When the folder refuses new files, or the old record
+            stays open in another program or may not be replaced. The old
+            record then stays as it was.
         ValueError: When ``extra`` cannot be encoded as JSON.
     """
     path = Path(data_path)
@@ -674,18 +739,25 @@ def write_record(
     except (TypeError, ValueError) as exc:
         msg = f"The provenance record cannot be encoded as JSON: {exc}"
         raise ValueError(msg) from exc
-    fd, name = tempfile.mkstemp(
-        dir=target.parent, prefix=f"{target.name}.", suffix=".tmp"
-    )
-    temp = Path(name)
     try:
-        # Bytes, not text mode: Windows would turn every "\n" into "\r\n".
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(text.encode("utf-8"))
-        temp.replace(target)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
+        # Bytes, not text: Windows would turn every "\n" into "\r\n".
+        write_atomic(target, text.encode("utf-8"))
+    except PermissionError as exc:
+        if exc.filename2 is None:  # only a replacement has two file names
+            raise PermissionError(exc.errno, CANNOT_CREATE, str(target.parent)) from exc
+        raise PermissionError(exc.errno, CANNOT_REPLACE, str(target)) from exc
+    if os.name != "nt":  # there write_atomic makes files that only their owner reads
+        shutil.copymode(path, target)
+    if unknown := sum(not item.retrieved_at for item in unique):
+        _LOGGER.warning(
+            "The provenance record of %s does not say when %d of its %d requests"
+            " were made: they come from a Parquet file, which does not keep the"
+            " time. If that file has a record of its own, take the requests from"
+            " there: read_record(<the Parquet file>).retrievals.",
+            path.name,
+            unknown,
+            len(unique),
+        )
     return target
 
 
@@ -700,7 +772,7 @@ def _file_sha256(path: Path) -> str:
         str: The SHA-256 hex digest.
     """
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with retry_while_in_use(lambda: path.open("rb")) as stream:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -751,6 +823,25 @@ def read_record(path: str | Path) -> Record:
         retrievals=tuple(Retrieval.from_dict(entry) for entry in entries),
         extra=_object(data, "extra", where),
     )
+
+
+def record_matches(data_path: str | Path) -> bool:
+    """
+    This function tells whether a data file has a provenance record that describes it as it is now.
+
+    Args:
+        data_path (str | Path): The data file.
+
+    Returns:
+        bool: ``False`` when there is no such file or record, when the record
+        cannot be read, or when its ``file_sha256`` is that of another version
+        of the file.
+    """
+    path = Path(data_path)
+    try:
+        return read_record(record_path(path)).file_sha256 == _file_sha256(path)
+    except (OSError, ValueError):
+        return False
 
 
 def _value(data: Mapping[str, Any], name: str, where: str) -> object:
