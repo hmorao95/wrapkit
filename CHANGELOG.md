@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `upsert`, `update_frame` and `revision_report` in `wrapkit.incremental` take
+  `tz`, the time zone of vintages without one, as `as_of` does. A wrapper that
+  passes it must require this release.
 - `provenance.record_matches(path)` tells whether a data file has a provenance
   record that describes it as it is now. A wrapper that calls it must require
   this release.
@@ -18,6 +21,81 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An update no longer revises or duplicates rows whose values the CSV only
+  spells differently: numbers of 10^16 and more, `float32` values, and datetime
+  columns not named in `date_cols`. With `revisions="replace"`, rows stored
+  twice for this reason are joined at the next change, and the newest is kept.
+  For an id of 10^16 or more that the update does not fetch, it can be the older
+  one; fetch such a file anew.
+- Whole numbers above 2^53 are no longer rounded when a column has a gap or
+  meets decimals. **Rounded numbers in existing files cannot be recovered**, and
+  an update takes them for unchanged: fetch the data into a new file.
+- Text such as `:` or `c` in a number column stays in stored rows; an update
+  erased it. Fetch those rows again. Such text is a value of its own now, so a
+  stored `na` whose new value is missing counts as revised, once.
+- A change in a text column such as `1` to `1.0`, or `1.10` to `1.1`, is stored.
+  It was ignored. The other way round it still is, because pandas writes a
+  number as `1.0` or `1.1`, so the file may hold the same number.
+- `update_frame` with `record` adds its requests to the provenance record; it
+  replaced the earlier ones. A missing or outdated record is repaired by the
+  next run with `record`, also when the data did not change.
+- `update_frame(dry_run=True)` raises what the real update would raise before
+  writing, and counts the rows the file would have.
+- `value_cols` that seem misspelt raise `ValueError`, also in `import_vintages`,
+  which returned an almost empty table. Changes in such a column were never
+  seen. A name that is close to another column's, such as an optional `flag`
+  beside `flags`, raises too while the source does not send it: leave it out
+  until then.
+- `update_frame` accepts a key column that is new or gone (with
+  `allow_schema_change`) and column names that are numbers.
+- A line cut short in `<file>.updates.jsonl` no longer makes the log unreadable.
+- `update_frame`, `select_new` and `import_vintages` raise `ValueError` when the
+  stored rows have codes such as `110.0` and the new rows write `110`. wrapkit
+  up to 0.11.9 wrote `110.0` for a dimension with a gap or decimals, and each
+  such row would count as new. **To repair the file and keep its vintages,**
+  read it with `pandas.read_csv(path, dtype=str, keep_default_na=False)`, remove
+  the ending from that column with `.str.removesuffix(".0")`, write it with
+  `write_frame` and update again. When a file without vintages holds the same
+  rows under both spellings, nothing shows which are newer: fetch the data into
+  a new file. The error says which of the two applies.
+- `import_vintages` keeps a row that repeats the value before it. It dropped
+  such rows, so correcting an earlier vintage in a later call brought a wrong
+  value back. `as_of` may now show a later vintage for an unchanged value.
+  **Files already imported lack those rows:** import the full history again.
+- A vintage given as a number, a year, a month or an unclear text raises
+  `ValueError`, also as the cut-off of `as_of`. `20240215` was stored as 1970
+  and `"201201"` as 20 December 2001. A column of dates is stored as dates, not
+  as midnight UTC. **To repair a file,** import the vintages again as dates.
+  First delete `published` rows whose vintage begins with `1970`, or falls on
+  the 20th of a month in 2001–2012 and is not a real date of publication.
+- With the default `revisions="replace"`, a data column called `vintage` is
+  compared and updated like any other. Its changes were ignored. The next update
+  corrects the file.
+- An update with `revisions="keep"` raises `ValueError` when the new rows hold
+  several vintages of one key. It kept the last one only. Use `import_vintages`.
+- `last_date(by=...)` counts series with a blank key, and returns a time marked
+  UTC when the stored times have an offset.
+- Dates and cut-offs work in zones whose clocks change at midnight, and
+  `9999-12-31` means every vintage. `upsert`, `update_frame` and
+  `revision_report` take `tz`, as `as_of` does.
+- Local times on both sides of a clock change, offsets with seconds, years such
+  as `1600`, and days outside 1677–2262 beside other dates no longer make an
+  update fail. Years before 1000 are written with four digits; pandas 2 wrote
+  `900-01-01`, which the next update refused. Such files are corrected when they
+  are next written. Add the zeros by hand to years of one or two digits.
+- With pandas 2, a time such as `0001-01-01T00:00:00+01:00` is no longer read as
+  a date in 1972 or 1973.
+- `-0.0` is no longer stored as a revision of `0`.
+- The rows that 0.11.9 says how to drop from a file of kept vintages, under
+  "Rows with repeated labels", need another way now, because `import_vintages`
+  keeps them. They are harmless: `as_of`, `revision_report` and later updates
+  read past them. To drop them from a table without published vintages, keep a
+  copy of the file, read it with `read_existing`, sort it with `ordered =
+  stored.sort_values("vintage", kind="stable", na_position="first")`, take
+  `values = ordered[value_cols].astype("string").fillna("")` and `before =
+  values.groupby([ordered[key] for key in key_cols], dropna=False).shift()`,
+  then `repeated = values.eq(before).fillna(False).all(axis=1)`, and write
+  `stored.drop(index=repeated.index[repeated])` with `write_frame`.
 - Observations of one series whose period label was not recognised (`2024-T1`,
   `2024-01-01T01:00:00`) all got a blank date, so `sdmx.to_wide` and any update
   by key and date kept only one of them. `sdmx.with_dates` and
