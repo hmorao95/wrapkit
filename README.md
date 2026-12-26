@@ -152,6 +152,10 @@ warning says that it does not describe the new file. Where a method of the
 wrapper writes the file, replace the record with
 `provenance.write_record(path, log.since(mark))` after it.
 
+`incremental.update_frame` takes `record` too: each update that changes the
+file adds its requests to those already in the record, and logs a warning when
+earlier rows came without one.
+
 A Parquet file does not keep when its data were fetched, so that the same data
 give the same bytes; its record does. For a file you make from it, pass
 `record=provenance.read_record("data/abc.parquet").retrievals`. With
@@ -295,8 +299,10 @@ Statistics offices revise published values. By default `upsert` replaces a
 revised row, so a stored extract always holds the latest values. With
 `revisions="keep"` it keeps every value ever fetched instead: a row is added
 only when its key is new or one of its `value_cols` changed, stamped with a
-`vintage` column (when it was fetched). Repeated updates of one CSV then
-build a vintage dataset, even for a source that publishes none:
+`vintage` column (when it was fetched). A value that the CSV only spells in
+another way, such as `110` and `110.0`, has not changed; text codes are compared
+as they are spelled. Repeated updates of one CSV then build a vintage dataset,
+even for a source that publishes none:
 
 ```python
 from wrapkit import incremental
