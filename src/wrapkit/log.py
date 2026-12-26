@@ -10,7 +10,8 @@ log file.
 API keys often travel in the query string, and both HTTP clients log full URLs
 (``urllib3`` at DEBUG, and at WARNING when a response's headers fail to parse;
 ``httpx`` at INFO), while ``httpcore``, the transport under ``httpx``, logs
-response headers at DEBUG. A :class:`RedactFilter` installed on those loggers
+response headers at DEBUG, and ``hpack``, under both over HTTP/2, the request's
+headers too. A :class:`RedactFilter` installed on those loggers
 masks the key's query parameter by pattern and every registered secret wherever
 it appears, without dropping any record. A logger's filters only see records
 created on that logger, not those its children pass up, so :data:`HTTP_LOGGERS`
@@ -28,7 +29,10 @@ import re  # For the pattern that masks secret query parameters
 import sys  # For the console handler's stream (stderr)
 from typing import TYPE_CHECKING  # For the type-only imports below
 
-from wrapkit._secrets import mask_text  # For masking every spelling of a secret
+from wrapkit._secrets import (
+    mask_text,  # For masking every spelling of a secret
+    named,  # For matching a parameter name in every spelling
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence  # For parameter type hints
@@ -67,11 +71,20 @@ HTTP_LOGGERS = (
     # query) in its DEBUG traces of HTTP/1.1 and HTTP/2 exchanges.
     "httpcore.http11",
     "httpcore.http2",
+    # hpack, which httpx and urllib3 use over HTTP/2: every header sent or
+    # received, the key header among them, at DEBUG.
+    "hpack.hpack",
+    "hpack.table",
 )
 
+# The logger that also writes whole header blocks as bytes. They are
+# compressed, so a secret in them cannot be found, but anyone can read it back.
+_HEADER_BLOCK_LOGGER = "hpack.hpack"
+
 # Secrets shorter than this are not masked as plain text: replacing a tiny
-# string everywhere would mangle unrelated words. The query-parameter pattern
-# still masks short keys inside URLs.
+# string everywhere would mangle unrelated words, in a log line as in the data
+# a snapshot stores. The query-parameter pattern still masks short keys inside
+# the URLs of log lines and errors.
 _MIN_SECRET_LENGTH = 8
 
 # Renders a record's traceback as plain text, so it can be redacted.
@@ -97,6 +110,28 @@ def package_logger(name: str) -> logging.Logger:
     return logger
 
 
+def _traceback(record: logging.LogRecord) -> str:
+    """
+    This function returns the traceback a handler would write for a record.
+
+    Args:
+        record (logging.LogRecord): The record.
+
+    Returns:
+        str: The text, or ``""`` when the record has no traceback or its
+        ``exc_info`` is not one, so that no handler can write it.
+    """
+    if record.exc_text:
+        return record.exc_text
+    info = record.exc_info
+    try:
+        if isinstance(info, tuple) and isinstance(info[1], BaseException):
+            return _TRACEBACKS.formatException((type(info[1]), info[1], info[2]))
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception] - whatever the caller passed as exc_info
+        return ""
+    return ""
+
+
 class RedactFilter(logging.Filter):
     """
     This class removes secrets from log records.
@@ -108,7 +143,9 @@ class RedactFilter(logging.Filter):
     applications keep their HTTP logs, minus the secret. The cleaned text is
     frozen into the record, so later formatting cannot put the secret back: a
     traceback that held a secret is kept as text only (``exc_info`` is
-    cleared).
+    cleared). A log call that is itself wrong (more placeholders than
+    arguments, say) is reported by ``logging`` as without the filter, with the
+    secrets masked.
     """
 
     def __init__(self, params: Iterable[str] = ()) -> None:
@@ -119,20 +156,30 @@ class RedactFilter(logging.Filter):
             params (Iterable[str]): Query-parameter names whose values are
                 secret, such as ``"api_key"`` or ``"token"``. The names match
                 at a word boundary, so ``key`` does not match inside
-                ``api_key``.
+                ``api_key``, and also as a URL encodes them
+                (``%24%24app_token`` for ``$$app_token``).
         """
         super().__init__()
         self.secrets: set[str] = set()
-        names = sorted(set(params))
-        self._pattern = (
-            re.compile(rf"(\b(?:{'|'.join(map(re.escape, names))})=)[^&\s\"']+")
-            if names
-            else None
-        )
+        names = set(params)
+        self._pattern = re.compile(rf"({named(names)}=)[^&\s\"']+") if names else None
 
     def register(self, secret: str | None) -> None:
         """
         This method masks ``secret`` wherever it appears in a record.
+
+        A client looks for the same secrets in the answers a snapshot stores
+        and in the headers and body a redirect would send to another host. A
+        shorter value is ignored in all of these, because it may well be an
+        ordinary word or number of the data: masking ``demo`` or ``2024``
+        everywhere would damage a stored answer for good. Such a key is
+        still masked as the value of its query parameter, in log lines and
+        errors. A secret made only of digits is not masked inside a longer
+        number.
+
+        No secret is found in base64 (a Basic ``Authorization`` header), in
+        the stored bytes of a UTF-16 answer, or where a server read its ``+``
+        as a space and repeats it so.
 
         Args:
             secret (str | None): The secret; ``None`` or a value shorter than
@@ -145,8 +192,9 @@ class RedactFilter(logging.Filter):
         r"""
         This method returns ``text`` with every secret masked.
 
-        A registered secret is masked as it is and as a URL or JSON writes
-        it: percent-encoded, or with escapes such as ``\/`` and ``\u002f``.
+        A registered secret is masked as it is and as a URL, JSON, HTML or
+        Python's ``repr`` writes it: percent-encoded, with escapes such as
+        ``\/``, ``\n`` and ``\u002f``, or with references such as ``&#x2F;``.
         Also useful outside logging, for example on an exception message that
         quotes the request URL.
 
@@ -157,9 +205,12 @@ class RedactFilter(logging.Filter):
             str: The text with secret parameter values and registered secrets
             replaced by ``***``.
         """
+        # Whole secrets first: the value of a parameter ends at "&" or a quote,
+        # which a secret may hold.
+        text = mask_text(text, self.secrets)
         if self._pattern is not None:
             text = self._pattern.sub(r"\g<1>***", text)
-        return mask_text(text, self.secrets)
+        return text
 
     def filter(self, record: logging.LogRecord) -> bool:
         """
@@ -171,23 +222,75 @@ class RedactFilter(logging.Filter):
         Returns:
             bool: Always ``True``: the record is kept, only its text changes.
         """
-        message = record.getMessage()
-        cleaned = self.redact(message)
-        if cleaned != message:
-            record.msg, record.args = cleaned, ()
-        info = record.exc_info
-        if record.exc_text:
-            trace = record.exc_text
-        elif isinstance(info, tuple) and isinstance(info[1], BaseException):
-            trace = _TRACEBACKS.formatException((type(info[1]), info[1], info[2]))
+        if record.name == _HEADER_BLOCK_LOGGER:
+            self._hide_header_block(record)
+        try:
+            message = record.getMessage()
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception] - whatever the caller's arguments raise
+            self._mask_arguments(record)
         else:
-            trace = ""
+            cleaned = self.redact(message)
+            if cleaned != message:
+                record.msg, record.args = cleaned, ()
+        trace = _traceback(record)
         safe = self.redact(trace)
         if safe != trace:
             record.exc_info, record.exc_text = None, safe
         if record.stack_info:
             record.stack_info = self.redact(record.stack_info)
         return True
+
+    def _hide_header_block(self, record: logging.LogRecord) -> None:
+        """
+        This method replaces a compressed header block in a record by its size.
+
+        ``hpack`` logs each block as the only argument of its message, next to
+        a readable (and masked) line for every header in it.
+
+        Args:
+            record (logging.LogRecord): A record of the ``hpack.hpack`` logger;
+                left as it is by a filter with no parameter name and no secret.
+        """
+        args = record.args
+        masks = bool(self.secrets or self._pattern)
+        if masks and isinstance(args, tuple) and len(args) == 1:
+            block = args[0]
+            if isinstance(block, bytes | bytearray | memoryview):
+                record.args = (f"<{len(block)} bytes of compressed headers>",)
+
+    def _mask_arguments(self, record: logging.LogRecord) -> None:
+        """
+        This method masks the parts of a record whose message cannot be built.
+
+        ``logging`` reports such a log call on stderr when a handler formats
+        the record, and prints the message and its arguments there.
+
+        Args:
+            record (logging.LogRecord): The record; it stays as wrong as it was.
+        """
+        record.msg = self._mask_argument(record.msg)
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(map(self._mask_argument, args))
+        elif (masked := self._mask_argument(args)) is not args:  # a mapping
+            record.args = (masked,)
+
+    def _mask_argument(self, value: object) -> object:
+        """
+        This method masks one argument of a log call.
+
+        Args:
+            value (object): The argument.
+
+        Returns:
+            object: The argument itself, or its masked text if it holds a secret.
+        """
+        try:
+            text = value if isinstance(value, str) else repr(value)
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception] - an object that cannot be shown shows no secret
+            return value
+        cleaned = self.redact(text)
+        return value if cleaned == text else cleaned
 
     def install(self, *loggers: str) -> RedactFilter:
         """

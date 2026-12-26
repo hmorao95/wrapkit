@@ -173,7 +173,11 @@ and every answer is fetched afresh (the cache is not read) and stored in
 network and no API key, gets byte-identical answers, and stops with
 `SnapshotMiss` at a request the snapshot does not hold. The one exception: an
 answer that quotes the API key (an error message, or an API that echoes its
-request) is stored with the key replaced by `***`, and a warning says so.
+request) is stored with the key replaced by `***`, and a warning says so. A
+key shorter than eight characters is not looked for in the answers, where it
+may be an ordinary word or number. Before you publish the folder, search it for
+such a key, or for the key's longest run of letters and digits if it has other
+characters, which an answer may write in another way.
 
 Two requests to one address that ask for different formats or languages (their
 own `Accept` or `Accept-Language` headers) are stored apart. A snapshot
