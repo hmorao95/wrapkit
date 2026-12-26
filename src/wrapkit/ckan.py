@@ -35,19 +35,25 @@ are converted only where the portal declares their type (see
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import datetime as dt  # For writing dates as SQL literals
+import decimal  # For writing Decimal numbers as SQL literals
 import json  # For encoding the filters and the query object as JSON
 import math  # For rejecting non-finite floats
+import numbers  # For recognising integers and real numbers, NumPy's included
 import re  # For the pattern that checks action names
 from collections.abc import Mapping  # For recognising JSON objects in answers
 from typing import TYPE_CHECKING, Any, NamedTuple  # For type hints and DatastorePage
-from urllib.parse import (
-    urljoin,  # For resolving a relative next-page link
-    urlsplit,  # For naming the host of a refused link
-)
 
 import pandas as pd  # For the metadata and DataStore frames
 
-from wrapkit._urls import same_origin_link  # For checking the next link's host
+from wrapkit._columns import (
+    EXACT,  # For the numbers floats hold exactly
+    cells,  # For the values of a column as sent
+    decimals,  # For float columns
+    keep_long_numbers,  # For whole numbers floats round
+    read_dates,  # For dates nanoseconds cannot hold
+    whole_numbers,  # For integer columns
+)
+from wrapkit._urls import next_page_link  # For checking the next link's host
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence  # For type hints
@@ -335,17 +341,44 @@ def package_search_params(
     return [(k, str(v)) for k, v in given.items() if v is not None]
 
 
-def _cell(value: object) -> object:
+def _cell(column: str, value: object) -> object:
     """
-    This function returns a metadata value for a frame cell; an organization becomes its name.
+    This function returns a metadata value for a frame cell.
 
     Args:
-        value (object): A package or resource field.
+        column (str): The field.
+        value (object): Its value.
 
     Returns:
-        object: The value, or the ``name`` of a mapping.
+        object: The value as sent, except that an organization, or any object
+        with a ``name``, becomes its name, and empty text in a typed column (a
+        size, a flag, a time) ``None``.
     """
-    return value.get("name") if isinstance(value, Mapping) else value
+    if isinstance(value, Mapping) and (column == "organization" or "name" in value):
+        return value.get("name")
+    typed = column in _STAMPS or column in _COUNTS or column in _FLAGS
+    if typed and isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+def _is_readable(value: object, convert: Callable[[pd.Series], pd.Series]) -> bool:
+    """
+    This function tells whether a metadata value can be converted.
+
+    Args:
+        value (object): The value.
+        convert (Callable[[pd.Series], pd.Series]): The conversion of its
+            column.
+
+    Returns:
+        bool: ``True`` when it can.
+    """
+    try:
+        convert(pd.Series([value], dtype=object))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def _metadata_frame(
@@ -369,7 +402,9 @@ def _metadata_frame(
         pd.DataFrame: One row per item; a field an item lacks is missing.
 
     Raises:
-        error: If an item is not a JSON object.
+        error: If an item is not a JSON object, or a count, a flag or a time
+            is not one (the message gives the item's ``id``, if one item
+            is at fault).
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     rows = []
     for item in items:
@@ -378,15 +413,25 @@ def _metadata_frame(
                 f"Unexpected {what} from {source} (not an object): {str(item)[:200]!r}"
             )
             raise error(msg)
-        rows.append([_cell(item.get(c)) for c in columns])
+        rows.append([_cell(c, item.get(c)) for c in columns])
     frame = pd.DataFrame(rows, columns=list(columns), dtype=object)
-    for col in columns:
-        if col in _STAMPS:
-            frame[col] = pd.to_datetime(frame[col], format="ISO8601", utc=True)
-        elif col in _COUNTS:
-            frame[col] = pd.array(frame[col].tolist(), dtype="Int64")
-        elif col in _FLAGS:
-            frame[col] = pd.array(frame[col].tolist(), dtype="boolean")
+    convert = {
+        **dict.fromkeys(_STAMPS, _to_utc),
+        **dict.fromkeys(_COUNTS, whole_numbers),
+        **dict.fromkeys(_FLAGS, _to_bool),
+    }
+    for col in (c for c in columns if c in convert):
+        try:
+            frame[col] = convert[col](frame[col])
+        except (TypeError, ValueError, OverflowError) as exc:
+            # No item is named when each value alone can be read (``True``, ``1``).
+            unread = (
+                f" (id {item.get('id')!r})"
+                for item, value in zip(items, frame[col], strict=True)
+                if not _is_readable(value, convert[col])
+            )
+            msg = f"{source} sent a {what}{next(unread, '')} whose {col!r} cannot be read: {exc}"
+            raise error(msg) from exc
     return frame
 
 
@@ -410,10 +455,13 @@ def packages_frame(
         pd.DataFrame: One row per package: ``id``, ``name``, ``title``,
         ``notes``, ``organization`` (its name), ``license_id``,
         ``num_resources`` (Int64), ``metadata_created`` and
-        ``metadata_modified`` (UTC timestamps).
+        ``metadata_modified`` (UTC timestamps). Text is kept as sent: a
+        portal in several languages may send ``title`` and ``notes`` as a
+        mapping of language to text.
 
     Raises:
-        error: If a package is not a JSON object.
+        error: If a package is not a JSON object, or its count or a time
+            cannot be read.
     """  # ruff: ignore[extraneous-docstring-exception] - _metadata_frame raises the caller's class, `error`
     return _metadata_frame(packages, _PACKAGE_COLUMNS, "package", source, error)
 
@@ -439,10 +487,13 @@ def resources_frame(
         ``id``, ``name``, ``description``, ``format``, ``url``,
         ``mimetype``, ``size`` (Int64), ``datastore_active`` (boolean; true
         when ``datastore_search`` can read it), ``created``,
-        ``last_modified`` and ``metadata_modified`` (UTC timestamps).
+        ``last_modified`` and ``metadata_modified`` (UTC timestamps). Text is
+        kept as sent, as in :func:`packages_frame`.
 
     Raises:
-        error: If a package's ``resources`` is not a list.
+        error: If a package's ``resources`` is not a list of JSON objects, or
+            a resource's size, flag or time cannot be read (a size of
+            ``1.2 MB``, say).
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     items = [packages] if isinstance(packages, Mapping) else packages
     resources: list[Any] = []
@@ -661,6 +712,31 @@ def sql_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _number(value: object) -> str | None:
+    """
+    This function renders a number as a literal, or returns ``None`` if it is not one.
+
+    Args:
+        value (object): The value.
+
+    Returns:
+        str | None: The literal, or ``None`` for anything but a number.
+
+    Raises:
+        ValueError: If it is NaN or infinite.
+    """
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, decimal.Decimal | numbers.Real):
+        if not math.isfinite(value):
+            msg = f"{value!r} has no SQL literal; use None for a missing value."
+            raise ValueError(msg)
+        if isinstance(value, decimal.Decimal):
+            return format(value, "f")
+        return repr(float(value))
+    return None
+
+
 def sql_literal(value: object) -> str:
     r"""
     This function renders a value as a PostgreSQL literal for ``datastore_search_sql``.
@@ -673,8 +749,8 @@ def sql_literal(value: object) -> str:
     casts to the column's type when compared with a date or timestamp column.
 
     Args:
-        value (object): ``None``, a bool, an int, a finite float, a string, a
-            date or a datetime.
+        value (object): ``None``, a bool, a finite number (NumPy's and
+            ``Decimal`` included), a string, a date or a datetime.
 
     Returns:
         str: The literal: ``NULL``, ``TRUE``, ``42``, ``1.5``, ``'O''Brien'``,
@@ -682,20 +758,18 @@ def sql_literal(value: object) -> str:
 
     Raises:
         TypeError: If the value's type has no literal here.
-        ValueError: If the value is NaN or infinite, or text holds a NUL
-            character.
+        ValueError: If the value is NaN, infinite or ``NaT``, or text holds a
+            NUL character.
     """
     if value is None:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            msg = f"{value!r} has no SQL literal; use None for a missing value."
-            raise ValueError(msg)
-        return repr(value)
+    if (number := _number(value)) is not None:
+        return number
+    if value is pd.NaT:
+        msg = "NaT is not a date; use None for a missing value."
+        raise ValueError(msg)
     if isinstance(value, dt.date):
         value = value.isoformat()
     if not isinstance(value, str):
@@ -734,22 +808,12 @@ class DatastorePage(NamedTuple):
     truncated: bool
 
 
-def _to_int(values: pd.Series) -> pd.Series:
-    """
-    This function converts a column to nullable integers.
-
-    Args:
-        values (pd.Series): JSON numbers (or numeric text) and ``None``.
-
-    Returns:
-        pd.Series: An ``Int64`` column.
-    """
-    return pd.Series(pd.array(values.tolist(), dtype="Int64"), index=values.index)
-
-
 def _to_float(values: pd.Series) -> pd.Series:
     """
     This function converts a column to floats.
+
+    PostgreSQL writes a number that is none as the text ``"NaN"`` in JSON,
+    which has no such number.
 
     Args:
         values (pd.Series): JSON numbers (or numeric text) and ``None``.
@@ -757,7 +821,35 @@ def _to_float(values: pd.Series) -> pd.Series:
     Returns:
         pd.Series: A ``float64`` column.
     """
-    return pd.to_numeric(values).astype("float64")
+    sent = [
+        None if isinstance(v, str) and v.strip().lower() == "nan" else v for v in values
+    ]
+    return decimals(pd.Series(sent, index=values.index, dtype=object))
+
+
+def _to_numeric(values: pd.Series) -> pd.Series:
+    """
+    This function converts a ``numeric`` column, whose digits have no limit.
+
+    CKAN's loaders declare numbers ``numeric``, long ids included.
+
+    Args:
+        values (pd.Series): JSON numbers (or numeric text) and ``None``.
+
+    Returns:
+        pd.Series: A ``float64`` column, or ``Int64`` when every value was
+        sent as a whole number and floats would round one.
+    """
+    column = _to_float(values)
+    numbers_sent = values[column.notna()]
+    if not (column.abs() >= EXACT).any() or any(
+        isinstance(v, float) for v in numbers_sent
+    ):
+        return column
+    try:
+        return whole_numbers(numbers_sent).reindex(values.index)
+    except (ValueError, OverflowError):  # decimals sent as text, or past 64 bits
+        return column
 
 
 def _to_bool(values: pd.Series) -> pd.Series:
@@ -773,19 +865,6 @@ def _to_bool(values: pd.Series) -> pd.Series:
     return pd.Series(pd.array(values.tolist(), dtype="boolean"), index=values.index)
 
 
-def _to_time(values: pd.Series) -> pd.Series:
-    """
-    This function converts a date or timestamp column without a time zone.
-
-    Args:
-        values (pd.Series): ISO 8601 text and ``None``.
-
-    Returns:
-        pd.Series: A ``datetime64`` column.
-    """
-    return pd.to_datetime(values, format="ISO8601")
-
-
 def _to_utc(values: pd.Series) -> pd.Series:
     """
     This function converts a timestamp column with a time zone to UTC.
@@ -796,7 +875,7 @@ def _to_utc(values: pd.Series) -> pd.Series:
     Returns:
         pd.Series: A UTC ``datetime64`` column.
     """
-    return pd.to_datetime(values, format="ISO8601", utc=True)
+    return read_dates(values, utc=True)
 
 
 # The DataStore's declared types (PostgreSQL's names and the aliases CKAN
@@ -804,14 +883,15 @@ def _to_utc(values: pd.Series) -> pd.Series:
 # kept as sent.
 _CONVERT: dict[str, Callable[[pd.Series], pd.Series]] = {
     **dict.fromkeys(
-        ("int", "int2", "int4", "int8", "smallint", "integer", "bigint"), _to_int
+        ("int", "int2", "int4", "int8", "smallint", "integer", "bigint"),
+        whole_numbers,
     ),
     **dict.fromkeys(
-        ("float", "float4", "float8", "real", "double precision", "numeric", "decimal"),
-        _to_float,
+        ("float", "float4", "float8", "real", "double precision"), _to_float
     ),
+    **dict.fromkeys(("numeric", "decimal"), _to_numeric),
     **dict.fromkeys(("bool", "boolean"), _to_bool),
-    **dict.fromkeys(("date", "timestamp", "timestamp without time zone"), _to_time),
+    **dict.fromkeys(("date", "timestamp", "timestamp without time zone"), read_dates),
     **dict.fromkeys(("timestamptz", "timestamp with time zone"), _to_utc),
 }
 
@@ -831,10 +911,14 @@ def parse_datastore(
     where its declared type says how: integers (``int``, ``int4``,
     ``int8``...) to ``Int64``, ``numeric`` and floats (``float8``...) to
     ``float64``, ``bool`` to ``boolean``, ``date`` and ``timestamp`` to
-    ``datetime64``, ``timestamptz`` to UTC ``datetime64``. Other types
+    ``datetime64``, ``timestamptz`` to UTC ``datetime64``. A ``numeric``
+    column of whole numbers is ``Int64`` when one is 2**53 or more, which
+    floats would round. Other types
     (``text``, ``time``, ``json``, arrays) are kept as sent, so a portal that
     stores numbers as ``text`` gets text back. Records may be objects (the
-    default ``records_format``) or lists.
+    default ``records_format``) or lists. A name can stand for one column
+    only: in a SQL query that returns two of the same name (a join, say),
+    rename one with ``AS``.
 
     Args:
         result (Mapping[str, Any]): The call's result (see :func:`unwrap`).
@@ -850,9 +934,9 @@ def parse_datastore(
         nothing matched), the next link and the SQL truncation flag.
 
     Raises:
-        error: If the result has no field list or record list, a value
-            does not fit its column's declared type, or the next link points
-            at another host.
+        error: If the result has no field list or record list, two columns
+            have the same name, a value does not fit its column's declared
+            type, or the next link points at another host or cannot be read.
     """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
     fields = result.get("fields") if isinstance(result, Mapping) else None
     records = result.get("records") if isinstance(result, Mapping) else None
@@ -863,6 +947,15 @@ def parse_datastore(
         msg = f"Unexpected field list from {source}: {str(fields)[:200]!r}"
         raise error(msg)
     ids = [str(f["id"]) for f in fields]
+    names = [i for i in ids if i not in _INTERNAL]
+    if twice := sorted({n for n in names if names.count(n) > 1}):
+        # A record holds one value per name, so one column would show the
+        # other's values.
+        msg = (
+            f"{source} sent more than one column named {twice[0]!r}; give each "
+            "its own name with AS in the query."
+        )
+        raise error(msg)
     types = {str(f["id"]): str(f.get("type", "")).lower() for f in fields}
     rows = [
         dict(zip(ids, r, strict=False)) if isinstance(r, list) else r for r in records
@@ -870,31 +963,24 @@ def parse_datastore(
     if not all(isinstance(r, Mapping) for r in rows):
         msg = f"Unexpected records from {source}: {str(records)[:200]!r}"
         raise error(msg)
-    frame = pd.DataFrame.from_records(rows, columns=ids)
-    frame = frame.drop(columns=[c for c in ids if c in _INTERNAL])
-    for col in (c for c in ids if c not in _INTERNAL):
+    frame = pd.DataFrame.from_records(rows, columns=list(dict.fromkeys(ids)))
+    frame = frame.drop(columns=[c for c in frame.columns if c in _INTERNAL])
+    frame = keep_long_numbers(frame, rows)
+    for col in names:
         convert = _CONVERT.get(types[col])
         if convert is None:
             continue
         try:
-            frame[col] = convert(frame[col].astype(object))
-        except (TypeError, ValueError) as exc:
+            frame[col] = convert(cells(rows, col))
+        except (TypeError, ValueError, OverflowError) as exc:
             msg = f"{source} sent a value in column {col!r} that is not {types[col]}: {exc}"
             raise error(msg) from exc
     total = result.get("total")
     links = result.get("_links")
     link = links.get("next") if isinstance(links, Mapping) else None
     if isinstance(link, str) and base is not None:
-        joined = urljoin(base.rstrip("/") + "/", link)
-        link = same_origin_link(joined, base)
-        if link is None:
-            # A wrapper sends the next request with its key: never to a host
-            # the portal names.
-            msg = (
-                f"{source} sent a next-page link to another host "
-                f"({urlsplit(joined).netloc}); it is not followed."
-            )
-            raise error(msg)
+        root = base.rstrip("/") + "/"
+        link = next_page_link(link, root, source=source, error=error)
     return DatastorePage(
         total=total if isinstance(total, int) and not isinstance(total, bool) else None,
         frame=frame,

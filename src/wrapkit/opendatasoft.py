@@ -40,6 +40,14 @@ from urllib.parse import urlsplit  # For checking a portal's base URL
 
 import pandas as pd  # For the record frames and missing values
 
+from wrapkit._columns import (
+    cells,  # For the values of a column as sent
+    decimals,  # For float columns
+    keep_long_numbers,  # For whole numbers floats round
+    read_dates,  # For dates nanoseconds cannot hold
+    whole_numbers,  # For integer columns
+)
+
 if TYPE_CHECKING:
     from collections.abc import Sequence  # For type hints of filter lists
 
@@ -599,7 +607,12 @@ class Page(NamedTuple):
 
 def needs_export(total: int, *, grouped: bool = False) -> bool:
     """
-    This function tells whether a result is too long for the records endpoint's window.
+    This function tells whether a result may be too long for the records endpoint's window.
+
+    With a ``group_by`` it always may. ``total_count`` then never passes
+    :data:`GROUPED_LIMIT`, and portals have been seen to count only the
+    groups in the answer (100 for a page of 100 out of 296), so it cannot
+    show that no group is left out. The exports endpoint returns every group.
 
     Args:
         total (int): The ``total_count`` of the query.
@@ -607,9 +620,10 @@ def needs_export(total: int, *, grouped: bool = False) -> bool:
 
     Returns:
         bool: ``True`` if the records endpoint cannot page through all of it,
-        so the wrapper should use the exports endpoint.
+        or the total cannot tell, so the wrapper should use the exports
+        endpoint.
     """
-    return total > (GROUPED_LIMIT if grouped else WINDOW)
+    return grouped or total > WINDOW
 
 
 def pages(total: int, *, limit: int = MAX_LIMIT, grouped: bool = False) -> list[Page]:
@@ -621,28 +635,33 @@ def pages(total: int, *, limit: int = MAX_LIMIT, grouped: bool = False) -> list[
 
     Args:
         total (int): The ``total_count`` of the query.
-        limit (int): The page size, at most :data:`MAX_LIMIT` (or
-            :data:`GROUPED_LIMIT` with a ``group_by``).
-        grouped (bool): Whether the query has a ``group_by``.
+        limit (int): The page size, at most :data:`MAX_LIMIT`.
+        grouped (bool): Whether the query has a ``group_by``. It is refused
+            then, because its total does not tell how many pages there are.
 
     Returns:
         list[Page]: The pages in order; none for an empty result.
 
     Raises:
-        ValueError: If the total is negative or the limit out of range, or
-            if the result does not fit the window (see :func:`needs_export`).
+        ValueError: If the query is grouped, the total is negative or the
+            limit out of range, or if the result does not fit the window (see
+            :func:`needs_export`).
     """
-    max_limit = GROUPED_LIMIT if grouped else MAX_LIMIT
-    if not 1 <= limit <= max_limit:
-        msg = f"limit={limit} is out of range; use 1 to {max_limit}."
+    if grouped:
+        msg = (
+            "The total_count of a query with a group_by may leave groups out; "
+            "use the exports endpoint."
+        )
+        raise ValueError(msg)
+    if not 1 <= limit <= MAX_LIMIT:
+        msg = f"limit={limit} is out of range; use 1 to {MAX_LIMIT}."
         raise ValueError(msg)
     if total < 0:
         msg = f"total={total} is negative."
         raise ValueError(msg)
-    if needs_export(total, grouped=grouped):
-        window = GROUPED_LIMIT if grouped else WINDOW
+    if needs_export(total):
         msg = (
-            f"{total} records do not fit the records endpoint's window of {window}; "
+            f"{total} records do not fit the records endpoint's window of {WINDOW}; "
             "use the exports endpoint."
         )
         raise ValueError(msg)
@@ -750,13 +769,17 @@ def parse_records(
             declares (see :func:`field_types`); ``date`` becomes a naive
             timestamp, ``datetime`` a UTC timestamp, ``int`` ``Int64``,
             ``double`` float and ``boolean`` ``boolean``. ``None`` converts
-            nothing.
+            nothing. In a column that is not converted, whole numbers above
+            2**53 beside a missing value are ``Int64``, because the floats
+            pandas uses there would round them.
         source (str): The service, for error messages.
         error (type[Exception]): The exception class to raise.
 
     Returns:
-        tuple[int, pd.DataFrame]: The ``total_count`` of the query (of groups
-        with a ``group_by``) and the page's records, one row each.
+        tuple[int, pd.DataFrame]: The ``total_count`` of the query and the
+        page's records, one row each. With a ``group_by`` the count may cover
+        only the groups on this page: a page as long as its limit may have
+        left some out (see :func:`needs_export`).
 
     Raises:
         error: If the answer is an error message or not a records page, or a
@@ -923,12 +946,12 @@ def _frame(
     if not all(isinstance(row, dict) for row in rows):
         msg = f"Unexpected answer from {source} (a record is not a JSON object)."
         raise error(msg)
-    frame = pd.DataFrame(rows)
+    frame = keep_long_numbers(pd.DataFrame(rows), rows)
     for name, kind in (types or {}).items():
         if name in frame.columns and kind in _CONVERTED:
             try:
-                frame[name] = _convert(frame[name], kind)
-            except (TypeError, ValueError) as exc:
+                frame[name] = _convert(cells(rows, name), kind)
+            except (TypeError, ValueError, OverflowError) as exc:
                 msg = f"{_capital(source)} sent {kind} field {name!r} with values that are not {kind}: {exc}"
                 raise error(msg) from exc
     return frame
@@ -939,7 +962,8 @@ def _convert(column: pd.Series, kind: str) -> pd.Series:
     This function converts a column to the pandas type of a declared field type.
 
     Args:
-        column (pd.Series): The values as decoded from JSON.
+        column (pd.Series): The values as decoded from JSON (an object
+            column).
         kind (str): One of ``boolean``, ``date``, ``datetime``, ``double``,
             ``int``.
 
@@ -947,11 +971,11 @@ def _convert(column: pd.Series, kind: str) -> pd.Series:
         pd.Series: The converted values.
     """
     if kind == "date":
-        return pd.to_datetime(column, format="ISO8601")
+        return read_dates(column)
     if kind == "datetime":
-        return pd.to_datetime(column, format="ISO8601", utc=True)
+        return read_dates(column, utc=True)
     if kind == "double":
-        return pd.to_numeric(column).astype("float64")
+        return decimals(column)
     if kind == "int":
-        return column.astype("Int64")
+        return whole_numbers(column)
     return column.astype("boolean")

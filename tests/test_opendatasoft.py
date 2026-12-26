@@ -439,14 +439,19 @@ def test_pages_tell_to_switch_to_exports() -> None:
     """This function checks that a total past the window is refused, and needs_export says so up front."""
     assert not ods.needs_export(10000)
     assert ods.needs_export(10001)
-    assert not ods.needs_export(20000, grouped=True)
-    assert ods.needs_export(20001, grouped=True)
     with pytest.raises(
         ValueError,
         match=r"10001 records do not fit .* window of 10000; use the exports endpoint",
     ):
         ods.pages(10001)
-    assert ods.pages(20000, limit=20000, grouped=True) == [ods.Page(0, 20000)]
+
+
+@pytest.mark.parametrize("total", [0, 100, 20000])
+def test_pages_send_grouped_queries_to_exports(total: int) -> None:
+    """This function checks that no total of a grouped query is read as the number of all groups."""
+    assert ods.needs_export(total, grouped=True)
+    with pytest.raises(ValueError, match=r"group_by .* use the exports endpoint"):
+        ods.pages(total, limit=20000, grouped=True)
 
 
 @pytest.mark.parametrize(("total", "limit"), [(-1, 100), (10, 0), (10, 101)])
@@ -562,6 +567,55 @@ def test_parse_records_double_of_integers_is_float() -> None:
     assert frame["price"].dtype == "float64"
 
 
+@pytest.mark.parametrize("types", [{"meter": "int"}, {"meter": "text"}, None])
+def test_parse_records_keeps_long_whole_numbers(types: dict[str, str] | None) -> None:
+    """This function checks that a number above 2**53 is exact next to a null, whatever type is declared."""
+    meter = 571313174000000017
+    rows: list[dict[str, Any]] = [{"meter": meter}, {"meter": None}, {}]
+    for frame in (
+        ods.parse_records(_records(*rows), types=types)[1],
+        ods.parse_export(rows, types=types),
+    ):
+        assert frame["meter"].dtype == "Int64"
+        assert frame["meter"].tolist()[0] == meter
+        assert frame["meter"].isna().tolist() == [False, True, True]
+
+
+def test_parse_records_reads_mixed_numbers() -> None:
+    """This function checks numbers, numeric text, whole floats and nulls in columns of declared numbers."""
+    meter = 571313174000000017
+    rows = [{"n": v, "x": v} for v in (meter, 2.0, None, "5")]
+    _, frame = ods.parse_records(_records(*rows), types={"n": "int", "x": "double"})
+    assert frame["n"].dtype == "Int64"
+    assert frame["n"].dropna().tolist() == [meter, 2, 5]
+    assert frame["x"].dtype == "float64"
+    assert frame["x"].dropna().tolist() == [float(meter), 2.0, 5.0]
+    _, frame = ods.parse_records(_records(*rows[:3]), types={"n": "int"})
+    assert frame["n"].dropna().tolist() == [meter, 2]
+    _, small = ods.parse_records(_records({"n": 5}, {"n": None}))
+    assert small["n"].dtype == "float64"
+
+
+def test_parse_records_reads_dates_nanoseconds_cannot_hold() -> None:
+    """This function checks open-ended validity dates, which pandas 2 refuses in a column of nanoseconds."""
+    rows: list[dict[str, Any]] = [
+        {"day": "2024-06-01", "at": "2024-06-01T02:00:00+02:00"},
+        {"day": "9999-12-31", "at": "0001-01-01T00:00:00+00:00"},
+        {"day": None, "at": None},
+    ]
+    _, frame = ods.parse_records(
+        _records(*rows), types={"day": "date", "at": "datetime"}
+    )
+    assert [d.isoformat() for d in frame["day"].dropna()] == [
+        "2024-06-01T00:00:00",
+        "9999-12-31T00:00:00",
+    ]
+    assert [d.isoformat() for d in frame["at"].dropna()] == [
+        "2024-06-01T00:00:00+00:00",
+        "0001-01-01T00:00:00+00:00",
+    ]
+
+
 def test_parse_records_empty_page() -> None:
     """This function checks that a page with no results gives an empty frame and the total."""
     total, frame = ods.parse_records(_records(total=0), types=_TYPES)
@@ -603,6 +657,10 @@ def test_parse_records_rejects_values_that_do_not_fit_the_type() -> None:
             types={"load": "int"},
             source="OpenGrid",
             error=_ServiceError,
+        )
+    with pytest.raises(_ServiceError, match="int field 'load'"):
+        ods.parse_records(
+            _records({"load": 2**63}), types={"load": "int"}, error=_ServiceError
         )
     with pytest.raises(_ServiceError, match="date field 'day'"):
         ods.parse_records(

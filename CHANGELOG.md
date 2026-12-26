@@ -8,6 +8,61 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `ckan.parse_datastore`, `opendatasoft.parse_records`,
+  `opendatasoft.parse_export` and `odata.to_frame` keep long whole numbers exact
+  when the column has an empty cell. `ckan.parse_datastore` also keeps them in
+  columns declared `numeric`, with or without an empty cell. Numbers above
+  `2**53` (about 16 digits) were rounded, so two close ids could become equal
+  and an update keyed on them dropped a row. A column that holds such a number
+  is now `Int64` instead of `float64`, if it is declared `numeric` or has no
+  declared type and a gap. **Files already written may hold rounded ids or lack
+  rows:** if a column has numbers of 16 digits or more, and gaps or the type
+  `numeric`, delete the file and fetch it again.
+- Three limits remain for such numbers. Pages parsed one by one can still be
+  rounded when they are joined, if the column is `float64` in one page (small
+  numbers with a gap, decimals, or small `numeric` values) and `Int64` in
+  another: parse the rows of all pages in one call, or declare the column `int`
+  in `wrapkit.opendatasoft`. In a column with no declared type and a gap,
+  numbers of `2**63` or more are now Python integers: CSV and JSON keep them
+  exactly, but they can no longer be written to Parquet, which 0.11.8 did with
+  rounded values. In a CKAN `numeric` column, numbers of `2**63` or more are
+  still rounded.
+- The same parsers, `ckan.packages_frame` and `ckan.resources_frame` read dates
+  before 1677 or after 2262, such as `9999-12-31` for "no end date", with pandas
+  2. One such date made the whole page unreadable. The column is then
+  `datetime64[us]`; other dates are read as before. With pandas 2, a page with
+  such a date still cannot be joined with a page of ordinary dates
+  (`OutOfBoundsDatetime`): parse the rows of both in one call, convert the
+  ordinary column with `.dt.as_unit("us")` first, or use pandas 3.
+- `odata.to_frame` no longer fails at random with `FloatingPointError` on a
+  column of `/Date(...)/` values with gaps with pandas 2. It happened mostly for
+  dates from 1967 to 1969, and the same page could be read on a second try.
+- `opendatasoft.needs_export` and `opendatasoft.pages` no longer take the
+  `total_count` of a query with a `group_by` for the number of all groups. A
+  portal may count only the groups in the answer, so groups could be left out
+  without a warning. With `grouped=True`, `needs_export` is now always `True`
+  and `pages` raises `ValueError`: use the exports endpoint, which returns every
+  group. Run again grouped queries that were paged this way.
+- `ckan.sql_literal` writes a NumPy number as `2.5`, not `np.float64(2.5)`,
+  accepts `Decimal`, and refuses a missing date (`NaT`), which it wrote as the
+  text `'NaT'`.
+- A next-page link with a bad port or a broken host raises the caller's error
+  class in `odata.parse_page` and `ckan.parse_datastore`, not a bare
+  `ValueError`.
+- `ckan.parse_datastore` reads the text `"NaN"` in a number column as a missing
+  value, and whole numbers sent as text beside an empty cell with pandas 3. Both
+  made the page unreadable. A number too large for its column raises the
+  caller's error class instead of `OverflowError`; so it does in
+  `wrapkit.opendatasoft`.
+- `ckan.parse_datastore` refuses a SQL result with two columns of one name, as a
+  join returns. It failed with `AttributeError` or showed one column's values
+  twice. Rename one with `AS`.
+- `ckan.packages_frame` and `ckan.resources_frame` keep titles and descriptions
+  sent as one text per language; they came back empty. A size, count, flag or
+  time that cannot be read raises the caller's error class with the field's name
+  and the `id` of the resource or package, and empty text there is a missing
+  value.
+- `odata.to_frame` no longer uses a pandas rule that a later version removes.
 - A key pasted over two lines was printed in full by the error it caused,
   because the HTTP library quotes it with the break written as `\n`. Secrets are
   now also masked with the escapes Python's `repr` and JSON write (`\n`, `\x2f`,

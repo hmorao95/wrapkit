@@ -4,7 +4,10 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import re  # For finding the host part of a URL as written
 from typing import TYPE_CHECKING  # For the type-only import below
-from urllib.parse import urlsplit  # For taking URLs apart
+from urllib.parse import (
+    urljoin,  # For resolving a relative next-page link
+    urlsplit,  # For taking URLs apart
+)
 
 if TYPE_CHECKING:
     from urllib.parse import SplitResult  # For the split URL type hint
@@ -130,7 +133,10 @@ def same_origin_link(link: str, reference: str | None) -> str | None:
     Returns:
         str | None: The link (on ``https`` if the request was), or ``None``
         if it points at another host or port, or is refused.
-    """
+
+    Raises:
+        ValueError: If the link's host or port cannot be read.
+    """  # ruff: ignore[extraneous-docstring-exception] - urlsplit raises it
     if not reference or not urlsplit(reference).hostname:
         return link
     if _CONTROL.search(link) or _user_info(link) not in {None, _user_info(reference)}:
@@ -143,3 +149,50 @@ def same_origin_link(link: str, reference: str | None) -> str | None:
         parts = upgraded
         link = parts.geturl()
     return None if leaves_origin(reference, link) else link
+
+
+def next_page_link(
+    link: str,
+    requested: str | None,
+    *,
+    context: str | None = None,
+    source: str,
+    error: type[Exception],
+) -> str:
+    """
+    This function returns the absolute URL of a next page, checked to stay on the requested origin.
+
+    A wrapper sends the next request with its key, so the link is never
+    followed to a host the server names (see :func:`same_origin_link`).
+
+    Args:
+        link (str): The link as the server sent it, absolute or relative.
+        requested (str | None): The URL that was requested, or ``None`` when
+            it is not known (any host is accepted then).
+        context (str | None): The URL a relative link is resolved against,
+            when the answer names one; ``requested`` otherwise.
+        source (str): The service, for the error message.
+        error (type[Exception]): The exception class to raise.
+
+    Returns:
+        str: The link.
+
+    Raises:
+        error: If the link points at another host or port, or its host or
+            port cannot be read.
+    """  # ruff: ignore[extraneous-docstring-exception] - raises the caller's class, `error`
+    try:
+        joined = urljoin(urljoin(requested or "", context or ""), link)
+        parts = urlsplit(joined)
+        _ = parts.port  # reading it checks it
+        checked = same_origin_link(joined, requested)
+    except ValueError as exc:
+        msg = f"{source} sent a next-page link that is not a URL: {exc}"
+        raise error(msg) from exc
+    if checked is None:
+        msg = (
+            f"{source} sent a next-page link to another host "
+            f"({parts.netloc}); it is not followed."
+        )
+        raise error(msg)
+    return checked

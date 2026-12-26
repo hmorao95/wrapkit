@@ -3,9 +3,11 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import datetime as dt  # For the date and time values given to sql_literal
+import decimal  # For the decimal values given to sql_literal
 import json  # For decoding the filters sent to the datastore
 from typing import Any  # For type hints of the synthetic answers and wrong-typed values
 
+import numpy as np  # For the NumPy scalars given to sql_literal
 import pandas as pd  # For the timestamps and missing values in the frames
 import pytest  # For parametrized tests and expected exceptions
 
@@ -22,6 +24,10 @@ _CLI_TEXT: Any = "10"
 _FLOAT: Any = 1.0
 _NO_TOTAL: Any = None
 _NOT_PACKAGES: Any = ["alpha"]
+
+
+# A meter number of 18 digits, which a 64-bit float rounds.
+_METER = 571313174000000017
 
 
 # --------------------------------------------------------------------------- #
@@ -257,6 +263,44 @@ def test_packages_frame_keeps_standard_fields() -> None:
     )
 
 
+def test_packages_frame_keeps_titles_in_several_languages() -> None:
+    """This function checks that only ``organization`` becomes its name; a text per language stays as sent."""
+    title = {"de": "Stromverbrauch", "fr": "Consommation"}
+    resource = {**_RES_A, "name": {"en": "Data"}, "description": title}
+    package = {**_package("alpha", resource), "title": title, "notes": {"en": "Text"}}
+    frame = ckan.packages_frame([package])
+    assert frame["title"].iloc[0] == title
+    assert frame["notes"].iloc[0] == {"en": "Text"}
+    assert frame["organization"].iloc[0] == "example-org"
+    resources = ckan.resources_frame(package)
+    assert resources["name"].iloc[0] == {"en": "Data"}
+    assert resources["description"].iloc[0] == title
+
+
+def test_metadata_sent_as_an_object_with_a_name_becomes_the_name() -> None:
+    """This function checks that a format or license sent as an object gives its name, an organization without one nothing."""
+    resource = {**_RES_A, "format": {"id": 7, "name": "CSV"}}
+    package = {
+        **_package("alpha", resource),
+        "license_id": {"name": "cc-by", "url": "https://example.org"},
+        "organization": {"title": "Example"},
+    }
+    frame = ckan.packages_frame([package])
+    assert frame["license_id"].tolist() == ["cc-by"]
+    assert frame["organization"].isna().all()
+    assert ckan.resources_frame(package)["format"].tolist() == ["CSV"]
+
+
+def test_packages_frame_reads_dates_nanoseconds_cannot_hold() -> None:
+    """This function checks that .NET's empty date does not stop the listing."""
+    empty = {"id": "p", "metadata_modified": "0001-01-01T00:00:00"}
+    frame = ckan.packages_frame([_package("alpha"), empty])
+    assert [d.isoformat() for d in frame["metadata_modified"]] == [
+        "2024-02-01T00:00:00+00:00",
+        "0001-01-01T00:00:00+00:00",
+    ]
+
+
 def test_packages_frame_missing_fields_and_no_packages() -> None:
     """This function checks that a field a package lacks is missing and no packages give the bare columns."""
     frame = ckan.packages_frame([{"id": "x", "name": "x"}])
@@ -331,6 +375,50 @@ def test_resources_frame_rejects_broken_packages(packages: Any) -> None:
         _PortalError, match=r"Unexpected (package|resource) from the service"
     ):
         ckan.resources_frame(packages, error=_PortalError)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("size", "1.2 MB"),
+        ("size", 10**30),
+        ("datastore_active", "True"),
+        ("created", "31/12/2024"),
+        ("last_modified", {"en": "today"}),
+    ],
+)
+def test_resources_frame_names_the_metadata_it_cannot_read(
+    field: str, value: object
+) -> None:
+    """This function checks that a size, flag or time that is none is the portal's error, with the resource and the field."""
+    package = _package("alpha", _RES_A, {**_RES_B, field: value})
+    with pytest.raises(
+        _PortalError,
+        match=f"the Example portal sent a resource \\(id 'res-b'\\) whose '{field}' cannot be read",
+    ):
+        ckan.resources_frame(package, source="the Example portal", error=_PortalError)
+
+
+def test_resources_frame_refuses_flags_that_fail_only_together() -> None:
+    """This function checks flags sent as ``true`` and as ``1``, each of which alone can be read."""
+    package = _package("alpha", _RES_A, {**_RES_B, "datastore_active": 1})
+    with pytest.raises(
+        _PortalError, match="sent a resource whose 'datastore_active' cannot be read"
+    ):
+        ckan.resources_frame(package, error=_PortalError)
+
+
+def test_resources_frame_reads_empty_text_as_missing() -> None:
+    """This function checks that a size, flag or time left empty is missing, and a size sent as text a number."""
+    empty = dict.fromkeys(("size", "datastore_active", "created"), "")
+    frame = ckan.resources_frame(
+        _package("alpha", _RES_A, {**_RES_B, **empty}, {**_RES_B, "size": "77"})
+    )
+    assert frame["size"].dtype == "Int64"
+    assert frame["size"].tolist()[0] == 1234
+    assert frame["size"].tolist()[2] == 77
+    assert frame["datastore_active"].dtype == "boolean"
+    assert frame.loc[1, ["size", "datastore_active", "created"]].isna().all()
 
 
 # --------------------------------------------------------------------------- #
@@ -594,6 +682,11 @@ def test_sql_literal_forms() -> None:
         (10**20, "100000000000000000000"),
         (1.5, "1.5"),
         (-2.5e-10, "-2.5e-10"),
+        (np.float64(2.5), "2.5"),
+        (np.float32(0.5), "0.5"),
+        (np.int64(7), "7"),
+        (decimal.Decimal("10.50"), "10.50"),
+        (decimal.Decimal("1E-7"), "0.0000001"),
         (dt.date(2024, 6, 1), "'2024-06-01'"),
         (dt.datetime.fromisoformat("2024-06-01T12:30"), "'2024-06-01T12:30:00'"),
         (dt.datetime(2024, 6, 1, tzinfo=dt.UTC), "'2024-06-01T00:00:00+00:00'"),
@@ -604,14 +697,33 @@ def test_sql_literal_scalars(value: object, literal: str) -> None:
     assert ckan.sql_literal(value) == literal
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
-def test_sql_literal_rejects_non_finite_numbers(value: float) -> None:
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        np.float64("nan"),
+        np.float32("inf"),
+        decimal.Decimal("NaN"),
+        decimal.Decimal("-Infinity"),
+    ],
+)
+def test_sql_literal_rejects_non_finite_numbers(value: object) -> None:
     """This function checks that NaN and infinities are refused rather than written as names."""
     with pytest.raises(ValueError, match="has no SQL literal"):
         ckan.sql_literal(value)
 
 
-@pytest.mark.parametrize("value", [b"bytes", ["a"], {"a": 1}, dt.time(12, 0)])
+def test_sql_literal_rejects_a_missing_date() -> None:
+    """This function checks that ``NaT`` is refused rather than written as the text ``'NaT'``."""
+    with pytest.raises(ValueError, match="NaT is not a date"):
+        ckan.sql_literal(pd.NaT)
+
+
+@pytest.mark.parametrize(
+    "value", [b"bytes", ["a"], {"a": 1}, dt.time(12, 0), pd.NA, np.bool_(1)]
+)
 def test_sql_literal_rejects_other_types(value: object) -> None:
     """This function checks that types without an unambiguous literal are refused."""
     with pytest.raises(TypeError, match="No SQL literal"):
@@ -803,6 +915,27 @@ def test_parse_datastore_keeps_the_next_link_on_the_portal() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "http://ckan.example.org:abc/x",
+        "http://ckan.example.org:99999/x",
+        "http://[x/api",
+    ],
+)
+def test_parse_datastore_rejects_a_next_link_that_is_no_url(link: str) -> None:
+    """This function checks that a next link with a bad port or a broken host is the portal's error."""
+    with pytest.raises(
+        _PortalError, match="the Example portal sent a next-page link that is not a URL"
+    ):
+        ckan.parse_datastore(
+            _result(_links={"next": link}),
+            base="https://ckan.example.org",
+            source="the Example portal",
+            error=_PortalError,
+        )
+
+
 def test_parse_datastore_without_total_or_links() -> None:
     """This function checks that ``include_total=false`` and a result without links give ``None``."""
     result = _result(total=None, _links="none")
@@ -842,6 +975,132 @@ def test_parse_datastore_list_records() -> None:
     frame = ckan.parse_datastore(result).frame
     assert frame["Name"].tolist() == ["a", "b"]
     assert frame["N"].dtype == "Int64"
+
+
+@pytest.mark.parametrize("declared", ["int8", "text"])
+@pytest.mark.parametrize("beside", [1, None])
+def test_parse_datastore_keeps_long_whole_numbers(
+    declared: str, beside: int | None
+) -> None:
+    """This function checks that a number above 2**53 is exact, also next to a null and in a column of another type."""
+    result = {
+        "fields": [{"id": "meter", "type": declared}],
+        "records": [{"meter": _METER}, {"meter": beside}, {"meter": -_METER}],
+    }
+    meter = ckan.parse_datastore(result).frame["meter"]
+    assert meter.tolist()[0] == _METER
+    assert meter.tolist()[2] == -_METER
+    assert meter.isna().tolist() == [False, beside is None, False]
+
+
+@pytest.mark.parametrize(
+    ("sent", "dtype"),
+    [
+        ([_METER, None, -5], "Int64"),
+        ([str(_METER), "NaN", "-5"], "Int64"),
+        ([_METER, None], "Int64"),
+        ([5, None, "7"], "float64"),
+        ([_METER, 2.5], "float64"),
+        ([str(_METER), "2.5"], "float64"),
+        ([1e17, None], "float64"),
+        ([str(_METER), "Infinity"], "float64"),
+        ([2**63, None], "float64"),
+        ([None, None], "float64"),
+    ],
+)
+def test_parse_datastore_keeps_long_whole_numbers_declared_numeric(
+    sent: list[Any], dtype: str
+) -> None:
+    """This function checks that only a ``numeric`` column of whole numbers that floats round is not float."""
+    result = {
+        "fields": [{"id": "x", "type": "numeric"}],
+        "records": [{"x": v} for v in sent],
+    }
+    column = ckan.parse_datastore(result).frame["x"]
+    read = int if dtype == "Int64" else float
+    assert column.dtype == dtype
+    assert column.dropna().tolist() == [read(v) for v in sent if v not in {None, "NaN"}]
+
+
+def test_parse_datastore_reads_a_long_number_as_the_nearest_float() -> None:
+    """This function checks that a null does not change how a float column rounds."""
+    records = [{"x": _METER}, {"x": str(_METER)}, {"x": None}]
+    result = {"fields": [{"id": "x", "type": "float8"}], "records": records}
+    values = ckan.parse_datastore(result).frame["x"]
+    assert values.dtype == "float64"
+    assert values.tolist()[:2] == [float(_METER)] * 2
+
+
+def test_parse_datastore_reads_mixed_whole_numbers() -> None:
+    """This function checks an integer column of numbers, numeric text, whole floats and nulls."""
+    sent = [_METER, "5", 2.0, None, str(_METER)]
+    result = {
+        "fields": [{"id": "n", "type": "int8"}],
+        "records": [{"n": v} for v in sent],
+    }
+    column = ckan.parse_datastore(result).frame["n"]
+    assert column.dtype == "Int64"
+    assert column.dropna().tolist() == [_METER, 5, 2, _METER]
+    assert pd.isna(column.iloc[3])
+    result["records"] = [{"n": v} for v in (_METER, 2.0, None)]
+    column = ckan.parse_datastore(result).frame["n"]
+    assert column.dropna().tolist() == [_METER, 2]
+    for value in (2**63, "9" * 30):
+        result["records"] = [{"n": value}, {"n": None}]
+        with pytest.raises(ckan.CKANError, match="column 'n' that is not int8"):
+            ckan.parse_datastore(result)
+
+
+@pytest.mark.parametrize("declared", ["numeric", "float8"])
+def test_parse_datastore_reads_nan_as_missing(declared: str) -> None:
+    """This function checks the text ``"NaN"``, which PostgreSQL writes in JSON for a number that is none."""
+    result = {
+        "fields": [{"id": "price", "type": declared}],
+        "records": [{"price": v} for v in (1.5, "NaN", None, "Infinity", "2")],
+    }
+    prices = ckan.parse_datastore(result).frame["price"]
+    assert prices.dtype == "float64"
+    assert prices.isna().tolist() == [False, True, True, False, False]
+    assert prices.dropna().tolist() == [1.5, float("inf"), 2.0]
+
+
+def test_parse_datastore_reads_dates_nanoseconds_cannot_hold() -> None:
+    """This function checks open-ended validity dates, which pandas 2 refuses in a column of nanoseconds."""
+    result = {
+        "fields": [{"id": "day", "type": "date"}, {"id": "at", "type": "timestamptz"}],
+        "records": [
+            {"day": "2024-06-01", "at": "2024-06-01T01:30:00+01:00"},
+            {"day": "9999-12-31", "at": "9999-12-31T00:00:00+00:00"},
+            {"day": None, "at": None},
+            {"day": "0001-01-01", "at": "0001-01-01T00:00:00+00:00"},
+        ],
+    }
+    frame = ckan.parse_datastore(result).frame
+    assert [d.isoformat() for d in frame["day"].dropna()] == [
+        "2024-06-01T00:00:00",
+        "9999-12-31T00:00:00",
+        "0001-01-01T00:00:00",
+    ]
+    assert str(frame["at"].dt.tz) == "UTC"
+    assert [d.isoformat() for d in frame["at"].dropna()] == [
+        "2024-06-01T00:30:00+00:00",
+        "9999-12-31T00:00:00+00:00",
+        "0001-01-01T00:00:00+00:00",
+    ]
+
+
+def test_parse_datastore_rejects_a_repeated_column() -> None:
+    """This function checks that two columns with one name, as a join sends them, are refused with the remedy."""
+    year = {"id": "year", "type": "int4"}
+    internal = {"id": "_id", "type": "int4"}
+    result = {"fields": [internal, year, internal, year], "records": [[1, 2020, 2, 1]]}
+    with pytest.raises(
+        _PortalError,
+        match=r"the Example portal sent more than one column named 'year'.* AS ",
+    ):
+        ckan.parse_datastore(result, source="the Example portal", error=_PortalError)
+    result = {"fields": [internal, year, internal], "records": [[1, 2020, 2]]}
+    assert ckan.parse_datastore(result).frame["year"].tolist() == [2020]
 
 
 def test_parse_datastore_no_rows_keeps_columns() -> None:
