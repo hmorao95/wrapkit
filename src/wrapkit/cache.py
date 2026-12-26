@@ -16,6 +16,7 @@ and :meth:`DiskCache.put`; :func:`cache_key` gives the default one.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import contextlib  # For keeping the first error when the cleanup fails too
 import enum  # For the one-member DefaultCacheDir enum
 import hashlib  # For the SHA-256 digest that names a cache file
 import json  # For the key digest input and the cached answers
@@ -26,6 +27,10 @@ import tempfile  # For the exclusive temp file a put writes first
 import time  # For the clock an entry's age is measured against
 from pathlib import Path  # For the cache directory and entry paths
 from typing import TYPE_CHECKING, Any  # For type hints
+
+from wrapkit._files import (
+    retry_while_in_use,  # For replacing an entry another thread is reading
+)
 
 if TYPE_CHECKING:
     import logging  # For the logger type hint
@@ -339,13 +344,20 @@ class DiskCache:
         (which the entry keeps), so it is never a file or link someone else
         put there, nor the temp file of another put of the same key.
 
+        Windows refuses to replace an entry that another thread or program
+        has open. The put then tries again for up to a second.
+
         Args:
             endpoint (str): The path or URL that was requested.
             params (Sequence[tuple[str, Any]] | None): Request parameters.
             payload (object): A JSON-serialisable answer.
             key (str | None): The entry's key (see :meth:`path`); the default
                 key of ``endpoint`` and ``params`` when ``None``.
-        """
+
+        Raises:
+            OSError: If the entry cannot be written, or stays in use on
+                Windows. The earlier entry is then unchanged.
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by the file operations
         file = self.path(endpoint, params, key=key)
         if file is None:
             return
@@ -363,9 +375,12 @@ class DiskCache:
                 stream.write(text)
             # A rename replaces whatever sits at the entry name, a symlink
             # included, without following it.
-            temp.replace(file)
+            retry_while_in_use(temp.replace, file)
         except BaseException:
-            temp.unlink(missing_ok=True)
+            # The error that stopped the write is the one to raise, Ctrl+C
+            # above all, even if the temp file cannot be removed.
+            with contextlib.suppress(OSError):
+                retry_while_in_use(temp.unlink, missing_ok=True)
             raise
 
     def _debug(self, msg: str, *args: object) -> None:

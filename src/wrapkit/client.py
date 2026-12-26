@@ -298,6 +298,16 @@ _CHALLENGE_SCAN = 20_000
 # Response headers never cached (lower case): a cookie belongs to one session.
 _UNCACHED_HEADERS = frozenset({"set-cookie", "set-cookie2"})
 
+# Response headers that describe the bytes as they were sent (lower case). A
+# stored body is kept decompressed and in one piece, so they do not describe it.
+_TRANSFER_HEADERS = frozenset(
+    {"content-encoding", "transfer-encoding", "content-length"}
+)
+
+# Request headers that choose the format or the language of an answer (lower
+# case); a request's own are part of the key its answer is stored under.
+_ACCEPT_HEADERS = frozenset({"accept", "accept-language"})
+
 # Causes of a transport error kept with chain_transport_cause.
 _CAUSE_DEPTH = 5
 
@@ -544,6 +554,40 @@ def _kept_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
         ``Set-Cookie2`` (any case), which belong to one session only.
     """
     return {k: v for k, v in headers if k.lower() not in _UNCACHED_HEADERS}
+
+
+def _accept_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """
+    This function returns the headers of a request that choose the format or the language of its answer.
+
+    Args:
+        headers (Mapping[str, str] | None): The request's own headers.
+
+    Returns:
+        dict[str, str]: ``Accept`` and ``Accept-Language`` (any case), under
+        their lower-case names; empty when the request gives neither.
+    """
+    given = dict(headers or {})
+    return {k.lower(): str(v) for k, v in given.items() if k.lower() in _ACCEPT_HEADERS}
+
+
+def _key_with_accept(key: str, accept: Mapping[str, str]) -> str:
+    """
+    This function adds a request's ``Accept`` headers to its cache key.
+
+    Args:
+        key (str): What ``_cache_key`` returned.
+        accept (Mapping[str, str]): What :func:`_accept_headers` returned.
+
+    Returns:
+        str: ``key`` itself when ``accept`` is empty, so the entries of such
+        requests keep their names; otherwise a SHA-256 digest, in hex, of the
+        key and the headers.
+    """
+    if not accept:
+        return key
+    blob = json.dumps([key, sorted(accept.items())], separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 _GUARD_ATTRIBUTE = "_wrapkit_key_guard"
@@ -992,6 +1036,8 @@ class _Prepared:
             not use the cache.
         log_name (str): Secret-free name for the request line.
         body (object): The JSON body, else the ``data`` body, else ``None``.
+        accept (Mapping[str, str]): The request's own ``Accept`` and
+            ``Accept-Language`` headers, under lower-case names.
     """
 
     verb: str
@@ -1001,6 +1047,7 @@ class _Prepared:
     key: str | None
     log_name: str = ""
     body: object = None
+    accept: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1297,6 +1344,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         self._snapshot: Snapshot | None = (
             options["snapshot"] if "snapshot" in options else Snapshot.from_env()
         )
+        self._told_older_snapshot = False
         self._recorder: Recorder | None = (
             options["recorder"] if "recorder" in options else Recorder()
         )
@@ -2097,13 +2145,20 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         body: object,
     ) -> str:
         """
-        This method returns the cache key of a request; it names the cache file.
+        This method returns the cache key of a request; it names the cache file and the snapshot entry.
 
         Called only when ``_send`` is asked to cache and the client has a
-        cache. Override to leave out what does not change the answer (a
-        request id in the body, say). Return a safe file name (ASCII
-        letters, digits, ``.``, ``_`` and ``-``), such as a SHA-256 hex
-        digest, computed without the key.
+        cache, or when the client has a snapshot. Override to leave out what
+        does not change the answer (a request id in the body, say). Return a
+        safe file name (ASCII letters, digits, ``.``, ``_`` and ``-``), such
+        as a SHA-256 hex digest, computed without the key.
+
+        The headers are not passed. A request given its own ``Accept`` or
+        ``Accept-Language`` (in the ``headers`` argument of ``_send``) is
+        stored under a SHA-256 digest of what this method returns and those
+        two headers, so the same request in two formats or languages has two
+        entries. The headers of the session, the same for every request, are
+        not part of any key.
 
         Args:
             method (str): The HTTP method, upper case.
@@ -2158,6 +2213,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         params: Params | None,
         body: object,
         *,
+        headers: Mapping[str, str] | None = None,
         label: str | None,
         log_label: str | None,
         cache: bool,
@@ -2173,6 +2229,7 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             path_or_url (str): A path below ``base_url``, or a full URL.
             params (Params | None): Query parameters.
             body (object): The JSON body, else the ``data`` body.
+            headers (Mapping[str, str] | None): The request's own headers.
             label (str | None): Name for retry and answer lines and errors.
             log_label (str | None): Name for the request line.
             cache (bool): Whether the request uses the cache.
@@ -2187,12 +2244,13 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         log_name = name if log_label is None else log_label
         if not self.announce_each_attempt:
             self._announce(verb, log_name, pairs, body)
+        accept = _accept_headers(headers)
         key = (
-            self._cache_key(verb, url, pairs, body)
+            _key_with_accept(self._cache_key(verb, url, pairs, body), accept)
             if cache and self._cache is not None
             else None
         )
-        return _Prepared(verb, url, name, pairs, key, log_name, body)
+        return _Prepared(verb, url, name, pairs, key, log_name, body, accept)
 
     def _attempt_callbacks(
         self, prepared: _Prepared
@@ -2266,7 +2324,9 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         This method archives, checks, records and caches an answer from the network.
 
         A recording snapshot stores the answer before ``_check``, so a replay
-        meets the same error answers and raises the same errors.
+        meets the same error answers and raises the same errors. An answer
+        that cannot be written to the cache is returned all the same, with a
+        warning.
 
         Args:
             prepared (_Prepared): The request.
@@ -2301,7 +2361,14 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             "url": _without_params(str(resp.url), self.key_params),
             "retrieved_at": retrieved_at,
         }
-        self._cache.put(prepared.url, prepared.pairs, payload, key=prepared.key)
+        try:
+            self._cache.put(prepared.url, prepared.pairs, payload, key=prepared.key)
+        except OSError as exc:
+            self.logger.warning(
+                "The answer for %s could not be stored in the cache: %s",
+                self._mask(prepared.name),
+                self._masked_text(exc),
+            )
 
     def _snapshot_key(self, prepared: _Prepared) -> str:
         """
@@ -2311,11 +2378,25 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
             prepared (_Prepared): The request.
 
         Returns:
-            str: The cache key, from ``_cache_key`` (without the API key), so
-            a request is archived under the name it is cached under.
+            str: The cache key, from ``_cache_key`` (without the API key) and
+            the request's own ``Accept`` and ``Accept-Language``, so a
+            request is archived under the name it is cached under.
         """
         if prepared.key is not None:
             return prepared.key
+        return _key_with_accept(self._plain_key(prepared), prepared.accept)
+
+    def _plain_key(self, prepared: _Prepared) -> str:
+        """
+        This method returns the key of a request without its ``Accept`` headers.
+
+        Args:
+            prepared (_Prepared): The request.
+
+        Returns:
+            str: What ``_cache_key`` returns, the name wrapkit up to 0.11.8
+            stored every answer under.
+        """
         return self._cache_key(
             prepared.verb, prepared.url, prepared.pairs, prepared.body
         )
@@ -2364,6 +2445,12 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
                 "params": [list(pair) for pair in request.params],
                 "body_sha256": request.body_sha256,
                 "label": self._mask(prepared.name),
+                # Always there, empty for a request without them: an entry
+                # that lacks it is from wrapkit 0.11.8 or earlier, which
+                # _older_answer needs to know.
+                "accept_headers": {
+                    name: self._mask(value) for name, value in prepared.accept.items()
+                },
             },
         )
 
@@ -2384,13 +2471,52 @@ class _ClientCore[RespT: (requests.Response, httpx.Response)]:
         """  # ruff: ignore[extraneous-docstring-exception] - raised by Snapshot.require
         if self._snapshot is None or not self._snapshot.replaying:
             return None
-        answer = self._snapshot.require(
-            self.distribution, self._snapshot_key(prepared), prepared.name
-        )
+        key = self._snapshot_key(prepared)
+        answer = None
+        if prepared.accept:
+            answer = self._snapshot.get(self.distribution, key)
+            if answer is None:
+                answer = self._older_answer(self._snapshot, prepared)
+        if answer is None:
+            answer = self._snapshot.require(self.distribution, key, prepared.name)
         if self.announce_each_attempt:
             self._announce_prepared(prepared)
         self.logger.debug("Replayed from snapshot: %s", prepared.name)
         return _stored_form(answer)
+
+    def _older_answer(
+        self, snapshot: Snapshot, prepared: _Prepared
+    ) -> StoredAnswer | None:
+        """
+        This method looks for the answer to a request with ``Accept`` headers in an older snapshot.
+
+        Up to wrapkit 0.11.8 the headers were not part of the key, so the
+        answer is under the key of the request without them. An entry there
+        that describes its ``accept_headers`` was written later, for a request
+        that gave none: it is not the answer, which may differ in format.
+
+        Args:
+            snapshot (Snapshot): The snapshot being replayed.
+            prepared (_Prepared): The request, with ``Accept`` headers.
+
+        Returns:
+            StoredAnswer | None: The answer, or ``None`` if there is none or
+            it answers another request. The first one a client uses is
+            logged at INFO.
+        """
+        answer = snapshot.get(self.distribution, self._plain_key(prepared))
+        if answer is None or "accept_headers" in answer.request:
+            return None
+        if not self._told_older_snapshot:
+            self._told_older_snapshot = True
+            self.logger.info(
+                "The snapshot's answer to %s was recorded before wrapkit told"
+                " apart requests that differ only in Accept or Accept-Language."
+                " If this code asks for one address in two formats or"
+                " languages, record the snapshot again: it holds only one.",
+                prepared.name,
+            )
+        return answer
 
     def _replay_or_cache(
         self, prepared: _Prepared
@@ -3052,7 +3178,10 @@ class BaseClient(_ClientCore[requests.Response]):
             json (object): A JSON body.
             data (object): A form or raw body.
             headers (Mapping[str, str] | None): Extra headers, which win over
-                the User-Agent and the ``key_header`` the client adds.
+                the User-Agent and the ``key_header`` the client adds. An
+                ``Accept`` or ``Accept-Language`` given here is part of the
+                key the answer is cached and archived under; one set on the
+                session is not.
             label (str | None): Secret-free name of the request for retry
                 and answer log lines and for errors; ``path_or_url`` when
                 ``None``.
@@ -3117,6 +3246,7 @@ class BaseClient(_ClientCore[requests.Response]):
             path_or_url,
             params,
             json if json is not None else data,
+            headers=headers,
             label=label,
             log_label=log_label,
             cache=cache,
@@ -3547,7 +3677,10 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             params (Params | None): Query parameters, the key included.
             json (object): A JSON body.
             data (object): A form body.
-            headers (Mapping[str, str] | None): Extra headers, which win.
+            headers (Mapping[str, str] | None): Extra headers, which win. An
+                ``Accept`` or ``Accept-Language`` given here is part of the
+                key the answer is cached and archived under; one set on the
+                session is not.
             label (str | None): Secret-free name of the request;
                 ``path_or_url`` when ``None``.
             cache (bool): Use the on-disk cache, if any (any method).
@@ -3598,6 +3731,7 @@ class AsyncBaseClient(_ClientCore[httpx.Response]):
             path_or_url,
             params,
             json if json is not None else data,
+            headers=headers,
             label=label,
             log_label=log_label,
             cache=cache,
@@ -3756,12 +3890,20 @@ def _httpx_response(stored: Mapping[str, Any], method: str) -> httpx.Response:
 
     Returns:
         httpx.Response: The answer, without the ``Set-Cookie`` headers an
-        entry written by wrapkit 0.6 may hold.
+        entry written by wrapkit 0.6 may hold, and without the headers that
+        describe the bytes as sent (``Content-Encoding``,
+        ``Transfer-Encoding`` and ``Content-Length``): the stored body is
+        already decompressed, and ``httpx`` would decompress it again.
+        ``httpx`` sets ``Content-Length`` to the size of the stored body, and
+        leaves it out when that is empty. An answer to HEAD keeps its own, the
+        size of the body a GET would get.
     """
     url = str(stored["url"])
+    dropped = _TRANSFER_HEADERS - ({"content-length"} if method == "HEAD" else set())
+    headers = _kept_headers(stored["headers"].items())
     return httpx.Response(
         int(stored["status"]),
-        headers=_kept_headers(stored["headers"].items()),
+        headers={k: v for k, v in headers.items() if k.lower() not in dropped},
         content=base64.b64decode(stored["content"]),
         request=httpx.Request(method, url),
     )

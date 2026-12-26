@@ -922,3 +922,383 @@ def test_dates_nanoseconds_cannot_hold_must_be_valid() -> None:
     frame = pd.DataFrame({"date": ["1209-01-01", "not a date"]})
     with pytest.raises(ValueError, match="not a date"):
         incremental.key_strings(frame, ["date"])
+
+
+# --------------------------------------------------------------------------- #
+# A file of kept vintages updated without revisions="keep"
+# --------------------------------------------------------------------------- #
+
+
+def _kept_file(path: Path, **options: Any) -> None:
+    """
+    This function writes a CSV that holds two vintages of Portugal and one of Spain.
+
+    Args:
+        path (Path): The CSV.
+        **options (Any): Further :func:`incremental.update_frame` options.
+    """
+    for values, vintage in (([1.0, 2.0], "2024-04-30"), ([1.5, 2.0], "2024-05-31")):
+        _update(path, _gdp(values), revisions="keep", vintage=vintage, **options)
+
+
+@pytest.mark.parametrize("values", [[1.5, 2.0], [1.7, 2.0]])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_update_frame_refuses_to_replace_kept_vintages(
+    tmp_path: Path, values: list[float], dry_run: bool
+) -> None:
+    """This test checks that an update without ``revisions="keep"`` raises and leaves the file and its log alone."""
+    path = tmp_path / "gdp.csv"
+    _kept_file(path)
+    log = path.with_name("gdp.csv.updates.jsonl")
+    before = path.read_bytes(), log.read_bytes()
+    with pytest.raises(ValueError, match=r"'vintage'.*would delete.*revisions='keep'"):
+        _update(path, _gdp(values), dry_run=dry_run, log=True, record=True)
+    assert (path.read_bytes(), log.read_bytes()) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, log.name]
+
+
+def test_update_frame_names_kept_vintages_before_other_columns(tmp_path: Path) -> None:
+    """This test checks that kept vintages are reported even when the columns differ too."""
+    path = tmp_path / "gdp.csv"
+    _kept_file(path, vintage_col="fetched_on")
+    fresh = _gdp([1.5, 2.0]).assign(flag="p")
+    for allow in (True, False):
+        with pytest.raises(ValueError, match="'fetched_on'") as caught:
+            _update(path, fresh, vintage_col="fetched_on", allow_schema_change=allow)
+        assert not isinstance(caught.value, incremental.SchemaChangeError)
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_kept_vintages_under_a_forgotten_name_are_refused(
+    tmp_path: Path, allow: bool
+) -> None:
+    """This test checks an update that names neither ``revisions="keep"`` nor the file's own vintage column."""
+    path = tmp_path / "gdp.csv"
+    _kept_file(path, vintage_col="known_at")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="vintage_col='known_at'") as caught:
+        _update(path, _gdp([1.7, 2.0]), allow_schema_change=allow)
+    assert not isinstance(caught.value, incremental.SchemaChangeError)
+    assert path.read_bytes() == before
+    stored = pd.read_csv(path)
+    with pytest.raises(ValueError, match="vintage_col='known_at'"):
+        incremental.upsert(stored, _gdp([1.7, 2.0]), KEYS)
+    # The source may have started to send a column of that name.
+    named = _gdp([1.7, 2.0]).assign(known_at="2024-06-30")
+    with pytest.raises(ValueError, match="vintage_col='known_at'"):
+        incremental.upsert(stored, named, KEYS)
+    # With the kind column among them they are the source's own.
+    own = named.assign(known_at_kind="published")
+    assert len(incremental.upsert(stored, own, KEYS)) == 2
+
+
+def test_a_kind_column_with_other_words_is_the_source_s_own() -> None:
+    """This test checks a source that stops sending its ``status`` and ``status_kind`` columns."""
+    stored = _gdp([1.0, 2.0]).assign(status="x", status_kind=["published", "draft"])
+    assert len(incremental.upsert(stored, _gdp([1.5, 2.0]), KEYS)) == 2
+
+
+def test_kept_vintages_without_a_kind_column_are_refused(tmp_path: Path) -> None:
+    """This test checks a file of wrapkit 0.10.1, which marked vintages by the ``vintage`` column alone."""
+    path = tmp_path / "gdp.csv"
+    _kept_file(path)
+    old = pd.read_csv(path).drop(columns="vintage_kind")
+    old.to_csv(path, index=False)
+    with pytest.raises(ValueError, match=r"drop\(columns=\['vintage'\]\)"):
+        _update(path, _gdp([1.7, 2.0]))
+    # One row for each key has no older vintage to lose.
+    single = old.drop_duplicates(KEYS, keep="last")
+    assert len(incremental.upsert(single, _gdp([1.7, 2.0]), KEYS)) == 2
+    # A key column the stored rows lack does not tell their vintages apart.
+    fresh = _gdp([1.7, 2.0]).assign(unit="EUR")
+    with pytest.raises(ValueError, match="would delete"):
+        incremental.upsert(old, fresh, [*KEYS, "unit"])
+    assert len(incremental.upsert(single, fresh, [*KEYS, "unit"])) == 4
+    assert len(incremental.upsert(old[["value", "vintage"]], fresh, KEYS)) == 3
+
+
+def test_the_advice_names_the_date_columns_of_the_update() -> None:
+    """This test checks the advice for periods stored as text, which ``as_of`` would refuse as dates."""
+    first = _gdp([1.0, 2.0]).assign(date="2024Q1")
+    stored = incremental.upsert(
+        first.iloc[0:0], first, KEYS, date_cols=(), revisions="keep"
+    )
+    with pytest.raises(ValueError, match=r"vintage_col='vintage', date_cols=\(\)\)"):
+        incremental.upsert(stored, first, KEYS, date_cols=())
+    assert (
+        len(incremental.as_of(stored, KEYS, vintage_col="vintage", date_cols=())) == 2
+    )
+
+
+def test_import_vintages_keeps_two_updates_of_one_day(tmp_path: Path) -> None:
+    """This test checks that only an imported row replaces stored rows of its key and vintage."""
+    path = tmp_path / "gdp.csv"
+    for value in (1.0, 1.5, 1.7):
+        _update(path, _gdp([value, 2.0]), revisions="keep", vintage="2024-05-31")
+    stored = incremental.read_existing(path, _gdp([1.0, 2.0]), ["value"])
+    repaired = incremental.import_vintages(stored, stored.iloc[:0], KEYS)
+    assert repaired["value"].tolist() == [2.0, 1.0, 1.5, 1.7]
+    # Of imported rows with one key and vintage the last counts.
+    published = _gdp([1.9, 1.8], ("PT", "PT")).assign(vintage="2024-05-31")
+    merged = incremental.import_vintages(stored, published, KEYS)
+    assert merged["value"].tolist() == [2.0, 1.8]
+
+
+def test_kept_vintages_can_be_reduced_to_the_latest_values(tmp_path: Path) -> None:
+    """This test follows the error's advice: another file from ``as_of``, without the vintage columns."""
+    path = tmp_path / "gdp.csv"
+    _kept_file(path)
+    stored = incremental.read_existing(path, _gdp([1.0, 2.0]), ["value"])
+    latest = incremental.as_of(stored, KEYS, vintage_col="vintage")
+    with pytest.raises(ValueError, match="would delete"):
+        incremental.upsert(latest, _gdp([1.5, 3.0]), KEYS)
+    other = tmp_path / "latest.csv"
+    latest.drop(columns=["vintage", "vintage_kind"]).to_csv(other, index=False)
+    assert not _update(other, _gdp([1.5, 2.0])).written
+    result = _update(other, _gdp([1.5, 3.0]))
+    assert (result.new, result.revised, result.rows) == (0, 1, 2)
+
+
+def test_upsert_refuses_to_replace_kept_vintages() -> None:
+    """This test checks ``upsert``, and that vintages used as a key are merged."""
+    stored = _keep(_gdp([1.0, 2.0]).iloc[0:0], _gdp([1.0, 2.0]), "2024-04-30")
+    stored = _keep(stored, _gdp([1.5, 2.0]), "2024-05-31")
+    with pytest.raises(ValueError, match=r"'vintage'.*would delete.*revisions='keep'"):
+        incremental.upsert(stored, _gdp([1.5, 2.0]), KEYS)
+    # With the vintage among the keys every vintage is a row of its own.
+    later = _gdp([1.6], ("PT",)).assign(vintage="2024-06-30", vintage_kind="fetched")
+    merged = incremental.upsert(stored, later, [*KEYS, "vintage"])
+    assert merged["value"].tolist() == [2.0, 1.0, 1.5, 1.6]
+
+
+@pytest.mark.parametrize("kind", [None, "", pd.NA, np.nan])
+def test_replace_accepts_a_data_column_called_vintage(kind: Any) -> None:
+    """This test checks that a source's own ``vintage`` column is no kept history."""
+    stored = _gdp([1.0, 2.0]).assign(vintage="2023")
+    fresh = _gdp([1.5, 2.0]).assign(vintage="2024")
+    merged = incremental.upsert(stored, fresh, KEYS)
+    assert merged["vintage"].tolist() == ["2024", "2024"]
+    # An empty kind column marks no vintage either.
+    blank = stored.assign(vintage_kind=kind)
+    assert incremental.upsert(blank, fresh, KEYS)["value"].tolist() == [2.0, 1.5]
+
+
+# --------------------------------------------------------------------------- #
+# Row labels and column names of the frames passed in
+# --------------------------------------------------------------------------- #
+
+# Row labels for the four rows of ``_panel``. Only the values of the columns
+# count, so each must give what the labels 0, 1, 2, 3 give.
+_ROW_LABELS = {
+    "repeated": pd.Index([0, 1, 0, 1]),
+    "shuffled": pd.Index([2, 0, 3, 1]),
+    "named": pd.RangeIndex(4, name="row"),
+    "named as a column": pd.RangeIndex(4, name="date"),
+    "named with a number": pd.RangeIndex(4, name=0),
+    "repeated dates": pd.DatetimeIndex(["2024-01-01", "2024-02-01"] * 2, name="date"),
+    "two levels": pd.MultiIndex.from_tuples(
+        [("PT", 1), ("PT", 1), ("ES", 1), ("ES", 2)], names=["code", "value"]
+    ),
+}
+_row_labels = pytest.mark.parametrize(
+    "labels", _ROW_LABELS.values(), ids=list(_ROW_LABELS)
+)
+
+
+def _panel(values: list[float], labels: pd.Index | None = None) -> pd.DataFrame:
+    """
+    This function returns two dates of two countries.
+
+    Args:
+        values (list[float]): Four values: Portugal's two, then Spain's two.
+        labels (pd.Index | None): The row labels; 0 to 3 when ``None``.
+
+    Returns:
+        pd.DataFrame: Columns ``date``, ``code``, ``value``.
+    """
+    return pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01", "2024-02-01"] * 2),
+            "code": ["PT", "PT", "ES", "ES"],
+            "value": values,
+        },
+        index=labels,
+    )
+
+
+@_row_labels
+@pytest.mark.parametrize("revisions", ["replace", "keep"])
+def test_update_frame_ignores_row_labels(
+    tmp_path: Path, labels: pd.Index, revisions: Literal["replace", "keep"]
+) -> None:
+    """This test updates two files with the same rows, labelled 0 to 3 and otherwise."""
+    results = []
+    for name, index in (("plain.csv", None), ("labelled.csv", labels)):
+        path = tmp_path / name
+        for values, vintage in (
+            ([1.0, 2.0, 10.0, 20.0], "2024-03-01"),
+            ([1.0, 2.5, 10.0, 20.0], "2024-04-01"),
+            ([1.0, 2.5, 10.0, 20.0], "2024-05-01"),
+        ):
+            fresh = _panel(values, index)
+            passed = fresh.copy()
+            result = _update(path, fresh, revisions=revisions, vintage=vintage)
+            pd.testing.assert_frame_equal(fresh, passed)
+            results.append(result)
+    counts = [(r.new, r.revised, r.rows, r.written) for r in results]
+    rows = 5 if revisions == "keep" else 4
+    assert counts[:3] == [(4, 0, 4, True), (0, 1, rows, True), (0, 0, rows, False)]
+    assert counts[3:] == counts[:3]
+    for plain, labelled in zip(results[:3], results[3:], strict=True):
+        pd.testing.assert_frame_equal(plain.changes, labelled.changes)
+    assert results[0].path.read_bytes() == results[-1].path.read_bytes()
+
+
+@_row_labels
+def test_other_functions_ignore_row_labels(labels: pd.Index) -> None:
+    """This test checks every function that takes a frame against the same rows labelled 0 to 3."""
+    keys = ["code", "date"]
+    first: Any = ["2024-03-01", None, "2024-03-01", "2024-03-01T12:00:00Z"]
+
+    def outcome(index: pd.Index | None) -> list[pd.DataFrame]:
+        stored = _panel([1.0, 2.0, 10.0, 20.0], index).assign(vintage=first)
+        revised = _panel([1.0, 2.5, 10.0, 21.0], index).assign(vintage="2024-04-01")
+        two = pd.concat([stored, revised])
+        passed = [stored.copy(), revised.copy(), two.copy()]
+        results = [
+            incremental.as_of(two, keys),
+            incremental.as_of(two, keys, "2024-03-15"),
+            incremental.revision_report(two, keys),
+            incremental.import_vintages(stored, revised, keys),
+            incremental.upsert(stored, revised, keys, revisions="keep"),
+            incremental.upsert(stored, revised, keys),
+            incremental.select_new(revised, stored, keys, ["value"]),
+            incremental.read_existing(two, two, text_cols=["vintage"]),
+        ]
+        for frame, copy in zip([stored, revised, two], passed, strict=True):
+            pd.testing.assert_frame_equal(frame, copy)
+        return results
+
+    plain, labelled = outcome(None), outcome(labels)
+    assert plain[0]["value"].tolist() == [1.0, 2.5, 10.0, 21.0]
+    assert plain[1]["value"].tolist() == [1.0, 2.0, 10.0, 20.0]
+    assert plain[2]["change"].tolist() == [1.0, 0.5]
+    assert plain[6]["value"].tolist() == [2.5, 21.0]
+    for expected, got in zip(plain[:-1], labelled[:-1], strict=True):
+        columns = [c for c in expected if c != "vintage"]  # the time of the test
+        pd.testing.assert_frame_equal(expected[columns], got[columns])
+    # A stored frame comes back with the labels it had.
+    pd.testing.assert_index_equal(labelled[-1].index, labels.append(labels))
+
+
+@_row_labels
+def test_functions_accept_labelled_frames_without_rows(labels: pd.Index) -> None:
+    """This test checks frames of zero rows, stored or fresh, that keep their kind of labels."""
+    rows = _panel([1.0, 2.0, 10.0, 20.0], labels).assign(vintage="2024-04-01")
+    none = rows.iloc[0:0]
+    for revisions in ("replace", "keep"):
+        for stored, fresh, count in ((none, rows, 4), (rows, none, 4), (none, none, 0)):
+            merged = incremental.upsert(stored, fresh, KEYS, revisions=revisions)
+            assert len(merged) == count
+    assert incremental.as_of(none, KEYS).empty
+    assert incremental.as_of(rows, KEYS, "2024-03-01").empty
+    assert incremental.revision_report(none, KEYS).empty
+    assert incremental.select_new(none, rows, KEYS, ["value"]).empty
+    assert len(incremental.import_vintages(rows, none, KEYS)) == 4
+
+
+def test_key_strings_reads_fractions_and_early_dates_under_repeated_labels() -> None:
+    """This test checks that each date keeps its own fraction when labels repeat."""
+    dates = ["2024-01-01T00:00:00.5", "2024-01-01T00:00:00.25", "1209-01-01", None]
+    frame = pd.DataFrame({"date": dates}, index=[0, 0, 1, 1])
+    out = incremental.key_strings(frame, ["date"])
+    assert out["date"].tolist() == [
+        "2024-01-01T00:00:00.5",
+        "2024-01-01T00:00:00.25",
+        "1209-01-01T00:00:00",
+        "",
+    ]
+    assert out.index.tolist() == [0, 0, 1, 1]
+
+
+@pytest.mark.parametrize("is_key", [True, False])
+@pytest.mark.parametrize(
+    "name", ["index", "level_0", "_merge", "_then_value", "_prev_value", "_v", "key0"]
+)
+def test_columns_may_have_any_name(tmp_path: Path, name: str, is_key: bool) -> None:
+    """This test checks that no column name clashes with one used inside the module."""
+    keys = ["date", name] if is_key else ["date"]
+    first = pd.DataFrame(
+        {"date": ["2024-01-01", "2024-02-01"], name: ["a", "b"], "value": [1.0, 2.0]}
+    )
+    if is_key:  # one date, so that only this column tells the rows apart
+        first["date"] = "2024-01-01"
+    revised = first.assign(value=[1.0, 2.5])
+    if not is_key:
+        revised[name] = ["c", "b"]
+    changed = [2.5] if is_key else [1.0, 2.5]
+    values = ["value"] if is_key else ["value", name]
+    new = incremental.select_new(revised, first, keys, values)
+    assert new["value"].tolist() == changed
+    for revisions in ("replace", "keep"):
+        path = tmp_path / f"{revisions}.csv"
+        for fresh in (first, revised):
+            result = incremental.update_frame(
+                path, fresh, keys, number_cols=["value"], revisions=revisions
+            )
+        assert result.changes["value"].tolist() == changed
+        assert result.rows == 2 + (len(changed) if revisions == "keep" else 0)
+    published = incremental.import_vintages(
+        first.iloc[0:0], first.assign(vintage="2024-03-01"), keys
+    )
+    assert published["value"].tolist() == [1.0, 2.0]
+
+
+def test_a_new_key_with_the_values_of_the_last_stored_row_is_new(
+    tmp_path: Path,
+) -> None:
+    """This test checks that a row is new by its key, whatever its values are."""
+    # The stored rows are sorted by code, so the last one is Portugal's.
+    stored = _gdp([2.0, 1.0], ("ES", "PT"))
+    fresh = _gdp([2.0, 1.0, 1.0], ("ES", "PT", "FR"))
+    selected = incremental.select_new(fresh, stored, KEYS, ["value"])
+    assert selected["code"].tolist() == ["FR"]
+    path = tmp_path / "gdp.csv"
+    _update(path, stored)
+    assert _update(path, fresh).new == 1
+
+
+def test_select_new_compares_with_the_last_stored_row_of_a_key() -> None:
+    """This test checks stored rows that repeat a key: the last one holds the current value."""
+    stored = pd.concat([_gdp([1.0, 2.0]), _gdp([1.5, 2.0])])
+    selected = incremental.select_new(_gdp([1.5, 2.0]), stored, KEYS, ["value"])
+    assert selected.empty
+
+
+def test_keys_that_differ_after_a_nul_character() -> None:
+    """This test checks codes that a comparison of C strings would take for one."""
+    stored = _gdp([1.0], ("a\x00b",))
+    fresh = _gdp([1.0, 1.0], ("a\x00b", "a\x00c"))
+    selected = incremental.select_new(fresh, stored, KEYS, ["value"])
+    assert selected["code"].tolist() == ["a\x00c"]
+    merged = _keep(stored, fresh, "2024-05-31")
+    assert merged["code"].tolist() == ["a\x00b", "a\x00c"]
+
+
+def test_fractions_of_a_second_keep_their_leading_zeros() -> None:
+    """This test checks that .05 and .5 seconds are different keys."""
+    times = ["2024-01-01T00:00:00.05", "2024-01-01T00:00:00.5", "2024-01-01T00:00:00"]
+    frame = pd.DataFrame({"date": pd.to_datetime(times, format="ISO8601")})
+    assert incremental.key_strings(frame, ["date"])["date"].tolist() == [
+        "2024-01-01T00:00:00.05",
+        "2024-01-01T00:00:00.5",
+        "2024-01-01T00:00:00",
+    ]
+
+
+def test_select_new_accepts_a_key_among_the_value_columns() -> None:
+    """This test checks that a key named in ``value_cols`` too is matched as a key."""
+    stored = _gdp([1.0, 2.0])
+    fresh = _gdp([1.0, 2.5])
+    new = incremental.select_new(fresh, stored, KEYS, ["date", "code", "value"])
+    assert new["value"].tolist() == [2.5]

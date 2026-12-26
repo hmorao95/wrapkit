@@ -158,6 +158,77 @@ def test_disk_cache_put_leaves_no_partial_file(
     assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
 
 
+def test_disk_cache_put_interrupted_with_the_temp_file_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a cleanup that fails does not hide the Ctrl+C that stopped the write."""
+    store = cache.DiskCache(tmp_path, 60.0)
+
+    def _interrupted(*_a: object, **_k: object) -> None:
+        """This function simulates Ctrl+C during the swap."""
+        raise KeyboardInterrupt
+
+    def _in_use(*_a: object, **_k: object) -> None:
+        """This function simulates another program holding the temp file open."""
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: None)
+    monkeypatch.setattr("pathlib.Path.replace", _interrupted)
+    monkeypatch.setattr("pathlib.Path.unlink", _in_use)
+    with pytest.raises(KeyboardInterrupt):
+        store.put("e", [], {"a": 1})
+
+
+def test_disk_cache_put_waits_for_an_entry_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that put tries again while Windows refuses to replace the entry."""
+    store = cache.DiskCache(tmp_path, 60.0)
+    store.put("e", [], {"a": 1})
+    real_replace = Path.replace
+    refusals = [PermissionError(13, "Access is denied")] * 3
+    waits: list[float] = []
+
+    def _replace(self: Path, target: Path) -> Path:
+        """This function refuses three times, as Windows does while another thread reads the entry."""
+        if refusals:
+            raise refusals.pop()
+        return real_replace(self, target)
+
+    monkeypatch.setattr("wrapkit._files._WINDOWS", True)
+    monkeypatch.setattr("wrapkit._files.time.sleep", waits.append)
+    monkeypatch.setattr("pathlib.Path.replace", _replace)
+    store.put("e", [], {"a": 2})
+    assert len(waits) == 3
+    assert store.get("e", []) == (True, {"a": 2})
+    assert _temp_files(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing")
+def test_disk_cache_put_while_a_reader_holds_the_entry_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks a real reader: put waits until it closes the entry, or raises and changes nothing."""
+    store = cache.DiskCache(tmp_path, 60.0)
+    store.put("e", [], {"a": 1})
+    file = store.path("e", [])
+    assert file is not None
+    waits: list[float] = []
+    monkeypatch.setattr("wrapkit._files.time.sleep", waits.append)
+    with file.open("rb"):
+        with pytest.raises(PermissionError):
+            store.put("e", [], {"a": 2})
+        assert waits
+        assert store.get("e", []) == (True, {"a": 1})
+        assert _temp_files(tmp_path) == []
+    with file.open("rb") as reader:
+        # The reader closes the entry while put waits for the first time.
+        monkeypatch.setattr("wrapkit._files.time.sleep", lambda _: reader.close())
+        store.put("e", [], {"a": 3})
+    assert store.get("e", []) == (True, {"a": 3})
+    assert _temp_files(tmp_path) == []
+
+
 @pytest.mark.parametrize("kind", ["hard", "symbolic"])
 def test_disk_cache_put_never_writes_through_a_planted_temp_name(
     tmp_path: Path, kind: str
