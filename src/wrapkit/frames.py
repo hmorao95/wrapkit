@@ -10,8 +10,10 @@ the shared column order, dtypes and sort.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import datetime as dt  # For the days a date with its year last can be
 import re  # For the snake_case and period-label regular expressions
 import unicodedata  # For dropping accents from column names
+from contextlib import suppress  # For a reading of a date that is no day
 from typing import TYPE_CHECKING, Any  # For type hints and the type-only imports below
 
 import pandas as pd  # For the tidy frames and the period timestamps
@@ -404,6 +406,8 @@ _DAY_OR_MONTH_FIRST = re.compile(
     r"\d{1,2}[^\w:]+\d{1,2}[^\w:]+\d",
     re.IGNORECASE,
 )
+# A day in digits with its four-digit year last, 30/11/2026 or 30.11.2026 12:00.
+_YEAR_LAST = re.compile(r"^\s*(\d{1,2})([-/.])(\d{1,2})\2(\d{4})(?![^\s,T])")
 # A date written without separators at the start of a label, 20240615, also with
 # its time of day, 202406151230 or 20240615123045.
 _COMPACT_DAY = re.compile(r"^\s*\d{8}(?:\d{4}|\d{6})?(?!\d)")
@@ -507,6 +511,34 @@ def _refuse_day_or_month_first(labels: Iterable[str]) -> None:
         raise ValueError(msg)
 
 
+def _year_first(label: str) -> str:
+    """
+    This function writes a day in digits with its year first, if the label can only be that one day.
+
+    It is for a single label. The days of a column must all have their year
+    first, since ``13/11/2026`` says nothing about ``12/11/2026`` beside it.
+
+    Args:
+        label (str): The label.
+
+    Returns:
+        str: ``2026-11-30`` for ``30/11/2026`` and ``11/30/2026``, with the time
+        of day if there is one. ``01/11/2026``, ``31/02/2026`` and any other
+        label are returned as they are.
+    """
+    found = _YEAR_LAST.match(label)
+    if found is None:
+        return label
+    first, second, year = int(found[1]), int(found[3]), int(found[4])
+    days = set()
+    for month, day in ((first, second), (second, first)):
+        with suppress(ValueError):
+            days.add(dt.date(year, month, day))
+    if len(days) != 1:
+        return label
+    return f"{days.pop().isoformat()}{label[found.end() :]}"
+
+
 def _names_a_day(label: str) -> bool:
     """
     This function tells whether a label holds a day, a month and a year, or no number at all (``today``).
@@ -539,14 +571,15 @@ def period_start(label: str) -> pd.Timestamp:
         ``ValueError``, and so does one that does not say its year and period
         for certain: ``06/24``, ``Jun-24``, ``Jun``, or a code other than
         ``Q`` and ``M`` such as ``2024-T2`` and ``2024-S1``. A date in digits
-        must start with its four-digit year: ``01/11/2026`` and ``26-11-01``
-        raise, and ``13/11/2026`` too, although only one reading of it is
-        possible.
+        must start with its four-digit year, or end with it and have one
+        reading: ``30/11/2026`` and ``11/30/2026`` are 30 November, while
+        ``01/11/2026`` and ``26-11-01`` raise. :func:`tidy_frame` refuses all
+        four, because one column can hold both kinds.
 
     Raises:
         ValueError: If the label is blank.
     """
-    start = _start(label)
+    start = _start(_year_first(label))
     if pd.isna(start):
         msg = f"Cannot parse period {label!r}; {_PERIOD_HINT}"
         raise ValueError(msg)

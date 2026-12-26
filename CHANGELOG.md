@@ -40,7 +40,10 @@ All notable changes to this project are documented here. The format follows
   digits that does not start with its four-digit year. `01/11/2026` was read as
   11 January but `13/11/2026` as 13 November, and `26-11-01` as 26 November
   2001. Write `2026-11-01`, or read a column with `pandas.to_datetime(column,
-  format="%d/%m/%Y")` first. **Tidy files made from such dates may hold swapped
+  format="%d/%m/%Y")` first. `period_start` and `period_end` still accept a day
+  that has one reading and ends with a four-digit year, such as `30/11/2026` or
+  `11/30/2026`; `tidy_frame` does not, because a column can hold both kinds.
+  **Tidy files made from such dates may hold swapped
   days and months:** delete the file, then fetch it again; an update alone
   leaves the wrong rows beside the right ones. Rename a file kept with
   `revisions="keep"` instead, and start a new one.
