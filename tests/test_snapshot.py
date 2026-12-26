@@ -3,6 +3,7 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import hashlib  # For the expected object digests
+import io  # For an output that takes the characters of one code page
 import json  # For reading and damaging entry files
 import logging  # For the level caplog captures
 import os  # For mkfifo, the environment git runs in and the OS name
@@ -14,7 +15,10 @@ from typing import TYPE_CHECKING, Any  # For type hints and a bad mode
 
 import pytest  # For fixtures, parametrize, skips and raises
 
-from wrapkit import snapshot  # For the module under test
+from wrapkit import (
+    _files,  # ruff: ignore[import-private-name] - for the function that writes the files
+    snapshot,  # For the module under test
+)
 from wrapkit.snapshot import (  # For the API under test
     Snapshot,
     SnapshotMiss,
@@ -208,6 +212,18 @@ def test_put_replaces_entry_and_keeps_old_object(tmp_path: Path) -> None:
     assert new.status == 203
     assert _object(tmp_path, hashlib.sha256(b"old").hexdigest()).read_bytes() == b"old"
     assert snap.verify() == []
+
+
+def test_answers_recorded_in_this_run_are_known(tmp_path: Path) -> None:
+    """This function checks that a second Snapshot of the folder knows what this process stored, while it is there."""
+    assert _record(tmp_path).recorded_in_this_run("pkg", "k1") is None
+    _put(_record(tmp_path), status=203)
+    second = _record(tmp_path)
+    assert second.recorded_in_this_run("pkg", "k1") == (203, DIGEST)
+    assert second.recorded_in_this_run("pkg", "k2") is None
+    assert _record(tmp_path / "other").recorded_in_this_run("pkg", "k1") is None
+    (tmp_path / "entries" / "pkg" / "k1.json").unlink()
+    assert second.recorded_in_this_run("pkg", "k1") is None
 
 
 def test_put_repairs_a_damaged_object(tmp_path: Path) -> None:
@@ -405,6 +421,29 @@ def test_unsafe_names_are_refused(tmp_path: Path, name: str) -> None:
     assert _all_files(tmp_path) == []
 
 
+def test_windows_device_names_are_refused(tmp_path: Path) -> None:
+    """This function checks that a device name is refused for what it is, not for its characters."""
+    with pytest.raises(
+        ValueError, match="A snapshot namespace cannot be a Windows device name"
+    ):
+        _put(_record(tmp_path), namespace="CON")
+    with pytest.raises(
+        ValueError, match="A snapshot key cannot be a Windows device name"
+    ):
+        _record(tmp_path).get("pkg", "nul.x")
+
+
+def test_a_namespace_cannot_end_with_a_dot(tmp_path: Path) -> None:
+    """This function checks that put refuses a name Windows would shorten to another; reading still allows it."""
+    snap = _record(tmp_path)
+    with pytest.raises(ValueError, match=r"cannot end with a dot; got 'pkg\.'"):
+        _put(snap, namespace="pkg.")
+    assert _all_files(tmp_path) == []
+    assert snap.get("pkg.", "k1") is None
+    _put(snap, key="k.")
+    assert snap.get("pkg", "k.") is not None
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -516,6 +555,17 @@ def test_malformed_field_is_absent(tmp_path: Path, field: str, value: object) ->
     data[field] = value
     entry.write_text(json.dumps(data), encoding="utf-8")
     assert snap.get("pkg", "k1") is None
+
+
+def test_entry_nested_too_deeply_is_absent(tmp_path: Path) -> None:
+    """This function checks that an entry JSON cannot read for its depth is unreadable, not a RecursionError."""
+    snap = _record(tmp_path)
+    _put(snap)
+    entry = tmp_path / "entries" / "pkg" / "k1.json"
+    entry.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    assert snap.get("pkg", "k1") is None
+    (problem,) = snap.verify()
+    assert problem.startswith("Unreadable entry pkg/k1")
 
 
 def test_symlinked_entry_is_ignored(tmp_path: Path) -> None:
@@ -711,6 +761,40 @@ def test_cli_verify_problems(
     assert "pkg/k1" in out[0]
 
 
+@pytest.mark.parametrize("command", ["list", "verify"])
+def test_cli_folder_that_is_not_a_snapshot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    """This function checks that both commands exit 1 for an empty folder and for the one above a snapshot."""
+    folder = tmp_path / "package"
+    folder.mkdir()
+    assert snapshot.main([command, str(folder)]) == 1
+    _put(_record(folder / "snapshot"))
+    capsys.readouterr()
+    assert snapshot.main([command, str(folder)]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "holds no snapshot entry" in captured.err
+    assert "the folder that holds 'entries' and 'objects'" in captured.err
+    assert snapshot.main([command, str(folder / "snapshot")]) == 0
+
+
+@pytest.mark.parametrize("command", ["list", "verify"])
+def test_cli_output_with_other_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """This function checks that an output limited to one code page gets other letters escaped, not an error."""
+    folder = tmp_path / "zażółć"
+    _put(_record(folder), url="https://x.test/zażółć")
+    if command == "verify":
+        _object(folder).unlink()
+    output = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", output)
+    assert snapshot.main([command, str(folder)]) == (command == "verify")
+    output.seek(0)
+    assert "za\\u017có\\u0142\\u0107" in output.read()
+
+
 def test_cli_missing_folder(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """This function checks that both commands exit 1 for a folder that does not exist."""
     for command in ("list", "verify"):
@@ -800,6 +884,34 @@ def test_digest_is_fixed_and_covers_every_replayed_field(tmp_path: Path) -> None
     assert snap.digest() == digest
 
 
+def test_digest_does_not_depend_on_the_operating_system(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """This function checks the digest with capitals in a namespace, and that 0.11.8's on Windows still holds."""
+    snap = _record(tmp_path)
+    for namespace in ("alpha", "Zeta"):
+        snap.put(
+            namespace,
+            "k",
+            status=200,
+            headers={},
+            url="https://x/",
+            content=namespace.encode(),
+            retrieved_at="2026-12-25T00:00:00Z",
+        )
+    assert [namespace for namespace, _, _ in snap.entries()] == ["Zeta", "alpha"]
+    # What wrapkit 0.11.8 gave on Linux, and on Windows.
+    everywhere = "1ece214b70759fdbe39ed9d0678d1a34fca41301d0cfdb7572e84dfc0d8324ff"
+    on_windows = "e158ed742fcd874546524ebe5730cae11ea241ac1ab27794d61040df0966a389"
+    assert snap.digest() == everywhere
+    for published in (everywhere, on_windows, on_windows.upper()):
+        assert Snapshot(tmp_path, digest=published).replaying
+        assert snapshot.main(["verify", str(tmp_path), "--digest", published]) == 0
+        assert published.lower() in capsys.readouterr().out
+    with pytest.raises(ValueError, match=f"has digest {everywhere}"):
+        Snapshot(tmp_path, digest="0" * 64)
+
+
 def test_request_description_is_returned_and_left_out_of_the_digest(
     tmp_path: Path,
 ) -> None:
@@ -879,6 +991,25 @@ def test_record_never_writes_through_a_symlinked_folder(tmp_path: Path) -> None:
     (folder / "entries").mkdir()
     _link_or_skip(folder / "entries" / "pkg", outside)
     with pytest.raises(ValueError, match="symlink or not a folder"):
+        _put(snap)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist on Windows only")
+@pytest.mark.parametrize("place", ["entries", "entries/pkg", "objects"])
+def test_record_never_writes_through_a_junction(tmp_path: Path, place: str) -> None:
+    """This function checks that put refuses a folder that is a Windows junction, and writes nothing outside."""
+    snap = _record(tmp_path / "snap")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = tmp_path / "snap" / place
+    junction.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed arguments
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],  # ruff: ignore[start-process-with-partial-path]
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(ValueError, match="which is a junction"):
         _put(snap)
     assert list(outside.iterdir()) == []
 
@@ -1212,14 +1343,14 @@ def test_recording_switches_off_line_ending_conversion(
 ) -> None:
     """This function checks that the first put, and only that one, writes .gitattributes, before the answer."""
     written: list[str] = []
-    real_write = snapshot._write_atomic
+    real_write = _files.write_atomic
 
     def _write(path: Path, data: bytes) -> None:
         """This function notes the files written, in order."""
         written.append(path.name)
         real_write(path, data)
 
-    monkeypatch.setattr(snapshot, "_write_atomic", _write)
+    monkeypatch.setattr(snapshot, "write_atomic", _write)
     snap = _record(tmp_path)
     assert _all_files(tmp_path) == []
     _put(snap)
@@ -1297,7 +1428,7 @@ def test_a_gitattributes_that_cannot_be_written_is_a_warning(
             raise PermissionError(13, "Permission denied", str(path))
         path.write_bytes(data)
 
-    monkeypatch.setattr(snapshot, "_write_atomic", _write)
+    monkeypatch.setattr(snapshot, "write_atomic", _write)
     snap = _record(tmp_path)
     with caplog.at_level(logging.WARNING, logger="wrapkit.snapshot"):
         _put(snap)

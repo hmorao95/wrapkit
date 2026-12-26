@@ -6,8 +6,152 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `http.RedirectGate.hooks_for` returns the `hooks` argument that paces the
+  redirects of one request, and `snapshot.Snapshot.recorded_in_this_run` tells
+  whether this Python process recorded an entry. wrapkit's own clients use them.
+  A wrapper that calls either must require this release.
+
 ### Fixed
 
+- Two GET requests with different bodies, or one that follows redirects and one
+  with `allow_redirects=False`, no longer share a cached or recorded answer.
+  Their cached answers are fetched once more. A plain GET can still get such an
+  older answer from the cache until it expires: delete the cache folder if your
+  code sends both kinds. Snapshots recorded with wrapkit 0.11.9 or earlier still
+  replay, but stop with `SnapshotMiss` where they show that the answer belongs
+  to the other request; if the build makes two such requests, record it again
+  into an empty folder.
+- Numpy arrays, pandas Series and indexes, generators and `map` objects as
+  parameter values no longer get another request's answer from the cache. The
+  key was made of their printed text, which leaves out the middle of a long
+  array, rounds decimals or is a memory address. **A cache used with such values
+  may hold wrong answers: delete its folder.** Every cached request with an
+  array, a Series, an index or a set of text is fetched once more; older
+  snapshots of requests with arrays still replay. Keys of single values, and of
+  lists and tuples of them, have not changed.
+- The async client sends the same query as the sync one. It dropped the query of
+  an address, such as a next-page link, when parameters were given too, sent
+  `None` as an empty value and `True` as `true`. **Answers it cached or recorded
+  for such requests may be the wrong page: delete the cache folder and record
+  those snapshots again.** The provenance record now lists the parameters as
+  sent. An async GET with a body no longer fails with `TypeError`.
+- A request sent twice while recording a snapshot no longer loses an answer
+  without a word. The last answer replaced the first, even when it was an error.
+  A warning on the `wrapkit.snapshot` logger now says when the answers differ,
+  and an error no longer replaces a good answer that the same Python process got
+  before. If a build failed only on replay, record it again into an empty
+  folder.
+- The tokens of an OAuth answer are stored in a snapshot as `***`. **Snapshots
+  recorded from a token request before may hold usable tokens: search them
+  before you publish, and revoke any you find.**
+- A snapshot replays without the key when the key was in the address, in a
+  nested field or in a form given as pairs. Older snapshots of such requests
+  still replay with the key they were recorded with; to replay them without it,
+  record again in an empty folder.
+- The key stays on its own host when a session's hooks were replaced after the
+  client was made. Sessions whose hooks are one function, a tuple or empty no
+  longer fail.
+- A `.netrc` entry for the host no longer replaces a key sent in
+  `Authorization`.
+- A key with a line break or another character no header can hold gives a clear
+  error that does not show the key.
+- The key is masked in request names passed to hooks, and when it is the user
+  name of the address.
+- With `chain_transport_cause`, a request sent while another error was being
+  handled named that error as a cause of its own, and could show a key it
+  quoted. The chain now ends before it.
+- A file sent as a request body was empty on a retry, and the answer looked
+  good. Files are now rewound. A generator or a pipe that was already read is
+  not sent again: the first answer or error is the result, with a warning. Check
+  data uploaded or queried this way after a retry.
+- Generators as parameters are sent whole: writing the log line used them up.
+- On Windows a request could stop with `PermissionError` when another program
+  had the daily count file open. The save is now tried again. If it still fails,
+  the request goes ahead, a warning says so, and the quota holds only within
+  that program until the file can be written. **Upgrade wrapkit in every
+  environment that shares a daily quota:** next to a new version, 0.11.9 and
+  older fail this way more often, and an idle program with an older version can
+  still erase the count.
+- An idle program could erase the daily count of another one. The file is now
+  read again and merged before each save. Counts already lost cannot be
+  recovered; they are correct again after 24 hours.
+- Sync and async clients of one host, or async clients in several threads,
+  exceeded the rate limit and the daily quota together, and a sync client's wait
+  froze the async one's event loop. They now share one limit, and waiting for a
+  turn no longer stops an event loop. Threads that start at the same time now
+  share one endpoint limit too.
+- A clock that was once wrong could block a daily quota for months. Times more
+  than a day in the future are now ignored, so the longest block is about 48
+  hours; such a file repairs itself.
+- With a lowered quota, "the next request is allowed in ... h" named too early a
+  time. It is now right.
+- A damaged daily count file could stop every request with `OverflowError` or
+  `RecursionError`. It is now replaced, like any other unreadable one.
+- Two throttle keys that differ only in a character such as `/` share one count
+  file and overwrote each other's count. The file now counts the requests of
+  both.
+- `Retry-After: 0` used up all retries at once. The normal backoff now applies.
+- `ThrottledRetry` ignored a policy's own `wait()` for 429 and 503. It now uses
+  it.
+- `gate_session` dropped the retry policy, refused statuses and longest wait of
+  a session wrapkit built. It now keeps them.
+- `throttle_redirects` had no effect with `retries="wrapkit"`. It now paces and
+  counts redirects there too.
+- Requests sent while a certificate error was being handled were not retried.
+  They are now, and so is `httpx.ProxyError`, as with `requests`.
+- Very long retry series ended in `OverflowError`, and messages read "retry
+  after Nones" or "900 secondss". Both are fixed.
+- JSON that starts with a byte-order mark, or is in UTF-16 or UTF-32, was
+  refused as "not JSON" by one or both clients, and an error message in it was
+  lost. Both clients now read it.
+- With `response_encoding = None`, an answer read back from the cache or a
+  snapshot could give other text than the live one (`Brás` in windows-1252 came
+  back garbled), and the async client forgot the `default_encoding` of the
+  caller's `httpx` client. Stored answers now read as the original did. Existing
+  caches and snapshots keep working; record a snapshot again only if it was made
+  with a custom `default_encoding`.
+- `response_encoding` had no effect on the JSON of the async client. It now
+  means the same on both clients.
+- An error answer such as `{"error": true, "reason": "..."}` was reported as
+  "True". The message now shows the whole answer. An error answer without a body
+  says "Not Found" on replay too, not "no details".
+- A redirect or next-page link to a malformed address raised a bare
+  `ValueError`, `UnicodeDecodeError`, `httpx.InvalidURL` or `urllib3` error. It
+  now goes through `_transport_error`, so the wrapper's own error is raised,
+  with the key masked.
+- A connection cut while a streamed file was being read raised a raw `requests`
+  error, and a cut error answer lost its HTTP status. Both now raise the
+  wrapper's error, the second with the status.
+- `resp.raw` of a streamed answer is no longer empty while a snapshot is
+  recorded or replayed, and has the `stream` method and the headers of a live
+  one. Files copied from it were empty: make them again.
+- The async client failed with `UnicodeEncodeError` on a stored answer whose
+  headers hold a non-ASCII character. It now reads it; nothing has to be fetched
+  again.
+- An answer in a compression `httpx` cannot undo came back from the cache or a
+  snapshot without the `Content-Encoding` header that says so. The header is now
+  kept.
+- A form body with a date, a `Decimal` or a numpy number can be cached and
+  recorded. An unusable body is refused before the request is sent, not after.
+- Deleting the cache folder while a client is open no longer makes its cached
+  requests fail. The next answer makes the folder again.
+- `python -m wrapkit.snapshot verify` and `list` fail for a folder that holds no
+  entry, such as the one above a snapshot. `verify` said `OK: 0 entries`.
+  Redirected output on Windows no longer stops at a letter outside the code
+  page.
+- The digest of a snapshot whose namespaces mix capitals and small letters is
+  the same on every system. Published digests computed on Windows are still
+  accepted.
+- On Windows, a cache key no longer gets the answer of one that differs only in
+  letter case, and recording no longer writes through a junction. A file of
+  deeply nested JSON counts as unreadable instead of raising `RecursionError`.
+- On Windows, storing an answer in a folder that refuses new files fails at
+  once; it never returned. An entry that is read-only, or a folder at its name,
+  no longer costs up to a second per answer. Ctrl+C while an answer is stored no
+  longer leaves a `.tmp` file in the cache or the snapshot; those already there
+  can be deleted.
 - `ckan.parse_datastore`, `opendatasoft.parse_records`,
   `opendatasoft.parse_export` and `odata.to_frame` keep long whole numbers exact
   when the column has an empty cell. `ckan.parse_datastore` also keeps them in

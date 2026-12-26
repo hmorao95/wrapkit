@@ -3,23 +3,32 @@
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the async clients and recording their sleeps
+import base64  # For the bodies of stored answers
+import codecs  # For the byte-order marks an answer may start with
 import contextlib  # For the attempt guards' context managers
 import dataclasses  # For copying give-up events and retry policies
+import datetime as dt  # For dates as parameter and form values
+import enum  # For a flag as a form value
 import functools  # For a stand-in session factory
 import gc  # For checking that a masked copy holds no original error
 import gzip  # For answers compressed as a server sends them
 import hashlib  # For the digests a provenance record holds
 import io  # For the raw bodies of the fake answers
+import itertools  # For numbering made-up secrets
 import json  # For the JSON bodies of the fake answers
 import logging  # For the log levels that caplog captures
 import math  # For an unbounded maximum wait
 import os  # For setting a cache entry's file time
 import pickle  # For pickling a masked copy  # ruff: ignore[suspicious-pickle-import]
 import re  # For matching the timed answer line
+import shutil  # For deleting a cache folder while a client lives
+import sys  # For making threads take turns more often
 import threading  # For the process-wide lock of the capped client
 import time  # For recording sleeps instead of sleeping
 import traceback  # For checking that printed tracebacks hide the key
+import weakref  # For checking that a dropped answer is freed
 import zlib  # For answers compressed with deflate
+from decimal import Decimal  # For decimals as form values
 from types import MappingProxyType  # For read-only rate_limits tables
 from typing import (
     TYPE_CHECKING,  # For imports needed by type hints only
@@ -29,15 +38,23 @@ from typing import (
     cast,  # For passing fakes where real types are expected
     override,  # For marking the hook overrides
 )
-from urllib.parse import quote  # For the percent-encoded key an answer may quote
+from urllib.parse import (
+    parse_qsl,  # For reading the query a client sent
+    quote,  # For the percent-encoded key an answer may quote
+    urlencode,  # For an address that holds the key in its query
+)
 
 import httpx  # For the async clients' answers, errors and transports
+import numpy as np  # For arrays as parameter values
 import pytest  # For fixtures, raises, marks and log capture
 import requests  # For the sync answers, sessions and errors
+from requests.adapters import HTTPAdapter  # For answers requests builds itself
 from requests.structures import CaseInsensitiveDict  # For the fake answers' headers
+from urllib3 import HTTPResponse  # For answers requests builds itself
 from urllib3.exceptions import (
     MaxRetryError,  # For the error requests wraps when retries run out
     NewConnectionError,  # For the refused connection under it
+    ProtocolError,  # For a connection cut while a body is read
 )
 
 from wrapkit import client as wk  # For the module under test
@@ -45,6 +62,7 @@ from wrapkit import http  # For rate limits, retry policies and shared throttles
 from wrapkit.cache import (
     DEFAULT_CACHE_DIR,  # For the default cache directory under the home
     DiskCache,  # For checking the type of a client's cache
+    cache_key,  # For the names 0.11.8 gave cache entries
 )
 from wrapkit.log import package_logger  # For the example clients' loggers
 from wrapkit.provenance import (
@@ -60,6 +78,7 @@ from wrapkit.testing import ScriptedServer  # For a second local server to redir
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,  # For the compression functions' type hint
+        Iterator,  # For the body of an answer that is cut
         Mapping,  # For the rate_limits table hints
     )
     from pathlib import Path  # For the tmp_path and home argument hints
@@ -197,6 +216,59 @@ def _session(*script: Any, agent: str | None = None) -> Any:
         Any: The fake.
     """
     return _Session(*script, agent=agent)
+
+
+class _Wire(HTTPAdapter):
+    """This class is the transport of a real ``requests`` session: it notes each request and answers from a script."""
+
+    def __init__(self, *script: requests.Response) -> None:
+        """
+        This method keeps the script.
+
+        Args:
+            *script (requests.Response): Answers to return; ``200`` and no
+                body once they are used up.
+        """
+        super().__init__()
+        self.script = list(script)
+        self.seen: list[requests.PreparedRequest] = []
+
+    @override
+    def send(
+        self, request: requests.PreparedRequest, *args: Any, **kwargs: Any
+    ) -> requests.Response:
+        """
+        This method answers one request.
+
+        Args:
+            request (requests.PreparedRequest): The request as it would be sent.
+            *args (Any): Ignored.
+            **kwargs (Any): Ignored.
+
+        Returns:
+            requests.Response: The next answer.
+        """
+        # A copy: the redirect guard removes headers from the request once sent.
+        self.seen.append(request.copy())
+        resp = self.script.pop(0) if self.script else _resp()
+        resp.url, resp.request = str(request.url), request
+        return resp
+
+
+def _wired(*script: requests.Response) -> tuple[requests.Session, _Wire]:
+    """
+    This function builds a real ``requests`` session that never reaches the network.
+
+    Args:
+        *script (requests.Response): The answers it gives.
+
+    Returns:
+        tuple[requests.Session, _Wire]: The session and its transport.
+    """
+    session, wire = requests.Session(), _Wire(*script)
+    session.mount("https://", wire)
+    session.mount("http://", wire)
+    return session, wire
 
 
 @pytest.fixture(autouse=True)
@@ -543,6 +615,112 @@ def test_encoding_can_be_left_alone() -> None:
     assert resp.encoding is None
 
 
+def _both_clients(
+    status: int, body: bytes, encoding: str | None, headers: dict[str, str]
+) -> tuple[list[object], list[str]]:
+    """
+    This function reads one JSON answer with a sync and an async client.
+
+    Args:
+        status (int): The answer's status.
+        body (bytes): Its body.
+        encoding (str | None): The clients' ``response_encoding``.
+        headers (dict[str, str]): Its headers.
+
+    Returns:
+        tuple[list[object], list[str]]: What each client's ``_decode_json``
+        returned, and the message of each error; the sync client's first.
+    """
+
+    class Sync(Example):
+        """This class reads answers in the encoding given."""
+
+        response_encoding = encoding
+
+    class Async(AsyncExample):
+        """This class is the async twin."""
+
+        response_encoding = encoding
+
+    values: list[object] = []
+    errors: list[str] = []
+    client = Sync(session=_session(_resp(status, body, headers)))
+    try:
+        values.append(client._decode_json(client._send("GET", "x"), "x"))
+    except ExampleError as exc:
+        errors.append(str(exc))
+    session, _ = _transport(httpx.Response(status, content=body, headers=headers))
+    twin = Async(session=session)
+    try:
+        values.append(twin._decode_json(asyncio.run(twin._send("GET", "x")), "x"))
+    except ExampleError as exc:
+        errors.append(str(exc))
+    return values, errors
+
+
+@pytest.mark.parametrize("declared", [{}, {"Content-Type": "application/json"}])
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1", None])
+@pytest.mark.parametrize(
+    ("mark", "codec"),
+    [
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+        (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (b"", "utf-16-le"),  # told by the NUL bytes ASCII leaves in UTF-16
+        (b"", "utf-16-be"),
+    ],
+)
+def test_json_that_shows_its_own_encoding(
+    mark: bytes, codec: str, encoding: str | None, declared: dict[str, str]
+) -> None:
+    """This function checks that a byte-order mark and UTF-16 are read by both clients, whatever encoding is set."""
+    body = mark + '{"message": "São Tomé"}'.encode(codec)
+    value = {"message": "São Tomé"}
+    assert _both_clients(200, body, encoding, declared) == ([value, value], [])
+    message = "HTTP 400 for x: São Tomé"
+    assert _both_clients(400, body, encoding, declared) == ([], [message, message])
+
+
+@pytest.mark.parametrize(
+    ("encoding", "name"),
+    [
+        ("latin-1", "São Tomé"),
+        ("utf-8", "São Tomé"),
+        ("gbk", "联通"),  # these bytes are also valid UTF-8, for another text
+    ],
+)
+def test_response_encoding_is_that_of_json_too(encoding: str, name: str) -> None:
+    """This function checks that both clients decode a JSON answer with response_encoding."""
+    body = json.dumps({"name": name}, ensure_ascii=False).encode(encoding)
+    value = {"name": name}
+    assert _both_clients(200, body, encoding, {}) == ([value, value], [])
+
+
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-8"])
+def test_response_encoding_is_that_of_an_error_answer_too(encoding: str) -> None:
+    """This function checks that both clients find the message of a JSON error answer in response_encoding."""
+    body = '{"message": "Código inválido"}'.encode(encoding)
+    message = "HTTP 400 for x: Código inválido"
+    assert _both_clients(400, body, encoding, {}) == ([], [message, message])
+
+
+def test_json_in_the_wrong_encoding_reads_alike() -> None:
+    """This function checks that bytes response_encoding cannot decode are replaced by both clients."""
+    body = '{"name": "São"}'.encode("latin-1")
+    value = {"name": "S\ufffdo"}
+    assert _both_clients(200, body, "utf-8", {}) == ([value, value], [])
+
+
+def test_text_that_is_not_json_is_shown_without_its_mark() -> None:
+    """This function checks that a byte-order mark is left out of the messages that quote an answer."""
+    page = codecs.BOM_UTF8 + b"<p>closed</p>"
+    message = "Answer for x is not JSON: <p>closed</p>"
+    assert _both_clients(200, page, "utf-8", {}) == ([], [message, message])
+    message = "HTTP 404 for x: <p>closed</p>"
+    assert _both_clients(404, page, "utf-8", {}) == ([], [message, message])
+
+
 # --------------------------------------------------------------------------- #
 # Cache
 # --------------------------------------------------------------------------- #
@@ -588,6 +766,70 @@ def test_cache_respects_ttl_and_default_dir(tmp_path: Path, home: Path) -> None:
     default = Example(cache_dir=DEFAULT_CACHE_DIR)
     assert default._cache is not None
     assert default._cache.directory == home / ".cache" / LOGGER
+
+
+def test_cache_deleted_while_a_client_lives_is_made_again(tmp_path: Path) -> None:
+    """This function checks that a client whose cache folder was deleted fetches, stores and hits again."""
+    folder = tmp_path / "cache"
+    session = _session(_resp(200, "1"), _resp(200, "2"))
+    client = Example(session=session, cache_dir=folder)
+    client._send("GET", "x", cache=True)
+    shutil.rmtree(folder)
+    assert client._send("GET", "x", cache=True).text == "2"
+    assert client._send("GET", "x", cache=True).text == "2"
+
+
+@pytest.mark.parametrize("form", ["value", "pairs"])
+def test_iterators_in_params_are_sent_whole_and_cached_apart(
+    tmp_path: Path, form: str
+) -> None:
+    """This function checks that a generator is not used up by the log line or the key, nor keyed by its address."""
+
+    def _params(codes: str) -> Any:
+        """
+        This function gives some codes in a form that can be read only once.
+
+        Args:
+            codes (str): The codes, one letter each.
+
+        Returns:
+            Any: The request's parameters.
+        """
+        if form == "value":
+            return {"id": iter(codes)}
+        return (("id", code) for code in codes)
+
+    sent = [httpx.Response(200, text=str(n)) for n in range(2)]
+    session, seen = _transport(*sent)
+    client = AsyncExample(session=session, cache_dir=tmp_path / "async")
+
+    async def _run() -> list[str]:
+        """
+        This function asks for two lists of codes, and for the first again.
+
+        Returns:
+            list[str]: The bodies.
+        """
+        return [
+            (await client._send("GET", "x", params=_params(codes), cache=True)).text
+            for codes in ("AB", "CD", "AB")
+        ]
+
+    assert asyncio.run(_run()) == ["0", "1", "0"]
+    assert [request.url.query for request in seen] == [b"id=A&id=B", b"id=C&id=D"]
+
+    fake = _session(_resp(200, "0"), _resp(200, "1"))
+    sync = Example(session=fake, cache_dir=tmp_path / "sync")
+    texts = [
+        sync._send("GET", "x", params=_params(codes), cache=True).text
+        for codes in ("AB", "CD", "AB")
+    ]
+    assert texts == ["0", "1", "0"]
+    urls = [
+        requests.Request("GET", url, params=options["params"]).prepare().url
+        for _, url, options in fake.calls
+    ]
+    assert [str(url).partition("?")[2] for url in urls] == ["id=A&id=B", "id=C&id=D"]
 
 
 def _refuse_to_store(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
@@ -722,6 +964,15 @@ def test_close_only_an_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
         ('{"detail": "nope", "message": ""}', "nope"),
         ('{"error": {"message": "nested"}}', "nested"),
         ('{"errorCode": 42}', "42"),
+        (
+            '{"error": true, "reason": "Bad date"}',
+            '{"error": true, "reason": "Bad date"}',
+        ),
+        ('{"error": true, "message": "Not found"}', "Not found"),
+        ('{"message": false, "detail": "nope"}', "nope"),
+        ('{"error": {"message": true}, "errorCode": 7}', "7"),
+        ('{"error": true}', '{"error": true}'),
+        ('{"message": ["Invalid key."]}', '{"message": ["Invalid key."]}'),
         ('{"other": "x"}', '{"other": "x"}'),
         ("[1, 2]", "[1, 2]"),
         ("plain text", "plain text"),
@@ -831,6 +1082,118 @@ def test_async_send_mirrors_the_sync_client(caplog: pytest.LogCaptureFixture) ->
     assert repr(client) == "AsyncExample(api_key=set, timeout=30.0)"
     assert client.session is session
     assert not session.is_closed  # not the client's to close
+
+
+#: Addresses and parameters: what is in the query and how requests writes it.
+QUERIES: list[tuple[str, Any, str | None]] = [
+    ("x", None, ""),
+    ("x", {}, ""),
+    ("x?", None, ""),
+    ("x?page=2&geo=PT", None, "page=2&geo=PT"),
+    ("x?page=2&geo=PT", {}, "page=2&geo=PT"),
+    ("x?page=2&geo=PT", [("api_key", "K")], "page=2&geo=PT&api_key=K"),
+    ("x?a=1&a=2", {"a": 3}, "a=1&a=2&a=3"),
+    ("x", [("a", 1), ("b", 2), ("a", 3)], "a=1&b=2&a=3"),
+    ("x", {"geo": ["PT", "ES"]}, "geo=PT&geo=ES"),
+    ("x", [("geo", ["PT", "ES"])], "geo=PT&geo=ES"),
+    ("x", [("geo", ("PT", None, 5))], "geo=PT&geo=5"),
+    ("x", {"geo": []}, ""),
+    ("x", {"start": None, "geo": "PT"}, "geo=PT"),
+    ("x?a=1", {"start": None}, "a=1"),
+    ("x?q=&flag", {"r": ""}, "q=&flag&r="),
+    ("x", {"latest": True, "old": False, "n": 1.5}, "latest=True&old=False&n=1.5"),
+    ("x", {"q": "a b+c&d=e#f%20/?"}, "q=a+b%2Bc%26d%3De%23f%2520%2F%3F"),
+    ("x?q=a b+c", {"r": "d e"}, "q=a%20b+c&r=d+e"),
+    ("x?q=São&r=%C3%A3", {"Município": "Évora"}, None),
+    ("x?q=100%", {"p": "100%"}, "q=100%25&p=100%25"),
+    ("x?q=5%zz", {"p": "%zz"}, "q=5%25zz&p=%25zz"),
+    ("x?a=1;b=2", {"c": "3;4"}, "a=1;b=2&c=3%3B4"),
+    ("x?a=1#part?b=2", {"c": 3}, "a=1&c=3"),
+    ("x?$skip=5&f=a|b,c'd", {"$top": "a|b"}, "$skip=5&f=a%7Cb,c'd&%24top=a%7Cb"),
+    ("x?q=a%7eb%2fc", {"r": "~"}, "q=a~b%2Fc&r=~"),
+    ("x", {"raw": b"b c", "n": "1\n2"}, "raw=b+c&n=1%0A2"),
+    ("x", [("", "v"), ("k", "")], "=v&k="),
+    ("https://other.example/y?a=1", {"b": 2}, "a=1&b=2"),
+]
+
+
+@pytest.mark.parametrize(("path", "params", "expected"), QUERIES)
+def test_both_clients_send_and_record_the_same_query(
+    path: str, params: Any, expected: str | None
+) -> None:
+    """This function checks that the async client sends the query the sync one sends, and that both record it."""
+    session, wire = _wired()
+    client = Example(session=session)
+    client._send("GET", path, params=params)
+    transport, seen = _transport(httpx.Response(200))
+    twin = AsyncExample(session=transport)
+    asyncio.run(twin._send("GET", path, params=params))
+    query = (wire.seen[0].path_url).partition("?")[2]
+    assert seen[0].url.query.decode() == query
+    assert seen[0].url.path == httpx.URL(str(wire.seen[0].url)).path
+    if expected is not None:
+        assert query == expected
+    assert client.recorder is not None
+    assert twin.recorder is not None
+    (item,), (twin_item,) = client.recorder.retrievals(), twin.recorder.retrievals()
+    assert (item.url, item.params) == (twin_item.url, twin_item.params)
+    own = parse_qsl(path.partition("#")[0].partition("?")[2], keep_blank_values=True)
+    named = [*own, *item.params]
+    assert [p for p in named if p[0] != "api_key"] == [
+        p for p in parse_qsl(query, keep_blank_values=True) if p[0] != "api_key"
+    ]
+
+
+def test_iterators_given_as_parameters_are_sent_and_recorded() -> None:
+    """This function checks that parameters that can be read only once reach every attempt, the key and the record."""
+    session, wire = _wired(_resp(503), _resp(200))
+    client = Example(session=session)
+    client._send("GET", "x", params={"id": map(str, range(3)), "a": 1})
+    assert [r.path_url for r in wire.seen] == ["/v1/x?id=0&id=1&id=2&a=1"] * 2
+    client._send("GET", "x", params=cast("Any", zip("ab", (1, 2), strict=True)))
+    assert wire.seen[-1].path_url == "/v1/x?a=1&b=2"
+    assert client.recorder is not None
+    first, second = client.recorder.retrievals()
+    assert first.params == (("id", "0"), ("id", "1"), ("id", "2"), ("a", "1"))
+    assert second.params == (("a", "1"), ("b", "2"))
+
+
+@pytest.mark.parametrize("body", [{"json": {"q": "GDP"}}, {"data": {"q": "GDP"}}])
+def test_async_get_with_a_body(body: dict[str, Any]) -> None:
+    """This function checks that an async GET sends its body, as the sync one does."""
+    session, wire = _wired()
+    Example(session=session)._send("GET", "x", **body)
+    transport, seen = _transport(httpx.Response(200))
+    asyncio.run(AsyncExample(session=transport)._send("GET", "x", **body))
+    assert seen[0].method == "GET"
+    sent, twin = wire.seen[0].body, seen[0].content
+    if "json" in body:
+        assert json.loads(cast("Any", sent)) == json.loads(twin) == body["json"]
+    else:
+        assert sent == twin.decode() == "q=GDP"
+
+
+def test_async_client_keeps_the_parameters_of_its_httpx_client() -> None:
+    """This function checks that parameters set on the ``httpx`` client are added, and give way to the request's own."""
+    transport, seen = _transport(httpx.Response(200), httpx.Response(200))
+    transport.params = httpx.QueryParams({"lang": "en", "v": "1"})
+    client = AsyncExample(session=transport)
+    asyncio.run(client._send("GET", "x?page=2", params={"lang": "pt"}))
+    asyncio.run(client._send("GET", "x"))
+    assert dict(seen[0].url.params) == {"lang": "pt", "v": "1", "page": "2"}
+    assert dict(seen[1].url.params) == {"lang": "en", "v": "1"}
+
+
+def test_parameter_forms_keep_their_cache_key(tmp_path: Path) -> None:
+    """This function checks that lists, ``None`` and booleans are cached under the names they had in 0.11.8."""
+    params = {"geo": ["PT", "ES"], "start": None, "latest": True}
+    url = "https://api.example.org/v1/x"
+    old = cache_key(url, list(params.items()), hidden=("api_key",))
+    client = Example(session=_session(_resp(200, "1")), cache_dir=tmp_path)
+    client._send("GET", "x", params=params, cache=True)
+    twin = AsyncExample(session=_transport()[0], cache_dir=tmp_path)
+    assert asyncio.run(twin._send("GET", "x", params=params, cache=True)).text == "1"
+    assert [f.stem for f in tmp_path.iterdir()] == [old]
 
 
 def test_async_post_and_session_retries(fresh: list[float]) -> None:
@@ -1202,6 +1565,132 @@ def test_async_header_key() -> None:
     assert seen[0].headers["X-ClientId"] == KEY
 
 
+class Authorized(HeaderKey):
+    """This class sends its key in the ``Authorization`` header."""
+
+    key_header = "Authorization"
+
+
+@pytest.fixture
+def netrc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    This function gives the test a ``.netrc`` with a password for two hosts.
+
+    Args:
+        tmp_path (Path): Where the file goes.
+        monkeypatch (pytest.MonkeyPatch): Names it in the environment.
+    """
+    file = tmp_path / "netrc"
+    hosts = ("api.example.org", "files.example.org")
+    file.write_text("".join(f"machine {h} login me password pw\n" for h in hosts))
+    monkeypatch.setenv("NETRC", str(file))
+
+
+BASIC = "Basic bWU6cHc="  # me:pw
+
+
+@pytest.mark.usefixtures("netrc")
+def test_netrc_does_not_replace_the_key() -> None:
+    """This function checks that a key sent in Authorization wins over .netrc, also after a redirect within the origin."""
+    moved = _resp(302, headers={"Location": "/v1/moved"})
+    away = _resp(302, headers={"Location": "https://files.example.org/f"})
+    session, wire = _wired(moved, away, _resp(200, "ok"))
+    client = Authorized(session=session, api_key=KEY)
+    assert client._send("GET", "x").text == "ok"
+    # On the other host the key is dropped and its own .netrc entry applies.
+    assert [r.headers.get("Authorization") for r in wire.seen] == [KEY, KEY, BASIC]
+    client._send("GET", "x", headers={"authorization": f"Bearer {KEY}"})
+    assert wire.seen[-1].headers["Authorization"] == f"Bearer {KEY}"
+
+
+@pytest.mark.usefixtures("netrc")
+def test_netrc_still_signs_requests_without_a_key() -> None:
+    """This function checks that .netrc, and an ``auth`` of the caller's session, work as with ``requests`` alone."""
+    session, wire = _wired(_resp(302, headers={"Location": "/v1/moved"}))
+    HeaderKey(session=session, api_key=KEY)._send("GET", "x")
+    Authorized(session=session)._send("GET", "x")
+    Authorized(session=session, api_key=KEY)._send("GET", "https://files.example.org/")
+    assert [r.headers.get("Authorization") for r in wire.seen] == [BASIC] * 4
+    assert wire.seen[0].headers["X-ClientId"] == KEY
+    session.auth = ("own", "auth")
+    Authorized(session=session, api_key=KEY)._send("GET", "x")
+    assert wire.seen[-1].headers["Authorization"] == "Basic b3duOmF1dGg="
+
+
+@pytest.mark.usefixtures("netrc")
+def test_environment_proxy_is_used_next_to_netrc(
+    wrapkit_http_server: ScriptedServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a request whose key .netrc must not replace still goes through the proxy of the environment."""
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, wrapkit_http_server.url)
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    wrapkit_http_server.reply(200, "proxied")
+    client = Authorized(api_key=KEY, base_url="http://api.example.org/v1")
+    assert client._send("GET", "x").text == "proxied"
+    (received,) = wrapkit_http_server.requests
+    assert received.headers["Authorization"] == KEY
+
+
+@pytest.mark.parametrize(
+    ("bad", "sync_too"),
+    [
+        ("sekret-key\n123456", True),
+        ("sekret-key\r\n123456", True),
+        ("sekret-key\x00123456", True),
+        ("sekret-key\x7f123456", True),
+        ("\u201csekret-key-123456\u201d", True),  # curly quotes
+        ("sekret-key-ção-1", False),  # Latin-1, which requests sends and httpx does not
+        ("a\nb", True),  # too short to be masked
+    ],
+)
+def test_key_that_no_header_can_hold_is_refused(bad: str, sync_too: bool) -> None:
+    """This function checks that such a key is refused before anything is sent, without showing it."""
+    session, wire = _wired()
+    client = HeaderKey(session=session, api_key=bad)
+    transport, seen = _transport(httpx.Response(200))
+    twin = AsyncHeaderKey(session=transport, api_key=bad)
+    with pytest.raises(ExampleError, match="cannot be sent in the header") as caught:
+        asyncio.run(twin._send("GET", "x"))
+    messages = [str(caught.value)]
+    if sync_too:
+        with pytest.raises(ExampleError, match="X-ClientId") as refused:
+            client._send("GET", "x")
+        messages.append(str(refused.value))
+        with pytest.raises(ExampleError, match="Authorization"):
+            client._send(
+                "GET",
+                "x",
+                headers={"X-ClientId": "", "Authorization": f"Bearer {bad}"},
+            )
+        assert wire.seen == []
+    else:
+        client._send("GET", "x")
+        assert wire.seen[0].headers["X-ClientId"] == bad
+    assert seen == []
+    for message in messages:
+        assert "sekret" not in message
+        assert "123456" not in message
+        assert bad not in message
+
+
+def test_key_with_a_line_break_is_no_matter_outside_a_header(tmp_path: Path) -> None:
+    """This function checks that such a key is still sent as a parameter, and does not stop a replay."""
+    session, wire = _wired(_resp(200, "ok"))
+    bad = "sekret-key\n123456"
+    client = Example(session=session, api_key=bad)
+    client._send("GET", "x", params={"api_key": bad})
+    assert wire.seen[0].path_url == "/v1/x?api_key=sekret-key%0A123456"
+    HeaderKey(
+        session=_session(_resp(200, "data")), snapshot=Snapshot(tmp_path, "record")
+    )._send("GET", "x")
+    replaying = HeaderKey(
+        session=_session(), api_key=bad, snapshot=Snapshot(tmp_path, "replay")
+    )
+    assert replaying._send("GET", "x").text == "data"
+
+
 class Tiered(Example):
     """This class has a higher limit, and its own budget, for callers with a key."""
 
@@ -1310,6 +1799,180 @@ def test_stream_passes_through_and_refuses_cache(tmp_path: Path) -> None:
         client._send("GET", "file", stream=True)
 
 
+class _CutBody(io.RawIOBase):
+    """This class is the body of an answer whose connection is cut after four bytes."""
+
+    def stream(self, *args: Any, **kwargs: Any) -> Iterator[bytes]:  # ruff: ignore[unused-self] - a method of urllib3's answer
+        """
+        This method gives the body as ``urllib3`` does.
+
+        Args:
+            *args (Any): Ignored.
+            **kwargs (Any): Ignored.
+
+        Yields:
+            bytes: The part that arrived.
+
+        Raises:
+            ProtocolError: Where the connection is cut; it quotes the key.
+        """
+        del args, kwargs
+        yield b"part"
+        msg = f"Connection broken: ?api_key={KEY}"
+        raise ProtocolError(msg)
+
+
+def _cut(status: int) -> requests.Response:
+    """
+    This function builds a streamed answer whose body breaks off.
+
+    Args:
+        status (int): HTTP status.
+
+    Returns:
+        requests.Response: The answer.
+    """
+    resp = _resp(status, reason="Broken")
+    resp.raw = _CutBody()
+    return resp
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda resp: list(resp.iter_content(2)),
+        lambda resp: list(resp.iter_lines()),
+        list,
+        lambda resp: resp.content,
+        lambda resp: resp.text,
+    ],
+)
+def test_cut_download_is_the_wrappers_error(
+    read: Callable[[requests.Response], object],
+) -> None:
+    """This function checks that a connection cut while the caller reads the file goes through _transport_error."""
+    client = Wrapping(session=_session(_cut(200)), api_key=KEY)
+    with pytest.raises(ExampleError, match="Request to file failed") as caught:
+        read(client._send("GET", "x", label="file", stream=True))
+    assert KEY not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    plain = Example(session=_session(_cut(200)), api_key=KEY)
+    with pytest.raises(requests.exceptions.ChunkedEncodingError) as raised:
+        read(plain._send("GET", "x", stream=True))
+    assert str(raised.value) == "Connection broken: ?api_key=***"
+    chained = Chained(session=_session(_cut(200)), api_key=KEY)
+    with pytest.raises(requests.exceptions.ChunkedEncodingError) as linked:
+        read(chained._send("GET", "x", stream=True))
+    assert isinstance(linked.value.__cause__, wk.TransportCause)
+
+
+def test_download_delivers_what_arrived_before_the_cut() -> None:
+    """This function checks that the parts of a file that arrived reach the caller before the error."""
+    resp = Wrapping(session=_session(_cut(200)))._send("GET", "x", stream=True)
+    parts = resp.iter_content(4)
+    assert next(parts) == b"part"
+    with pytest.raises(ExampleError):
+        next(parts)
+
+
+def test_streamed_answer_is_used_like_any_other() -> None:
+    """This function checks reading an answer nothing else refers to, a pickled copy, and a session's own class."""
+    client = Example(session=_session(_resp(200, b"abcd"), _resp(200, b"abcd")))
+    assert list(client._send("GET", "x", stream=True).iter_content(2)) == [b"ab", b"cd"]
+    sent = pickle.dumps(client._send("GET", "x", stream=True))
+    copied = pickle.loads(sent)  # ruff: ignore[suspicious-pickle-usage] - our own object
+    assert type(copied) is requests.Response
+    assert copied.content == b"abcd"
+
+    class Own(requests.Response):
+        """This class is the answer of a session that has its own."""
+
+    own = Own()
+    own.status_code = 200
+    own.raw = io.BytesIO(b"abcd")
+    resp = Example(session=_session(own))._send("GET", "x", stream=True)
+    assert type(resp) is Own
+    assert resp.content == b"abcd"
+
+
+def test_unread_download_is_let_go() -> None:
+    """This function checks that the client leaves no cycle that would hold a dropped answer's connection."""
+    resp = Example(session=_session(_resp(200, b"x")))._send("GET", "x", stream=True)
+    gone = weakref.ref(resp)
+    gc.disable()
+    try:
+        del resp
+        assert gone() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_cut_error_answer_keeps_its_status(tmp_path: Path, *, record: bool) -> None:
+    """This function checks that a streamed error answer cut in its body still raises error_class with the status."""
+    snapshot = Snapshot(tmp_path, "record") if record else None
+    client = Wrapping(session=_session(_cut(404)), snapshot=snapshot)
+    with pytest.raises(ExampleError, match=r"^HTTP 404 for x: part$"):
+        client._send("GET", "x", stream=True)
+    assert list(tmp_path.rglob("*.json")) == []  # half an answer is not archived
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_cut_answer_is_never_taken_for_a_whole_one(
+    tmp_path: Path, *, record: bool
+) -> None:
+    """This function checks an error answer _check lets pass, and a file read only to archive it."""
+
+    class Tolerant(Wrapping):
+        """This class reads a 404 as an empty answer."""
+
+        @override
+        def _check(self, resp: requests.Response, label: str) -> None:
+            """
+            This method reads the answer and accepts it.
+
+            Args:
+                resp (requests.Response): The answer.
+                label (str): Its name.
+            """
+            assert resp.status_code == 200 or resp.text == "part"
+
+    snapshot = Snapshot(tmp_path, "record") if record else None
+    statuses = (404, 200) if record else (404,)
+    for status in statuses:
+        client = Tolerant(session=_session(_cut(status)), snapshot=snapshot)
+        with pytest.raises(ExampleError, match="Request to x failed"):
+            client._send("GET", "x", stream=True)
+    assert list(tmp_path.rglob("*.json")) == []
+
+
+def test_connection_cut_by_a_server(wrapkit_http_server: ScriptedServer) -> None:
+    """This function checks both clients against a server that closes the connection in the middle of an answer."""
+    cut = {"Content-Length": "100", "Connection": "close"}
+    url = wrapkit_http_server.url
+    client = Wrapping(base_url=url, max_retries=0)
+    wrapkit_http_server.reply(500, "part", headers=cut)
+    with pytest.raises(ExampleError, match=r"^HTTP 500 for x: "):
+        client._send("GET", "x", stream=True)
+    with pytest.raises(ExampleError, match="Request to x failed"):
+        client._send("GET", "x")
+    wrapkit_http_server.reply(200, "part", headers=cut)
+    resp = client._send("GET", "x", stream=True)
+    with pytest.raises(ExampleError, match="Request to x failed"):
+        list(resp.iter_content(1024))
+
+    async def _run() -> None:
+        """This function sends one request."""
+        async with AsyncWrapping(base_url=url, max_retries=0) as twin:
+            await twin._send("GET", "x")
+
+    for status in (200, 500):
+        wrapkit_http_server.reply(status, "part", headers=cut)
+        with pytest.raises(ExampleError, match="Request to x failed"):
+            asyncio.run(_run())
+
+
 def test_get_cache_keys_are_those_of_0_6(tmp_path: Path) -> None:
     """This function checks that a GET entry keeps the file name wrapkit 0.6 gave it."""
     session = _session(_resp(200, "1"))
@@ -1317,7 +1980,7 @@ def test_get_cache_keys_are_those_of_0_6(tmp_path: Path) -> None:
     url = "https://api.example.org/v1/x"
     pairs = [("code", "X"), ("api_key", KEY)]
     assert client._cache_key("GET", url, pairs, None) == GET_KEY_06
-    assert client._cache_key("GET", url, pairs, b"ignored") == GET_KEY_06
+    assert client._cache_key("GET", url, pairs, b"") == GET_KEY_06
     client._send("GET", "x", params=pairs, cache=True)
     assert [f.name for f in tmp_path.iterdir()] == [f"{GET_KEY_06}.json"]
 
@@ -1342,6 +2005,64 @@ def test_post_cache_is_keyed_by_the_body(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="got object"):
         client._send("POST", "q", data=object(), cache=True)
     assert len(session.calls) == 6
+
+
+def test_get_cache_is_keyed_by_the_body(tmp_path: Path) -> None:
+    """This function checks that two GETs with different bodies do not share an answer."""
+    session = _session(*(_resp(200, str(n)) for n in range(3)))
+    client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
+    for _ in range(2):
+        assert client._send("GET", "q", json={"a": 1}, cache=True).text == "0"
+        assert client._send("GET", "q", json={"a": 2}, cache=True).text == "1"
+        assert client._send("GET", "q", cache=True).text == "2"
+    keyed = client._send("GET", "q", json={"a": 1, "api_key": KEY}, cache=True)
+    assert keyed.text == "0"
+
+
+def test_redirects_not_followed_are_cached_apart(tmp_path: Path) -> None:
+    """This function checks that the redirect itself never answers a request that follows it, or the reverse."""
+    session = _session(
+        _resp(302, headers={"Location": "https://x.test/"}), _resp(200, "page")
+    )
+    client = Example(session=session, cache_dir=tmp_path, api_key=KEY)
+    pairs = [("code", "X")]
+    for _ in range(2):
+        for follow, status in ((False, 302), (True, 200), (None, 200)):
+            resp = client._send(
+                "GET", "x", params=pairs, allow_redirects=follow, cache=True
+            )
+            assert resp.status_code == status
+    assert f"{GET_KEY_06}.json" in {f.name for f in tmp_path.iterdir()}
+
+
+def test_form_values_json_does_not_know_are_keyed_by_their_text(
+    tmp_path: Path,
+) -> None:
+    """This function checks that a form body with a date, a Decimal or a numpy number is cached by its values."""
+
+    class Scope(enum.Flag):
+        """This class is a flag: its members are made of members, without end."""
+
+        READ = 1
+        WRITE = 2
+
+    session = _session(*(_resp(200, str(n)) for n in range(8)))
+    client = Example(session=session, cache_dir=tmp_path)
+    forms: list[dict[str, Any]] = [
+        {"day": dt.date(2026, 1, 1)},
+        {"day": dt.date(2026, 1, 2)},
+        {"p": Decimal("1.50")},
+        {"n": np.int64(1)},
+        {"n": np.arange(1100)},
+        {"n": np.where(np.arange(1100) == 550, 0, np.arange(1100))},
+        {"s": Scope.READ},
+        {"s": Scope.READ | Scope.WRITE},
+    ]
+    for _ in range(2):
+        for number, form in enumerate(forms):
+            answer = client._send("POST", "q", data=form, cache=True)
+            assert answer.text == str(number)
+    assert client._send("POST", "q", data={"day": "2026-01-01"}, cache=True).text == "0"
 
 
 def test_cache_key_hook_runs_only_with_a_cache(tmp_path: Path) -> None:
@@ -3113,6 +3834,104 @@ def test_async_transport_cause_chain() -> None:
     assert [str(c) for c in _causes(timeout.value)] == ["httpx.ReadTimeout: slow"]
 
 
+class _Refused(HTTPAdapter):
+    """This class refuses every connection, with an error of its own underneath."""
+
+    @override
+    def send(self, *args: Any, **kwargs: Any) -> requests.Response:
+        """
+        This method fails as a refused connection does.
+
+        Args:
+            *args (Any): Ignored.
+            **kwargs (Any): Ignored.
+
+        Raises:
+            requests.ConnectionError: Always.
+        """
+        del args, kwargs
+        try:
+            io.BytesIO().fileno()
+        except OSError as exc:
+            msg = "no connection"
+            raise requests.ConnectionError(msg) from exc
+        return requests.Response()
+
+
+def _refuse(request: httpx.Request) -> httpx.Response:
+    """
+    This function is :class:`_Refused` for ``httpx``.
+
+    Args:
+        request (httpx.Request): Ignored.
+
+    Raises:
+        httpx.ConnectError: Always.
+    """
+    del request
+    try:
+        io.BytesIO().fileno()
+    except OSError as exc:
+        msg = "no connection"
+        raise httpx.ConnectError(msg) from exc
+    return httpx.Response(200)
+
+
+def _while_handling(send: Callable[[], object]) -> None:
+    """
+    This function sends a request from a handler of another client's error, which quotes that one's key.
+
+    Args:
+        send (Callable[[], object]): Sends it.
+    """
+    try:
+        dict[str, str]().pop(KEY)
+    except KeyError:
+        send()
+
+
+def test_error_being_handled_is_no_cause() -> None:
+    """This function checks that a request sent while another error is handled does not name that one as its cause."""
+    session = requests.Session()
+    session.mount("https://", _Refused())
+    client = Chained(session=session, max_retries=0)
+    twin = AsyncChained(
+        session=httpx.AsyncClient(transport=httpx.MockTransport(_refuse)),
+        max_retries=0,
+    )
+
+    async def _fall_back() -> None:
+        """This function sends an async request while an error is handled."""
+        try:
+            dict[str, str]().pop(KEY)
+        except KeyError:
+            await twin._send("GET", "x")
+
+    with pytest.raises(requests.ConnectionError) as caught:
+        _while_handling(lambda: client._send("GET", "x"))
+    with pytest.raises(httpx.ConnectError) as async_caught:
+        asyncio.run(_fall_back())
+    for error in (caught.value, async_caught.value):
+        assert [c.type_name for c in _causes(error)] == ["io.UnsupportedOperation"]
+    # An error with no cause of its own is still copied itself.
+    slow = Chained(session=_session(requests.Timeout("slow")), max_retries=0)
+    with pytest.raises(requests.Timeout) as timeout:
+        _while_handling(lambda: slow._send("GET", "x"))
+    assert [c.message for c in _causes(timeout.value)] == ["slow"]
+
+
+def test_error_being_handled_is_no_cause_of_a_cut_download() -> None:
+    """This function checks the same for a file that is read on while another error is handled."""
+    client = Chained(session=_session(_cut(200)), api_key=KEY)
+    parts = client._send("GET", "x", stream=True).iter_content(4)
+    assert next(parts) == b"part"
+    with pytest.raises(requests.exceptions.ChunkedEncodingError) as caught:
+        _while_handling(lambda: next(parts))
+    assert [c.type_name for c in _causes(caught.value)] == [
+        "urllib3.exceptions.ProtocolError"
+    ]
+
+
 class Routed(HeaderKey):
     """This class sends the key only to data routes, and under another name to admin."""
 
@@ -3532,6 +4351,49 @@ def test_rate_limits_build_lazily_once(
 
 
 @pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
+def test_threads_that_ask_for_an_entry_at_once_share_its_throttle(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that an entry two threads ask for while it is being built is built once."""
+    client = cls()
+    name = "AsyncThrottle" if cls is AsyncMapped else "Throttle"
+    build = getattr(wk, name)
+    built: list[int] = []
+    second = threading.Event()
+
+    class Slow(build):  # type: ignore[misc, valid-type]
+        """This class takes its time, so that another thread can start to build one too."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            """
+            This method waits a moment for a second construction.
+
+            Args:
+                *args (Any): Passed on.
+                **kwargs (Any): Passed on.
+            """
+            built.append(1)
+            if len(built) > 1:
+                second.set()
+            second.wait(0.3)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(wk, name, Slow)
+    found: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: found.append(client._endpoint_throttle("cube")))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert built == [1]
+    assert found[0] is found[1]
+    assert client._endpoint_throttle("cube") is found[0]
+
+
+@pytest.mark.parametrize("cls", [Mapped, AsyncMapped])
 def test_rate_limits_within(cls: type[wk.BaseClient | wk.AsyncBaseClient]) -> None:
     """This function checks that a within entry chains on the default throttle, even a prebuilt one."""
     client = cls()
@@ -3822,6 +4684,154 @@ def test_replay_meets_the_same_error_answers(tmp_path: Path) -> None:
     assert str(again.value) == str(first.value)
 
 
+def test_replayed_answer_has_a_reason(tmp_path: Path) -> None:
+    """This function checks that a replayed answer has its status's name, and that a status without one works."""
+    session = _session(_resp(200, "x", reason="OK"), _resp(299, "y", reason="Own"))
+    recording = Example(session=session, snapshot=Snapshot(tmp_path, "record"))
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    for client in (recording, replaying):
+        assert client._send("GET", "x").reason == "OK"
+        assert client._send("GET", "y").status_code == 299
+
+
+def _recorded(directory: Path, *script: Any, **options: Any) -> Example:
+    """
+    This function returns a client that records what a script answers.
+
+    Args:
+        directory (Path): The snapshot folder.
+        *script (Any): The answers.
+        **options (Any): More client options.
+
+    Returns:
+        Example: The client.
+    """
+    return Example(
+        session=_session(*script), snapshot=Snapshot(directory, "record"), **options
+    )
+
+
+def _replaying(directory: Path) -> Example:
+    """
+    This function returns a client that replays a snapshot and has no network.
+
+    Args:
+        directory (Path): The snapshot folder.
+
+    Returns:
+        Example: The client.
+    """
+    return Example(session=_session(), snapshot=Snapshot(directory, "replay"))
+
+
+def test_two_answers_to_one_request_are_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that a recording warns, once per request, that only the latest answer is kept."""
+    script = [_resp(200, text) for text in ("new", "new", "running", "done", "z")]
+    client = _recorded(tmp_path, *script, api_key=KEY)
+    with caplog.at_level(logging.WARNING, logger="wrapkit.snapshot"):
+        for _ in range(2):
+            client._send("GET", "job", label=f"job {KEY}")
+        assert caplog.messages == []  # the same answer twice
+        for _ in range(2):
+            client._send("GET", "job", label=f"job {KEY}")
+        client._send("GET", "other")
+    (record,) = caplog.records
+    assert record.name == "wrapkit.snapshot"  # which prints it by default
+    assert record.getMessage() == (
+        "The answers to job *** differ within this recording (HTTP 200, then HTTP"
+        " 200). A snapshot keeps one answer per request, here the latest, and a"
+        " replay gives it every time."
+    )
+    assert _replaying(tmp_path)._send("GET", "job").text == "done"
+
+
+def test_an_error_never_replaces_a_good_recorded_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that a later error leaves the answer, and that a good answer replaces an error."""
+    client = _recorded(
+        tmp_path,
+        _resp(200, "good"),
+        _resp(404, "gone"),
+        _resp(404, "not yet"),
+        _resp(200, "ready"),
+    )
+    with caplog.at_level(logging.WARNING, logger="wrapkit.snapshot"):
+        assert client._send("GET", "x").text == "good"
+        with pytest.raises(ExampleError, match="gone"):
+            client._send("GET", "x")
+        with pytest.raises(ExampleError, match="not yet"):
+            client._send("GET", "y")
+        assert client._send("GET", "y").text == "ready"
+    first, second = caplog.messages
+    assert "to x differ within this recording (HTTP 200, then HTTP 404)" in first
+    assert "here the first, because the other is an error" in first
+    assert "to y differ within this recording (HTTP 404, then HTTP 200)" in second
+    assert "here the latest" in second
+    replaying = _replaying(tmp_path)
+    assert replaying._send("GET", "x").text == "good"
+    assert replaying._send("GET", "y").text == "ready"
+
+
+def test_an_error_never_replaces_a_good_answer_of_another_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a good answer stored after the look and before the write is kept."""
+    second = threading.Thread(
+        target=lambda: _recorded(tmp_path, _resp(200, "good"))._send("GET", "x")
+    )
+    real_put = Snapshot.put
+
+    def _put(self: Snapshot, *args: Any, **kwargs: Any) -> Any:
+        """This function lets the other thread store its answer, if it can, before this one does."""
+        if threading.current_thread() is not second:
+            second.start()
+            second.join(0.3)
+        return real_put(self, *args, **kwargs)
+
+    monkeypatch.setattr(Snapshot, "put", _put)
+    with pytest.raises(ExampleError, match="gone"):
+        _recorded(tmp_path, _resp(404, "gone"))._send("GET", "x")
+    second.join()
+    assert _replaying(tmp_path)._send("GET", "x").text == "good"
+
+
+def test_answers_that_differ_between_two_clients_are_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks the warning when a second client of the run, here an async one, asks again."""
+    _recorded(tmp_path, _resp(200, "1"))._send("GET", "x")
+    session, _ = _transport(httpx.Response(200, text="2"))
+    second = AsyncExample(session=session, snapshot=Snapshot(tmp_path, "record"))
+    with caplog.at_level(logging.WARNING, logger="wrapkit.snapshot"):
+        assert asyncio.run(second._send("GET", "x")).text == "2"
+    assert "The answers to x differ within this recording" in caplog.text
+    assert _replaying(tmp_path)._send("GET", "x").text == "2"
+
+
+def test_body_no_key_can_be_made_of_is_refused_before_sending(tmp_path: Path) -> None:
+    """This function checks that a recording client refuses a file as body before it sends it, not after."""
+    session = _session(_resp(200, "sent"))
+    client = Example(session=session, snapshot=Snapshot(tmp_path, "record"))
+    with pytest.raises(ValueError, match="or a snapshot needs a body that is bytes"):
+        client._send("POST", "x", data=io.BytesIO(b"body"))
+    assert session.calls == []
+
+
+def test_form_values_json_does_not_know_are_recorded_and_replayed(
+    tmp_path: Path,
+) -> None:
+    """This function checks that a form body with a date is archived, and that another date misses."""
+    form = {"day": dt.date(2026, 1, 1), "codes": ["A", "B"]}
+    _recorded(tmp_path, _resp(200, "a"))._send("POST", "x", data=form)
+    replaying = _replaying(tmp_path)
+    assert replaying._send("POST", "x", data=form).text == "a"
+    with pytest.raises(SnapshotMiss):
+        replaying._send("POST", "x", data={**form, "day": dt.date(2026, 1, 2)})
+
+
 def test_recording_skips_the_cache_and_replay_announces(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -3880,6 +4890,33 @@ def test_streamed_answer_is_recorded_only_when_archived(tmp_path: Path) -> None:
     assert (
         b"".join(replaying._send("GET", "f", stream=True).iter_content(2)) == b"chunk"
     )
+
+
+def test_raw_stream_can_be_read_while_recording_and_replaying(tmp_path: Path) -> None:
+    """This function checks that code reading resp.raw gets the whole body, decompressed, from every client."""
+    recording = _recorded(tmp_path, *(_resp(200, b"abcdef") for _ in range(3)))
+    for client in (recording, _replaying(tmp_path)):
+        resp = client._send("GET", "f", stream=True)
+        assert resp.raw.read(4) == b"abcd"
+        assert resp.raw.read(4, decode_content=True) == b"ef"
+        assert client._send("GET", "f", stream=True).content == b"abcdef"
+        resp = client._send("GET", "f", stream=True)
+        resp.raw.decode_content = True  # as documented for shutil.copyfileobj
+        copy = io.BytesIO()
+        shutil.copyfileobj(resp.raw, copy)
+        assert copy.getvalue() == b"abcdef"
+
+
+def test_raw_stream_has_the_methods_and_headers_of_a_live_one(tmp_path: Path) -> None:
+    """This function checks raw.stream and raw.headers, which leave out the headers of the bytes as sent."""
+    sent = {"X-Rows": "2", "Content-Encoding": "gzip", "Content-Length": "99"}
+    recording = _recorded(tmp_path, _resp(200, b"abcdef", headers=sent))
+    for client in (recording, _replaying(tmp_path)):
+        resp = client._send("GET", "f", stream=True)
+        assert resp.raw.headers["x-rows"] == "2"
+        assert "Content-Encoding" not in resp.raw.headers
+        assert list(resp.raw.stream(4)) == [b"abcd", b"ef"]
+        assert resp.raw.status == 200
 
 
 def test_async_client_records_and_replays(tmp_path: Path) -> None:
@@ -4007,6 +5044,59 @@ def test_async_empty_compressed_answer_is_read_back(tmp_path: Path) -> None:
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize(
+    ("coding", "left"),
+    [("x-gzip", "x-gzip"), ("x-gzip, gzip", "x-gzip"), ("identity", "identity")],
+)
+def test_async_answer_httpx_cannot_decode_keeps_its_coding(
+    coding: str, left: str, tmp_path: Path
+) -> None:
+    """This function checks that a stored body that is still encoded says so in Content-Encoding."""
+    body = b"a;1" if coding == "identity" else gzip.compress(b"a;1")
+    sent = gzip.compress(body) if coding.endswith(", gzip") else body
+    session = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, content=sent, headers={"Content-Encoding": coding}
+            )
+        )
+    )
+    offline, _ = _transport()
+    folder = tmp_path / "snapshot"
+    for client, expected in (
+        (AsyncExample(session=session, cache_dir=tmp_path / "cache"), coding),
+        (AsyncExample(session=offline, cache_dir=tmp_path / "cache"), left),
+        (AsyncExample(session=session, snapshot=Snapshot(folder, "record")), coding),
+        (AsyncExample(session=offline, snapshot=Snapshot(folder, "replay")), left),
+    ):
+        resp = asyncio.run(client._send("GET", "x", cache=True))
+        assert resp.content == body
+        assert resp.headers["Content-Encoding"] == expected
+
+
+def test_coding_of_a_stored_body_is_the_one_noted_with_it() -> None:
+    """This function checks that the note wins over what this httpx decodes, which only stands in for a missing one."""
+    packed = gzip.compress(b"a;1")
+    stored = {
+        "status": 200,
+        "headers": {"content-ENCODING": "gzip"},
+        "content": base64.b64encode(packed).decode(),
+        "url": "https://api.example.org/v1/y",
+    }
+    # Stored where httpx could not undo a coding it undoes here.
+    rebuilt = wk._httpx_response({**stored, "content_encoding": "gzip"}, "GET")
+    assert rebuilt.content == packed
+    assert rebuilt.headers["Content-Encoding"] == "gzip"
+    # Stored where httpx undid a coding it does not know here.
+    stored["headers"] = {"Content-Encoding": "x-gzip"}
+    rebuilt = wk._httpx_response({**stored, "content_encoding": None}, "GET")
+    assert "Content-Encoding" not in rebuilt.headers
+    # Stored by an earlier version.
+    rebuilt = wk._httpx_response(stored, "GET")
+    assert rebuilt.content == packed
+    assert rebuilt.headers["Content-Encoding"] == "x-gzip"
+
+
 def test_httpx_answer_is_rebuilt_without_the_headers_of_the_transfer() -> None:
     """This function checks which stored headers a rebuilt answer leaves out, in any letter case."""
     stored = {
@@ -4033,6 +5123,257 @@ def test_httpx_answer_is_rebuilt_without_the_headers_of_the_transfer() -> None:
         "content-type": "text/plain; charset=iso-8859-1",
         "content-length": "3",
     }
+
+
+class Undecided(Example):
+    """This class leaves the encoding of an answer to ``requests``."""
+
+    response_encoding = None
+
+
+class AsyncUndecided(AsyncExample):
+    """This class leaves the encoding of an answer to ``httpx``."""
+
+    response_encoding = None
+
+
+class _Library(HTTPAdapter):
+    """This class answers every request with one body, built into an answer by ``requests``' own code."""
+
+    def __init__(self, body: bytes, headers: dict[str, str]) -> None:
+        """
+        This method keeps the answer.
+
+        Args:
+            body (bytes): The body.
+            headers (dict[str, str]): The headers.
+        """
+        super().__init__()
+        self.body = body
+        self.answer_headers = headers
+        self.status = 200
+
+    @override
+    def send(
+        self, request: requests.PreparedRequest, *args: Any, **kwargs: Any
+    ) -> requests.Response:
+        """
+        This method answers a request.
+
+        Args:
+            request (requests.PreparedRequest): The request.
+            *args (Any): Ignored.
+            **kwargs (Any): Ignored.
+
+        Returns:
+            requests.Response: The answer, in the encoding ``requests`` takes
+            from the headers.
+        """
+        del args, kwargs
+        raw = HTTPResponse(
+            io.BytesIO(self.body),
+            self.answer_headers,
+            self.status,
+            preload_content=False,
+        )
+        return self.build_response(request, raw)
+
+
+def _sync_texts(body: bytes, headers: dict[str, str], folder: Path) -> list[str]:
+    """
+    This function reads one answer from the network, the cache, the network again and a snapshot.
+
+    Args:
+        body (bytes): The answer's body.
+        headers (dict[str, str]): Its headers.
+        folder (Path): Where the cache and the snapshot go.
+
+    Returns:
+        list[str]: The four texts.
+    """
+    session = requests.Session()
+    session.mount("https://", _Library(body, headers))
+    snapshot = folder / "snapshot"
+    clients = [
+        Undecided(session=session, cache_dir=folder / "cache", snapshot=None),
+        Undecided(session=_session(), cache_dir=folder / "cache", snapshot=None),
+        Undecided(session=session, snapshot=Snapshot(snapshot, "record")),
+        Undecided(session=_session(), snapshot=Snapshot(snapshot, "replay")),
+    ]
+    return [client._send("GET", "x", cache=True).text for client in clients]
+
+
+def _async_texts(
+    body: bytes, headers: dict[str, str], folder: Path, **options: Any
+) -> list[str]:
+    """
+    This function is the async twin of :func:`_sync_texts`.
+
+    Args:
+        body (bytes): The answer's body.
+        headers (dict[str, str]): Its headers.
+        folder (Path): Where the cache and the snapshot go.
+        **options (Any): Passed to the ``httpx.AsyncClient`` that fetches the
+            answer; the clients that read it back have one without them.
+
+    Returns:
+        list[str]: The four texts.
+    """
+    online = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=body, headers=headers)
+        ),
+        **options,
+    )
+    offline, _ = _transport()
+    snapshot = folder / "snapshot"
+    clients = [
+        AsyncUndecided(session=online, cache_dir=folder / "cache", snapshot=None),
+        AsyncUndecided(session=offline, cache_dir=folder / "cache", snapshot=None),
+        AsyncUndecided(session=online, snapshot=Snapshot(snapshot, "record")),
+        AsyncUndecided(session=offline, snapshot=Snapshot(snapshot, "replay")),
+    ]
+    return [
+        asyncio.run(client._send("GET", "x", cache=True)).text for client in clients
+    ]
+
+
+TOWNS = "Beja;1\nGuarda;2\nSão Brás;3\n"
+
+
+@pytest.mark.parametrize(
+    ("content_type", "encoding", "expected"),
+    [
+        ("text/csv; charset=windows-1252", "windows-1252", TOWNS),
+        ("text/csv; charset=utf-8", "utf-8", TOWNS),
+        ("application/json", "utf-8", TOWNS),
+        ("text/csv", "latin-1", TOWNS),
+        # What requests makes of text without a charset is wrong here, but the
+        # same every time.
+        ("text/csv", "utf-8", TOWNS.encode().decode("latin-1")),
+    ],
+)
+def test_stored_answer_keeps_the_text_requests_gave(
+    content_type: str, encoding: str, expected: str, tmp_path: Path
+) -> None:
+    """This function checks that an answer reads alike live, cached and replayed when the encoding is left alone."""
+    headers = {"Content-Type": content_type}
+    texts = _sync_texts(TOWNS.encode(encoding), headers, tmp_path)
+    assert texts == [expected] * 4
+
+
+@pytest.mark.parametrize(
+    ("content_type", "default", "body"),
+    [
+        ("text/csv", "windows-1252", TOWNS.encode("windows-1252")),
+        ("text/csv", lambda _: "windows-1252", TOWNS.encode("windows-1252")),
+        ("text/csv; charset=utf-8", "windows-1252", TOWNS.encode()),
+        ("text/csv; charset=nonsense", "windows-1252", TOWNS.encode("windows-1252")),
+        ("text/csv", "utf-8", TOWNS.encode()),
+    ],
+)
+def test_stored_answer_keeps_the_text_httpx_gave(
+    content_type: str, default: Any, body: bytes, tmp_path: Path
+) -> None:
+    """This function checks that the default_encoding of the caller's httpx client holds for a stored answer too."""
+    headers = {"Content-Type": content_type}
+    texts = _async_texts(body, headers, tmp_path, default_encoding=default)
+    assert texts == [TOWNS] * 4
+
+
+def _older_entries(folder: Path) -> None:
+    """
+    This function turns the entries of a cache and a snapshot into those wrapkit 0.11.8 wrote.
+
+    Args:
+        folder (Path): The folder that holds both.
+    """
+    for path in folder.rglob("*.json"):
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        holder = entry.get("request", entry.get("payload", entry))
+        assert "default_encoding" in holder
+        for name in ("default_encoding", "content_encoding"):
+            holder.pop(name, None)
+        path.write_text(json.dumps(entry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "expected"),
+    [
+        # The declared charset, which was not looked at.
+        ("text/csv; charset=windows-1252", TOWNS.encode("windows-1252"), TOWNS),
+        ("text/csv; charset=utf-8", TOWNS.encode(), TOWNS),
+        # UTF-8 was recognised, whatever the headers say.
+        ("text/csv; charset=windows-1252", TOWNS.encode(), TOWNS),
+        ("text/csv", TOWNS.encode(), TOWNS),
+        # Nothing but the bytes to go by: guessed, as before.
+        ("text/csv", ("é" * 40).encode("utf-16"), "é" * 40),
+        ("text/plain; charset=iso-2022-jp", "東京".encode("iso-2022-jp"), "東京"),
+    ],
+)
+def test_older_entries_keep_their_text(
+    content_type: str, body: bytes, expected: str, tmp_path: Path
+) -> None:
+    """This function checks the text of an answer stored by wrapkit 0.11.8, which noted nothing about it."""
+    headers = {"Content-Type": content_type}
+    _sync_texts(body, headers, tmp_path)
+    _older_entries(tmp_path)
+    cached = Undecided(session=_session(), cache_dir=tmp_path / "cache", snapshot=None)
+    assert cached._send("GET", "x", cache=True).text == expected
+    replaying = Snapshot(tmp_path / "snapshot", "replay")
+    replayed = Undecided(session=_session(), snapshot=replaying)
+    assert replayed._send("GET", "x").text == expected
+
+
+def test_older_async_entries_keep_their_text(tmp_path: Path) -> None:
+    """This function checks that the async client reads an answer stored by wrapkit 0.11.8 as UTF-8, as before."""
+    _async_texts(TOWNS.encode(), {"Content-Type": "text/csv"}, tmp_path)
+    _older_entries(tmp_path)
+    offline = httpx.AsyncClient(default_encoding="windows-1252")
+    client = AsyncUndecided(session=offline, cache_dir=tmp_path / "cache")
+    assert asyncio.run(client._send("GET", "x", cache=True)).text == TOWNS
+
+
+def test_class_encoding_wins_over_the_stored_one(tmp_path: Path) -> None:
+    """This function checks that response_encoding decides the text of a stored answer, whoever stored it."""
+    body = TOWNS.encode("windows-1252")
+    _async_texts(body, {}, tmp_path, default_encoding="utf-8")
+
+    class Decided(AsyncExample):
+        """This class knows its service's encoding."""
+
+        response_encoding = "windows-1252"
+
+    offline, _ = _transport()
+    client = Decided(session=offline, cache_dir=tmp_path / "cache", snapshot=None)
+    assert asyncio.run(client._send("GET", "x", cache=True)).text == TOWNS
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_async_answer_with_a_non_ascii_header_is_read_back(
+    encoding: str, tmp_path: Path
+) -> None:
+    """This function checks that a stored header with accents does not stop the async client."""
+    name = "attachment; filename=População.csv"
+    session = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                content=b"a",
+                headers=[(b"Content-Disposition", name.encode(encoding))],
+            )
+        )
+    )
+    offline, _ = _transport()
+    folder = tmp_path / "snapshot"
+    for client in (
+        AsyncExample(session=session, cache_dir=tmp_path / "cache", snapshot=None),
+        AsyncExample(session=offline, cache_dir=tmp_path / "cache", snapshot=None),
+        AsyncExample(session=session, snapshot=Snapshot(folder, "record")),
+        AsyncExample(session=offline, snapshot=Snapshot(folder, "replay")),
+    ):
+        resp = asyncio.run(client._send("GET", "x", cache=True))
+        assert resp.headers["Content-Disposition"] == name
 
 
 CSV = {"Accept": "text/csv"}
@@ -4226,6 +5567,168 @@ def test_older_snapshot_replays_a_request_with_accept(
     recording._send("GET", "x", headers=CSV)
     assert replaying._send("GET", "x", headers=CSV).text == "new"
     assert replaying._send("GET", "x").text == "old x"
+
+
+def _older_entry(
+    directory: Path,
+    name: str,
+    text: str,
+    params: Any = (),
+    body: bytes | None = None,
+    came_from: str | None = None,
+    accept: Mapping[str, str] | None = None,
+) -> None:
+    """
+    This function stores an answer the way wrapkit 0.11.8 or 0.11.9 did.
+
+    Args:
+        directory (Path): The snapshot folder.
+        name (str): The path after the base URL.
+        text (str): The answer.
+        params (Any): The parameters, as name and value pairs.
+        body (bytes | None): The request's body, as sent.
+        came_from (str | None): The address of the answer; the request's own
+            when ``None``.
+        accept (Mapping[str, str] | None): The ``Accept`` headers, which
+            0.11.9 stored, empty for a request without them; ``None`` for an
+            entry of 0.11.8.
+    """
+    url = f"https://api.example.org/v1/{name}"
+    if came_from is None:
+        came_from = str(requests.Request("GET", url, params=params).prepare().url)
+    pairs = sorted((k, str(v)) for k, v in params)
+    key = hashlib.sha256(json.dumps([url, pairs], separators=(",", ":")).encode())
+    if accept:
+        named = [key.hexdigest(), sorted(accept.items())]
+        key = hashlib.sha256(json.dumps(named, separators=(",", ":")).encode())
+    Snapshot(directory, "record").put(
+        "wrapkit",
+        key.hexdigest(),
+        status=200,
+        headers={},
+        url=came_from,
+        content=text.encode(),
+        retrieved_at="2026-12-19T10:15:30Z",
+        request={
+            "method": "GET",
+            "url": url,
+            "params": [[k, str(v)] for k, v in params],
+            "body_sha256": None if body is None else _sha(body),
+            "label": name,
+            **({} if accept is None else {"accept_headers": dict(accept)}),
+        },
+    )
+
+
+@pytest.mark.parametrize("accept", [None, {}], ids=["0.11.8", "0.11.9"])
+def test_older_snapshot_replays_requests_whose_key_has_changed(
+    accept: dict[str, str] | None, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that GET bodies, unfollowed redirects and long arrays replay from older snapshots."""
+    codes = np.arange(1100)
+    _older_entry(tmp_path, "body", "old body", body=b'{"a":1}', accept=accept)
+    _older_entry(tmp_path, "redirect", "old redirect", accept=accept)
+    _older_entry(tmp_path, "long", "old long", params=[("id", codes)], accept=accept)
+    replaying = _replaying(tmp_path)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert replaying._send("GET", "body", json={"a": 1}).text == "old body"
+        got = replaying._send("GET", "long", params={"id": codes})
+        assert got.text == "old long"
+        old = replaying._send("GET", "redirect", allow_redirects=False)
+        assert old.text == "old redirect"
+    (line,) = caplog.messages
+    assert "allow_redirects, the body of a GET or an array of values" in line
+    # The entry holds the hash of the body it answers.
+    with pytest.raises(SnapshotMiss):
+        replaying._send("GET", "body", json={"a": 2})
+
+
+def test_older_snapshot_with_accept_headers_in_its_names(tmp_path: Path) -> None:
+    """This function checks that an entry of 0.11.9 replays for its own Accept headers, and only for them."""
+    csv = {"accept": "text/csv"}
+    _older_entry(tmp_path, "redirect", "csv", accept=csv)
+    _older_entry(tmp_path, "plain", "json", accept={})
+    replaying = _replaying(tmp_path)
+    options: dict[str, Any] = {"allow_redirects": False}
+    assert replaying._send("GET", "redirect", headers=CSV, **options).text == "csv"
+    assert replaying._send("GET", "plain", **options).text == "json"
+    for name, headers in (("redirect", None), ("redirect", JSON), ("plain", CSV)):
+        with pytest.raises(SnapshotMiss):
+            replaying._send("GET", name, headers=headers, **options)
+
+
+def test_new_entry_is_never_taken_for_an_older_one(tmp_path: Path) -> None:
+    """This function checks that a request misses when only one that 0.11.9 took for the same was recorded."""
+    _recorded(tmp_path, _resp(200, "plain"))._send("GET", "x")
+    replaying = _replaying(tmp_path)
+    assert replaying._send("GET", "x").text == "plain"
+    others: list[dict[str, Any]] = [{"allow_redirects": False}, {"json": {"a": 1}}]
+    for options in others:
+        with pytest.raises(SnapshotMiss):
+            replaying._send("GET", "x", **options)
+
+
+def test_older_snapshot_never_gives_the_answer_to_another_request(
+    tmp_path: Path,
+) -> None:
+    """This function checks that an older entry's address tells other values, and a redirect that was followed."""
+    codes = np.arange(1100)
+    other = np.where(codes == 550, 0, codes)
+    _older_entry(tmp_path, "long", "for other", params=[("id", other), ("a", "b c")])
+    _older_entry(
+        tmp_path, "latest", "followed", came_from="https://api.example.org/v1/2026.csv"
+    )
+    _older_entry(
+        tmp_path, "secure", "followed", came_from="http://api.example.org/v1/secure"
+    )
+    replaying = _replaying(tmp_path)
+    params = [("id", other), ("a", "b c")]
+    assert replaying._send("GET", "long", params=params).text == "for other"
+    with pytest.raises(SnapshotMiss):
+        replaying._send("GET", "long", params=[("id", codes), ("a", "b c")])
+    for name in ("latest", "secure"):
+        with pytest.raises(SnapshotMiss):
+            replaying._send("GET", name, allow_redirects=False)
+        assert replaying._send("GET", name).text == "followed"
+
+
+@pytest.mark.parametrize(
+    "came_from",
+    [
+        "https://files.example.org/data.csv?id=part-1",  # after a redirect
+        "https://api.example.org/v1/long",  # the address says nothing
+        "https://api.example.org/v1/long?id=printed",  # as the async client sent it
+        "https://api.example.org/v1/long?id=0,1,2",  # joined after a redirect
+        "https://api.example.org/v1/long?id=reversed",  # sorted after a redirect
+    ],
+)
+def test_older_answer_whose_address_does_not_tell_is_given(
+    tmp_path: Path, came_from: str
+) -> None:
+    """This function checks that an older snapshot still replays where the address cannot show another request."""
+    codes = np.arange(1100)
+    came_from = came_from.replace("printed", quote(str(codes)))
+    came_from = came_from.replace("reversed", "&id=".join(map(str, codes[::-1])))
+    _older_entry(tmp_path, "long", "old", params=[("id", codes)], came_from=came_from)
+    assert _replaying(tmp_path)._send("GET", "long", params={"id": codes}).text == "old"
+
+
+def test_snapshot_keeps_bodies_redirects_and_long_arrays_apart(tmp_path: Path) -> None:
+    """This function checks that requests 0.11.8 took for one are recorded and replayed each as itself."""
+    codes = np.arange(1100)
+    asked: list[dict[str, Any]] = [
+        {},
+        {"json": {"a": 1}},
+        {"json": {"a": 2}},
+        {"allow_redirects": False},
+        {"params": {"id": codes}},
+        {"params": {"id": np.where(codes == 550, 0, codes)}},
+    ]
+    recording = _recorded(tmp_path, *(_resp(200, str(n)) for n in range(len(asked))))
+    replaying = _replaying(tmp_path)
+    for client in (recording, replaying):
+        texts = [client._send("GET", "x", **request).text for request in asked]
+        assert texts == [str(n) for n in range(len(asked))]
 
 
 def test_answer_without_accept_never_stands_in_for_a_format(tmp_path: Path) -> None:
@@ -4563,6 +6066,136 @@ def test_redirect_the_caller_asked_for_is_returned(
 
 
 @pytest.mark.parametrize(
+    "location",
+    [
+        "http://127.0.0.1:port/x",
+        "http://127.0.0.1:99999/x",
+        "http://[::1/x",
+        "http://a\u2100b.example/x".encode().decode("latin-1"),
+        "/Regi\xe3o",  # sent as Latin-1; requests reads UTF-8
+        "http://a..b/x",
+    ],
+)
+def test_redirect_to_a_malformed_address_is_the_wrappers_error(
+    location: str, wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that a Location that is no address goes through _transport_error, unretried."""
+    wrapkit_http_server.reply(302, headers={"Location": location})
+    client = Wrapping(base_url=wrapkit_http_server.url)
+    # requests looks at the port again when it decides on this header.
+    for headers in (None, {"Authorization": "Bearer x"}):
+        with pytest.raises(ExampleError, match="Request to x failed: ") as caught:
+            client._send("GET", "x", headers=headers)
+        assert caught.value.__context__ is None
+    plain = Example(base_url=wrapkit_http_server.url)
+    with pytest.raises(requests.RequestException):
+        plain._send("GET", "x")
+    assert len(wrapkit_http_server.requests) == 3
+    assert wrapkit_sleeps == []
+
+
+@pytest.mark.parametrize("follow", [None, False])
+@pytest.mark.parametrize("location", ["http://127.0.0.1:port/x", "http://[::1/x"])
+def test_async_redirect_to_a_malformed_address_is_the_wrappers_error(
+    location: str, wrapkit_sleeps: list[float], *, follow: bool | None
+) -> None:
+    """This function checks the async twin, which httpx refuses even when it is not to follow the redirect."""
+    message = "The 302 redirect from api.example.org points at a malformed address: "
+    for cls, error in ((AsyncWrapping, ExampleError), (AsyncExample, httpx.HTTPError)):
+        session, seen = _transport(httpx.Response(302, headers={"Location": location}))
+        client = cls(session=session)
+        with pytest.raises(error, match=message):
+            asyncio.run(client._send("GET", "x", allow_redirects=follow))
+        assert len(seen) == 1
+    assert wrapkit_sleeps == []
+
+
+def test_malformed_redirect_that_is_not_followed(
+    wrapkit_http_server: ScriptedServer,
+) -> None:
+    """This function checks what allow_redirects=False returns, and that an address requests cannot read is an error."""
+    client = Wrapping(base_url=wrapkit_http_server.url)
+    wrapkit_http_server.reply(302, headers={"Location": "http://127.0.0.1:port/x"})
+    assert client._send("GET", "x", allow_redirects=False).status_code == 302
+    wrapkit_http_server.reply(302, headers={"Location": "http://[::1/x"})
+    with pytest.raises(ExampleError, match="Request to x failed: The 302 redirect"):
+        client._send("GET", "x", allow_redirects=False)
+
+
+def test_malformed_redirect_hides_the_key() -> None:
+    """This function checks that a key in a malformed address is masked in the error."""
+    location = {"Location": f"https://api.example.org:{KEY}/x"}
+    raw = _Library(b"", location)
+    raw.status = 302
+    session = requests.Session()
+    session.mount("https://", raw)
+    client = Example(session=session, api_key=KEY)
+    with pytest.raises(requests.exceptions.InvalidURL, match=r"\*\*\*") as caught:
+        client._send("GET", "x")
+    assert KEY not in "".join(traceback.format_exception(caught.value))
+    twin_session, _ = _transport(httpx.Response(302, headers=location))
+    twin = AsyncExample(session=twin_session, api_key=KEY)
+    with pytest.raises(httpx.HTTPError, match=r"\*\*\*") as raised:
+        asyncio.run(twin._send("GET", "x"))
+    assert KEY not in "".join(traceback.format_exception(raised.value))
+
+
+def test_malformed_link_hides_the_key_in_the_name_of_the_request() -> None:
+    """This function checks that an address without a label is masked in the wrapper's own error."""
+    link = f"https://api..example.org/x?api_key={KEY}"
+    with pytest.raises(ExampleError, match=r"api_key=\*\*\*") as caught:
+        Wrapping(api_key=KEY)._send("GET", link)
+    assert KEY not in "".join(traceback.format_exception(caught.value))
+    twin = AsyncWrapping(session=_transport()[0], api_key=KEY)
+    with pytest.raises(ExampleError, match=r"api_key=\*\*\*") as caught:
+        asyncio.run(twin._send("GET", link))
+    assert KEY not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://[::1/x",
+        "https://a\u2100b.example/x",
+        "https://api.example.org:port/x",
+        "https://api..example.org/x",
+        f"https://{'a' * 64}.example/x",
+    ],
+)
+def test_malformed_link_is_the_wrappers_error(link: str) -> None:
+    """This function checks a full URL that is no address, such as a bad next-page link, in both clients."""
+
+    class Sync(Wrapping):
+        """This class has every setting that takes a URL apart."""
+
+        key_header = "X-Key"
+        rate_limits: ClassVar[Mapping[str, http.RateLimit | http.EndpointLimit]] = {
+            "slow": http.RateLimit(per_minute=1000)
+        }
+
+    class Async(AsyncWrapping):
+        """This class is the async twin."""
+
+        key_header = "X-Key"
+        rate_limits = Sync.rate_limits
+
+    client = Sync(api_key=KEY)
+    with pytest.raises(ExampleError, match="Request to next failed: ") as caught:
+        client._send("GET", link, label="next")
+    assert caught.value.__context__ is None
+    session, seen = _transport()
+    twin = Async(session=session, api_key=KEY)
+    with pytest.raises(ExampleError, match="Request to next failed: ") as caught:
+        asyncio.run(twin._send("GET", link, label="next"))
+    assert caught.value.__context__ is None
+    assert seen == []
+    with pytest.raises(requests.exceptions.InvalidURL):
+        Example()._send("GET", link)
+    with pytest.raises(httpx.HTTPError):
+        asyncio.run(AsyncExample(session=session)._send("GET", link))
+
+
+@pytest.mark.parametrize(
     ("method", "status", "refused"),
     [
         ("POST", 307, True),
@@ -4633,6 +6266,82 @@ def test_password_in_the_base_url_is_not_recorded(
     assert "word1" not in caplog.text
 
 
+@pytest.mark.parametrize("form", ["{}:@", "{}@"])
+def test_key_given_as_the_user_name_is_masked(
+    form: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that a user name without a password, a common place for a key, is masked."""
+    key = "FAKE/KEY-made-up-by-us"
+    base = f"https://{form.format(quote(key, safe=''))}api.example.org/v1"
+    failure = requests.ConnectionError(f"refused {base}/x")
+    client = Keyless(session=_session(failure), base_url=base, max_retries=0)
+    with pytest.raises(requests.ConnectionError) as caught:
+        client._send("GET", "x")
+    assert "made-up" not in str(caught.value)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        client.logger.warning("GET %s/x", base)
+    assert "made-up" not in caplog.text
+    # Next to a password it is a name like any other.
+    named = Keyless(base_url="https://plain-user-name:pass%2Fword1@api.example.org")
+    assert named._mask("plain-user-name pass/word1") == "plain-user-name ***"
+
+
+def test_request_name_is_masked_wherever_it_is_shown(tmp_path: Path) -> None:
+    """This function checks that a key in the address does not show in a replay miss, a retry event or a wrapper's own error."""
+    seen: list[str] = []
+
+    class Telling(Example):
+        """This class words its errors itself."""
+
+        @override
+        def _on_retry(self, event: http.RetryEvent) -> None:
+            """
+            This method keeps the request's name.
+
+            Args:
+                event (http.RetryEvent): The retry.
+            """
+            seen.append(event.label)
+
+        @override
+        def _check(self, resp: requests.Response, label: str) -> None:
+            """
+            This method keeps the request's name.
+
+            Args:
+                resp (requests.Response): The answer.
+                label (str): The name.
+            """
+            seen.append(label)
+
+        @override
+        def _no_attempts(self, label: str) -> Exception | None:
+            """
+            This method refuses the request by its name.
+
+            Args:
+                label (str): The name.
+
+            Returns:
+                Exception | None: The error.
+            """
+            return ExampleError(label)
+
+    path = f"items?page=2&api_key={KEY}"
+    client = Telling(session=_session(_resp(503), _resp()), api_key=KEY)
+    client._send("GET", path)
+    assert seen == ["items?page=2&api_key=***"] * 2
+    with pytest.raises(ExampleError, match=r"^items\?page=2&api_key=\*\*\*$"):
+        client._send("GET", path, retry_policy=http.RetryPolicy(max_retries=-1))
+    replaying = Example(
+        session=_session(), api_key=KEY, snapshot=Snapshot(tmp_path, "replay")
+    )
+    with pytest.raises(SnapshotMiss) as missed:
+        replaying._send("GET", path)
+    assert "no answer for items?page=2&api_key=***" in str(missed.value)
+    assert KEY not in str(missed.value)
+
+
 def test_encoded_key_is_masked_in_errors_and_snapshots(tmp_path: Path) -> None:
     """This function checks that a key with a slash is masked where the server percent-encodes or escapes it."""
     key = "ab/cd+ef==123"
@@ -4672,6 +6381,201 @@ def test_one_guard_per_session_and_none_for_a_test_double() -> None:
     first.session = later
     assert len(later.hooks["response"]) == 1
     assert wk._guard(object(), first.logger) is None
+
+
+def _hook(calls: list[str]) -> Callable[..., None]:
+    """
+    This function returns a response hook of a caller's own.
+
+    Args:
+        calls (list[str]): Where it notes the URL of every answer it sees.
+
+    Returns:
+        Callable[..., None]: The hook.
+    """
+    return lambda resp, *_, **__: calls.append(str(resp.url))
+
+
+AWAY = {"Location": "https://elsewhere.example/file"}
+
+
+@pytest.mark.parametrize(
+    ("give", "runs"),
+    [
+        (lambda f: {"response": f}, True),
+        (lambda f: {"response": [f]}, True),
+        (lambda f: {"response": (f,)}, True),
+        (lambda f: {"response": iter([f])}, True),
+        (lambda f: MappingProxyType({"response": [f]}), True),
+        (lambda _: {"response": None}, False),
+        (lambda _: {"response": []}, False),
+        (lambda _: {}, False),
+        (lambda _: None, False),
+    ],
+)
+def test_every_form_of_session_hooks_is_kept_and_guarded(
+    give: Callable[[Any], Any], runs: bool
+) -> None:
+    """This function checks that a session with any hooks ``requests`` takes makes a client, and may be given them later."""
+    calls: list[str] = []
+    hops = ["https://api.example.org/v1/x", AWAY["Location"]] if runs else []
+    session, wire = _wired()
+    session.hooks = give(_hook(calls))
+    client = HeaderKey(session=session, api_key=KEY)
+    for _ in range(2):
+        wire.script = [_resp(302, headers=AWAY), _resp()]
+        client._send("GET", "x")
+        assert calls == hops  # the caller's hook ran once for each answer
+        client._send("GET", "x")
+        assert calls == [*hops, *hops[:1]]
+        assert [r.headers.get("X-ClientId") for r in wire.seen] == [KEY, None, KEY]
+        calls.clear()
+        wire.seen.clear()
+        session.hooks = give(_hook(calls))  # and once more with the hooks replaced
+
+
+def test_replaced_session_hooks_keep_the_guard() -> None:
+    """This function checks that the caller's own list is kept, and that a second client on the session is guarded too."""
+    calls: list[str] = []
+    session, wire = _wired(_resp(302, headers=AWAY))
+    client = HeaderKey(session=session, api_key=KEY)
+    mine = [_hook(calls)]
+    session.hooks["response"] = mine
+    client._send("GET", "x")
+    assert session.hooks["response"] is mine  # the caller may still add to it
+    assert len(mine) == 2
+    session.hooks = {"response": tuple(mine)}  # holds the guard's hook already
+    wire.script = [_resp(302, headers=AWAY)]
+    HeaderKey(session=session, api_key="another-key-7890")._send("GET", "x")
+    assert len(session.hooks["response"]) == 2
+    assert [r.headers.get("X-ClientId") for r in wire.seen] == [
+        KEY,
+        None,
+        "another-key-7890",
+        None,
+    ]
+    assert len(calls) == 4
+
+
+def test_async_replaced_event_hooks_keep_the_guard() -> None:
+    """This function checks the async twin: the caller's hooks run once for each answer, and the key stays home."""
+    calls: list[str] = []
+    seen: list[str | None] = []
+
+    async def _note(resp: httpx.Response) -> None:
+        """
+        This function notes the URL of an answer.
+
+        Args:
+            resp (httpx.Response): The answer.
+        """
+        calls.append(str(resp.url))
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        """
+        This function redirects every request to the API.
+
+        Args:
+            request (httpx.Request): The request.
+
+        Returns:
+            httpx.Response: The answer.
+        """
+        seen.append(request.headers.get("X-ClientId"))
+        away = request.url.host == "elsewhere.example"
+        return httpx.Response(200) if away else httpx.Response(302, headers=AWAY)
+
+    session = httpx.AsyncClient(
+        transport=httpx.MockTransport(_answer), follow_redirects=True
+    )
+    client = AsyncHeaderKey(session=session, api_key=KEY)
+    session.event_hooks = {"response": [_note]}
+    asyncio.run(client._send("GET", "x"))
+    session.event_hooks["response"] = cast("Any", (_note,))
+    asyncio.run(client._send("GET", "x"))
+    session.event_hooks = {}
+    asyncio.run(AsyncHeaderKey(session=session, api_key=KEY)._send("GET", "x"))
+    assert seen == [KEY, None] * 3
+    assert calls == ["https://api.example.org/v1/x", AWAY["Location"]] * 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"json": {"$$app_token": "FAKE123"}},
+        {"data": {"$$app_token": "FAKE123"}},  # sent as %24%24app_token=
+        {"json": {"a": {"$$app_token": "FAKE123"}}},
+    ],
+)
+def test_guard_knows_a_body_field_that_starts_with_a_symbol(
+    body: dict[str, Any],
+) -> None:
+    """This function checks that a redirect that would repeat a field such as ``$$app_token`` elsewhere is refused."""
+
+    class Symbol(Example):
+        """This class names its key parameter with symbols."""
+
+        key_params = ("$$app_token",)
+
+    session, wire = _wired(_resp(307, headers=AWAY))
+    client = Symbol(session=session, max_retries=0)
+    with pytest.raises(requests.RequestException, match="was not followed"):
+        client._send("POST", "x", **body)
+    assert len(wire.seen) == 1
+
+
+def test_guard_reads_the_secrets_while_another_thread_registers_one() -> None:
+    """This function checks that a redirect does not fail because a secret is registered at that moment."""
+    client = HeaderKey(session=_wired()[0], api_key=KEY)
+    guard = wk._guard(client.session, client.logger)
+    assert guard is not None
+    before = set(client._redact.secrets)
+    stop = threading.Event()
+
+    def _register() -> None:
+        """This function registers secrets until it is stopped."""
+        for number in itertools.count():
+            if stop.is_set():
+                break
+            client._redact.secrets.discard(f"made-up-secret-{number - 50}")
+            client._register_secret(f"made-up-secret-{number}")
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    thread = threading.Thread(target=_register)
+    thread.start()
+    try:
+        for _ in range(3000):
+            assert KEY in guard._secrets()
+    finally:
+        stop.set()
+        thread.join()
+        sys.setswitchinterval(interval)
+        client._redact.secrets.intersection_update(before)
+
+
+def test_guard_knows_the_header_an_override_names() -> None:
+    """This function checks that a key too short to be recognised stays home under a header chosen per request."""
+
+    class Named(HeaderKey):
+        """This class names its key header itself."""
+
+        @override
+        def _key_header_for(self, path_or_url: str) -> str | None:
+            """
+            This method names another header than ``key_header``.
+
+            Args:
+                path_or_url (str): The request's path or URL.
+
+            Returns:
+                str | None: The header.
+            """
+            return "X-Token"
+
+    session, wire = _wired(_resp(302, headers=AWAY), _resp())
+    Named(session=session, api_key="FAKE123")._send("GET", "x")
+    assert [r.headers.get("X-Token") for r in wire.seen] == ["FAKE123", None]
 
 
 def test_client_is_built_while_a_test_replaces_the_session_class(
@@ -4715,6 +6619,510 @@ def test_snapshot_masks_a_secret_the_answer_quotes(
     assert json.loads(again.text)["request"]["api_key"] == "***"
     assert again.headers["X-Echo"] == "***"
     assert json.loads(again.text)["data"] == [1]
+
+
+def _stored(directory: Path) -> bytes:
+    """
+    This function returns everything a snapshot holds, file names included.
+
+    Args:
+        directory (Path): The snapshot folder.
+
+    Returns:
+        bytes: The names and contents of its files.
+    """
+    files = [p for p in sorted(directory.rglob("*")) if p.is_file()]
+    return b"\n".join(p.name.encode() + b"\n" + p.read_bytes() for p in files)
+
+
+#: Where a request may carry the key: the arguments of ``_send`` after the method.
+PLACES: dict[str, Callable[[str], tuple[str, str, dict[str, Any]]]] = {
+    "parameter": lambda k: ("GET", "x", {"params": {"api_key": k}}),
+    "parameter of another name": lambda k: ("GET", "x", {"params": [("t", k)]}),
+    "parameter in a list": lambda k: ("GET", "x", {"params": {"t": ["a", k]}}),
+    "query of the address": lambda k: ("GET", f"x?api_key={quote(k)}&q=a%20b", {}),
+    "query, another name": lambda k: ("GET", f"x?t={quote(k, safe='')}", {}),
+    "path": lambda k: ("GET", f"v1/{quote(k, safe='')}/x", {}),
+    "full address": lambda k: ("GET", f"https://b.example/{quote(k, safe='')}", {}),
+    "user name": lambda k: ("GET", f"https://{quote(k, safe='')}:@b.example/", {}),
+    "header": lambda k: ("GET", "x", {"headers": {"X-Any": k}}),
+    "Accept header": lambda k: ("GET", "x", {"headers": {"Accept": f"a/b; k={k}"}}),
+    "JSON field": lambda k: ("POST", "x", {"json": {"api_key": k, "q": 1}}),
+    "nested JSON field": lambda k: ("POST", "x", {"json": {"a": {"api_key": k}}}),
+    "JSON list": lambda k: ("POST", "x", {"json": [{"q": 1}, [f"Bearer {k}"]]}),
+    "form field": lambda k: ("POST", "x", {"data": {"api_key": k, "q": "1"}}),
+    "form pairs": lambda k: ("POST", "x", {"data": [("api_key", k), ("q", "1")]}),
+    "text body": lambda k: ("POST", "x", {"data": f"<key>{k}</key>"}),
+    "bytes body": lambda k: ("POST", "x", {"data": f"k={quote(k)}".encode()}),
+}
+
+#: The places above that no option of the client names: there a key is a value
+#: like any other, and the entry is found only with the key it was recorded with.
+UNNAMED = {
+    "parameter of another name",
+    "parameter in a list",
+    "query, another name",
+    "Accept header",
+    "JSON list",
+    "text body",
+    "bytes body",
+}
+
+
+@pytest.mark.parametrize("cls", [Example, Prefixed])
+@pytest.mark.parametrize("place", PLACES)
+def test_snapshot_replays_without_the_key_wherever_it_was(
+    cls: type[Example], place: str, tmp_path: Path
+) -> None:
+    """This function checks that a recorded request holds no key, and is found with another key and with none where the client knows the key's place."""
+    key = "sekret/key+123456=="
+    directory = tmp_path / "snap"
+    recording = cls(
+        session=_session(_resp(200, "data")),
+        api_key=key,
+        snapshot=Snapshot(directory, "record"),
+    )
+    method, path, options = PLACES[place](recording._require_key())
+    recording._send(method, path, **options)
+    stored = _stored(directory)
+    for spelling in (key, quote(key), quote(key, safe=""), "sekret"):
+        assert spelling.encode() not in stored
+    assert recording.recorder is not None
+    (first,) = recording.recorder.retrievals()
+    for given in (key, "another-key/987654", None):
+        offline = cls(
+            session=_session(), api_key=given, snapshot=Snapshot(directory, "replay")
+        )
+        method, path, options = PLACES[place](offline._require_key())
+        if place in UNNAMED and given != key:
+            with pytest.raises(SnapshotMiss):
+                offline._send(method, path, **options)
+            continue
+        assert offline._send(method, path, **options).text == "data"
+        assert offline.recorder is not None
+        (again,) = offline.recorder.retrievals()
+        assert dataclasses.replace(again, source="network") == first
+
+
+def test_snapshot_replays_a_short_key_in_a_named_field(tmp_path: Path) -> None:
+    """This function checks a key too short to be recognised, or ``None`` on replay, in a field named like a key parameter."""
+    for client in (
+        Example(
+            session=_session(*(_resp(200, t) for t in "abc")),
+            api_key="demo",
+            snapshot=Snapshot(tmp_path, "record"),
+        ),
+        Example(session=_session(), snapshot=Snapshot(tmp_path, "replay")),
+    ):
+        key = client._require_key()
+        nested = {"auth": {"api_key": client._api_key}, "word": "demo"}
+        assert client._send("POST", "x", json=nested).text == "a"
+        assert client._send("POST", "x", data=[("api_key", key)]).text == "b"
+        assert client._send("GET", f"x?api_key={key}&q=1").text == "c"
+
+
+@pytest.mark.parametrize("header", [None, "X-Client-Id"])
+def test_snapshot_replays_a_value_that_happens_to_equal_the_key(
+    header: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks a client number that is also a date the build asks for: only the key in its own place is left out."""
+    monkeypatch.setattr(Example, "key_header", header)
+    key = "20250331"
+    nested = {"from": key, "days": [key, {"day": key}], "text": f"since {key}"}
+    calls: list[tuple[str, str, dict[str, Any]]] = [
+        ("GET", "x", {"params": {"from": key}}),
+        ("GET", "x", {"params": {"from": ["20250330", key]}}),
+        ("GET", f"x?from={key}&to=20250401", {}),
+        ("GET", f"days/{key}/x", {}),
+        ("GET", "x", {"headers": {"Accept": f"text/csv; v={key}"}}),
+        ("POST", "x", {"json": nested}),
+        ("POST", "x", {"json": [key, key]}),
+        ("POST", f"days/{key}", {"data": [("from", key)]}),
+        ("POST", f"days/{key}/y", {"data": {"from": key}}),
+        ("GET", f"days/{key}/z?q=1&", {}),
+        ("POST", "x", {"data": f"from={key}"}),
+    ]
+
+    def _build(client: Example) -> list[str]:
+        """
+        This function asks for everything, with the key where the client puts it.
+
+        Args:
+            client (Example): The client.
+
+        Returns:
+            list[str]: The answers.
+        """
+        texts = []
+        for method, path, options in calls:
+            own = {} if header else {"api_key": client._require_key()}
+            sent: dict[str, Any] = options
+            data, query = options.get("data"), ""
+            if isinstance(data, list):
+                sent = {**options, "data": [*data, *own.items()]}
+            elif isinstance(data, dict):
+                sent = {**options, "data": {**data, **own}}
+            elif path.endswith("&"):
+                query = urlencode(own)
+            else:
+                sent = {**options, "params": {**options.get("params", {}), **own}}
+            texts.append(client._send(method, path + query, **sent).text)
+        return texts
+
+    answers = [str(n) for n in range(len(calls))]
+    recording = Example(
+        session=_session(*(_resp(200, text) for text in answers)),
+        api_key=key,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    assert _build(recording) == answers
+    # The first name is the one wrapkit 0.11.8 gave the request.
+    first = recording._cache_key(
+        "GET", "https://api.example.org/v1/x", [("from", key)], None
+    )
+    assert (tmp_path / "entries" / "wrapkit" / f"{first}.json").is_file()
+    # Another process, where no client has the number.
+    monkeypatch.setattr(Example._redact, "secrets", set())
+    for given in (None, "another-key/987654", key):
+        offline = Example(
+            session=_session(), api_key=given, snapshot=Snapshot(tmp_path, "replay")
+        )
+        assert _build(offline) == answers
+
+
+def test_snapshot_takes_arrays_as_parameters(tmp_path: Path) -> None:
+    """This function checks that an array is compared neither with the key's name nor with the key."""
+    params = {"x": [np.array([1, 2]), np.array([3, 4])], "api_key": np.array([5, 6])}
+    Example(
+        session=_session(_resp(200, "data")),
+        api_key=KEY,
+        snapshot=Snapshot(tmp_path, "record"),
+    )._send("GET", "x", params=params)
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    assert replaying._send("GET", "x", params=params).text == "data"
+
+
+def test_field_named_like_the_key_still_tells_requests_apart(tmp_path: Path) -> None:
+    """This function checks that only a field that holds the key is left out of a request's name."""
+    recording = Example(
+        session=_session(*(_resp(200, t) for t in "ab")),
+        api_key=KEY,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    for client in (recording, replaying):
+        texts = [
+            client._send("POST", "x", json={"filters": [{"api_key": name}]}).text
+            for name in ("geo", "year")
+        ]
+        assert texts == ["a", "b"]
+
+
+def test_snapshot_follows_a_next_link_that_quotes_the_key(tmp_path: Path) -> None:
+    """This function checks a build that follows links holding the key, in the query or in the path."""
+    key = "sekret/key+123456=="
+    links = {
+        "https://api.example.org/v1/items?page=1": (
+            f"https://api.example.org/v1/items?api_key={quote(key, safe='')}&page=2"
+        ),
+        "https://api.example.org/v1/items?page=2": (
+            f"https://api.example.org/v1/{quote(key, safe='')}/items?page=3"
+        ),
+    }
+
+    def _follow(client: Example) -> list[str]:
+        """
+        This function reads every page.
+
+        Args:
+            client (Example): The client.
+
+        Returns:
+            list[str]: The pages.
+        """
+        seen = []
+        path = "items?page=1"
+        params = [("api_key", client._require_key())]
+        while path:
+            page = client._send("GET", path, params=params).json()
+            seen.append(page["page"])
+            path, params = page["next"] or "", []
+        return seen
+
+    answers = [
+        _resp(200, json.dumps({"page": str(n), "next": link}))
+        for n, link in enumerate([*links.values(), None], start=1)
+    ]
+    recording = Example(
+        session=_session(*answers),
+        api_key=key,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    assert _follow(recording) == ["1", "2", "3"]
+    assert b"sekret" not in _stored(tmp_path)
+    for given in (key, "another-key/987654", None):
+        offline = Example(
+            session=_session(), api_key=given, snapshot=Snapshot(tmp_path, "replay")
+        )
+        assert _follow(offline) == ["1", "2", "3"]
+
+
+def test_password_in_the_base_url_is_not_needed_to_replay(tmp_path: Path) -> None:
+    """This function checks that a recording made with a password in the base URL replays with another, and with none."""
+    Keyless(
+        session=_session(_resp(200, "data")),
+        base_url="https://someone:pass%2Fword1@api.example.org/v1",
+        snapshot=Snapshot(tmp_path, "record"),
+    )._send("GET", "x")
+    for info in ("", "other:pass-word-2@", "someone:pass%2Fword1@"):
+        replaying = Keyless(
+            session=_session(),
+            base_url=f"https://{info}api.example.org/v1",
+            snapshot=Snapshot(tmp_path, "replay"),
+        )
+        assert replaying._send("GET", "x").text == "data"
+
+
+def test_cache_names_are_those_of_0_11_8_wherever_the_key_is(tmp_path: Path) -> None:
+    """This function checks that only snapshots name a request without the key: a cached answer is still found."""
+    path, body = f"v1/{KEY}/x?api_key={KEY}", {"a": {"api_key": KEY}}
+    client = Example(
+        session=_session(_resp(200, "1"), _resp(200, "2")),
+        api_key=KEY,
+        cache_dir=tmp_path / "cache",
+        snapshot=Snapshot(tmp_path / "snap", "record"),
+    )
+    client._send("GET", path, cache=True)
+    client._send("POST", path, json=body, cache=True)
+    url = f"https://api.example.org/v1/{path}"
+    names = {client._cache_key("GET", url, [], None)}
+    names.add(client._cache_key("POST", url, [], body))
+    assert {f.stem for f in (tmp_path / "cache").iterdir()} == names
+    assert not names & {f.stem for f in (tmp_path / "snap").rglob("*.json")}
+
+
+def test_answer_without_accept_never_stands_in_for_a_keyed_request(
+    tmp_path: Path,
+) -> None:
+    """This function checks that a request with the key in its path and an Accept header gets no answer of another format."""
+    replaying = Example(
+        session=_session(), api_key=KEY, snapshot=Snapshot(tmp_path, "replay")
+    )
+    Snapshot(tmp_path, "record").put(
+        "wrapkit",
+        replaying._cache_key("GET", f"https://api.example.org/v1/{KEY}/x", [], None),
+        status=200,
+        headers={},
+        url="https://api.example.org/",
+        content=b"json",
+        retrieved_at="2026-12-19T10:15:30Z",
+        request={"accept_headers": {}},
+    )
+    with pytest.raises(SnapshotMiss):
+        replaying._send("GET", f"{KEY}/x", headers={"Accept": "text/csv"})
+
+
+@pytest.mark.parametrize("cls", [Example, Prefixed])
+@pytest.mark.parametrize("accept", [None, "text/csv"])
+@pytest.mark.parametrize(
+    "place", ["path", "query of the address", "nested JSON field", "form pairs"]
+)
+def test_older_snapshot_replays_with_the_key_it_was_recorded_with(
+    cls: type[Example],
+    accept: str | None,
+    place: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that an entry an older wrapkit named after the key is still found, with one line that says so."""
+    method, path, options = PLACES[place](KEY)
+    if accept:
+        options["headers"] = {"Accept": accept}
+    replaying = cls(
+        session=_session(), api_key=KEY, snapshot=Snapshot(tmp_path, "replay")
+    )
+    url = replaying._url(path)
+    body = options.get("json", options.get("data"))
+    Snapshot(tmp_path, "record").put(
+        "wrapkit",
+        replaying._cache_key(method, url, [], body),
+        status=200,
+        headers={},
+        url="https://api.example.org/",
+        content=b"old",
+        retrieved_at="2026-12-19T10:15:30Z",
+        request={"method": method, "url": "", "params": [], "body_sha256": None},
+    )
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for _ in range(2):
+            assert replaying._send(method, path, **options).text == "old"
+    (line,) = caplog.messages
+    assert "record the snapshot again" in line
+    assert KEY not in line
+
+
+def test_session_auth_leaves_no_key_in_a_snapshot(tmp_path: Path) -> None:
+    """This function checks that a key an ``auth`` object adds to the request is neither stored nor needed to replay."""
+
+    def _sign(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        """
+        This function adds the key to the header and to the URL.
+
+        Args:
+            request (requests.PreparedRequest): The request.
+
+        Returns:
+            requests.PreparedRequest: The same request.
+        """
+        request.headers["Authorization"] = f"Bearer {KEY}"
+        request.prepare_url(str(request.url), {"sig": KEY})
+        return request
+
+    session, wire = _wired(_resp(200, "data"))
+    session.auth = _sign
+    recording = Example(
+        session=session, api_key=KEY, snapshot=Snapshot(tmp_path, "record")
+    )
+    recording._send("GET", "x?a=1")
+    assert wire.seen[0].path_url == f"/v1/x?a=1&sig={KEY}"
+    assert KEY.encode() not in _stored(tmp_path)
+    replaying = Example(session=_session(), snapshot=Snapshot(tmp_path, "replay"))
+    assert replaying._send("GET", "x?a=1").text == "data"
+
+
+def test_token_too_short_to_be_masked_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a short token, stored as it is, names the next request on replay too."""
+    monkeypatch.setattr(wk, "_ISSUED_TOKENS", set())
+    answers = [_resp(200, '{"access_token": "demo"}'), _resp(200, "data")]
+    for client in (
+        Example(session=_session(*answers), snapshot=Snapshot(tmp_path, "record")),
+        Example(session=_session(), snapshot=Snapshot(tmp_path, "replay")),
+    ):
+        wk._ISSUED_TOKENS.clear()  # as in another process
+        issued = client._send("POST", "token").json()
+        assert issued == {"access_token": "demo"}
+        params = {"token": issued["access_token"]}
+        assert client._send("GET", "x", params=params).text == "data"
+
+
+@pytest.mark.parametrize("cls", [Example, AsyncExample])
+def test_token_answer_is_archived_masked_and_replays(
+    cls: type[wk.BaseClient | wk.AsyncBaseClient],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This function checks that the tokens an OAuth server issues are not stored, though the client gets them."""
+    issued = {
+        "access_token": "tok/en-0123456789",
+        "token_type": "Bearer",
+        "refreshToken": 'refresh"0123456789',
+        "expires_in": 3600,
+    }
+    body = json.dumps({"data": issued}).replace("/", "\\/")
+
+    def _send(client: Any, *args: Any, **kwargs: Any) -> Any:
+        """
+        This function sends a request with either client.
+
+        Args:
+            client (Any): The client.
+            *args (Any): The method and path.
+            **kwargs (Any): The request's options.
+
+        Returns:
+            Any: The answer.
+        """
+        sent = client._send(*args, **kwargs)
+        return asyncio.run(sent) if cls is AsyncExample else sent
+
+    def _build(client: Any) -> tuple[dict[str, Any], str]:
+        """
+        This function fetches a token and uses it in the address of the next request.
+
+        Args:
+            client (Any): The client.
+
+        Returns:
+            tuple[dict[str, Any], str]: The token answer and the data.
+        """
+        form = {"api_key": client._require_key()}
+        token = _send(client, "POST", "token", data=form).json()["data"]
+        access = token["access_token"]
+        path = f"x/{quote(access, safe='')}?t={quote(access, safe='')}"
+        params = {"token": access, "tokens": ("a", access)}
+        headers = {"Authorization": f"Bearer {access}"}
+        return token, _send(client, "GET", path, params=params, headers=headers).text
+
+    session = (
+        _transport(httpx.Response(200, text=body), httpx.Response(200, text="data"))[0]
+        if cls is AsyncExample
+        else _session(_resp(200, body), _resp(200, "data"))
+    )
+    recording = cls(
+        session=cast("Any", session),
+        api_key=KEY,
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert _build(recording) == (issued, "data")
+    assert "The answer for token quotes the API key or another secret" in caplog.text
+    assert b"0123456789" not in _stored(tmp_path)
+    monkeypatch.setattr(wk, "_ISSUED_TOKENS", set())  # as in another process
+    offline = _transport()[0] if cls is AsyncExample else _session()
+    replaying = cls(session=cast("Any", offline), snapshot=Snapshot(tmp_path, "replay"))
+    token, data = _build(replaying)
+    assert token == {**issued, "access_token": "***", "refreshToken": "***"}
+    assert data == "data"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"next_page_token": "0123456789", "token": "abcdefghij", "id_token": "12345678"}',
+        '{"access_token": null, "refresh_token": "0123456789"}',
+        '{"access_token": "broken \\escape 0123456789"}',
+        "access_token,value\nabcdefghij,1\n",
+    ],
+)
+def test_data_that_only_looks_like_a_token_is_stored_as_it_is(
+    body: str, tmp_path: Path
+) -> None:
+    """This function checks that paging tokens and other fields are archived byte for byte."""
+    client = Example(
+        session=_session(_resp(200, body)), snapshot=Snapshot(tmp_path, "record")
+    )
+    client._send("GET", "x")
+    (item,) = Snapshot(tmp_path, "replay").entries()
+    assert item[2].content == body.encode()
+
+
+def test_wrapper_can_mask_a_token_of_another_name(tmp_path: Path) -> None:
+    """This function checks the documented way: a secret registered in ``_on_answer`` is masked in that answer."""
+
+    class Login(Example):
+        """This class gets its token in a field of its own name."""
+
+        @override
+        def _on_answer(self, resp: requests.Response, attempt: int) -> None:
+            """
+            This method registers the token.
+
+            Args:
+                resp (requests.Response): The answer.
+                attempt (int): Ignored.
+            """
+            self._register_secret(resp.json()["ticket"])
+
+    client = Login(
+        session=_session(_resp(200, '{"ticket": "ticket-0123456789"}')),
+        snapshot=Snapshot(tmp_path, "record"),
+    )
+    assert client._send("GET", "login").json() == {"ticket": "ticket-0123456789"}
+    (item,) = Snapshot(tmp_path, "replay").entries()
+    assert item[2].content == b'{"ticket": "***"}'
 
 
 def test_deeply_nested_json_is_the_clients_error(

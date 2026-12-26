@@ -43,6 +43,13 @@ Namespace and key are chosen by the caller (typically the wrapper's package
 name and the request's cache key). Keys that differ only in letter case
 collide on file systems that ignore case (Windows and macOS by default).
 
+A snapshot keeps one answer per request, the latest. A client that records two
+different answers to one request in one Python process warns on the
+``wrapkit.snapshot`` logger, because a replay gives the kept one both times,
+and it never replaces a good answer by an error answer (status 400 or above)
+that the same process gets later. To record twice in one process, in a notebook
+say, start the second time with an empty folder.
+
 The snapshot stores what it is given: the URL and request description must
 already have any API key or token removed. And some providers' terms of use
 forbid redistributing their data: check them before shipping a snapshot
@@ -91,22 +98,22 @@ recorded again.
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import argparse  # For the list and verify command line
-import contextlib  # For keeping the first error when the cleanup fails too
 import dataclasses  # For the frozen StoredAnswer record
 import hashlib  # For the SHA-256 digest that names an object
 import json  # For the entry files
 import logging  # For the warning when .gitattributes cannot be written
-import os  # For the environment and opening the temp file descriptor
+import os  # For the environment variables
 import re  # For the patterns of digests and retrieval times
 import stat  # For telling a regular file from a link, FIFO or directory
 import sys  # For printing CLI errors to stderr
-import tempfile  # For the exclusive temp file every write goes through
+import threading  # For the lock around the comparison of two answers
 from datetime import datetime  # For checking that a retrieval time is a real date
 from pathlib import Path  # For the snapshot folder and its files
-from typing import TYPE_CHECKING, Any, Literal  # For type hints and the Mode type
+from typing import TYPE_CHECKING, Any, Literal, TextIO  # For type hints and Mode
 
 from wrapkit._files import (
-    retry_while_in_use,  # For files another thread or program is using
+    retry_while_in_use,  # For a file another thread or program is replacing
+    write_atomic,  # For writing a file in full or not at all
 )
 from wrapkit.cache import _checked_key  # For the safe-file-name rule of names
 
@@ -160,6 +167,15 @@ _GIT_ATTRIBUTES = (
     b"/entries/** -text\n"
     b"/objects/** -text\n"
 )
+
+# The answers this process stored, as (status, SHA-256 of the bytes) under
+# (snapshot folder, namespace, key). Shared by every Snapshot, because each
+# client opens its own when the environment variables ask for one.
+_RECORDED: dict[tuple[Path, str, str], tuple[int, str]] = {}
+
+# Held by a client from the look at the answer stored before until its own is
+# stored, so that another thread cannot store one in between.
+_RECORDING = threading.Lock()
 
 # A SHA-256 digest as it names an object file.
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -217,15 +233,12 @@ def _checked_name(value: str, what: str) -> str:
     Raises:
         ValueError: If the value is empty, longer than 200 characters, starts
             with a dot or holds anything but ASCII letters, digits, ``.``,
-            ``_`` and ``-``.
+            ``_`` and ``-``; or if it is a Windows device name such as ``CON``.
     """
     try:
         return _checked_key(value)
-    except ValueError:
-        msg = (
-            f"A snapshot {what} must be 1 to 200 ASCII letters, digits, '.', '_'"
-            f" or '-', not starting with '.'; got {value!r}."
-        )
+    except ValueError as exc:
+        msg = str(exc).replace("A cache key", f"A snapshot {what}", 1)
         raise ValueError(msg) from None
 
 
@@ -276,39 +289,6 @@ def _checked_retrieved_at(value: str) -> str:
         )
         raise ValueError(msg)
     return value
-
-
-def _write_atomic(path: Path, data: bytes) -> None:
-    """
-    This function writes a file through an exclusive temp file, so a reader never sees half of it.
-
-    The temp file is created in the same directory, exclusively and under a
-    random name, so it is never a file or link someone else put there, nor
-    the temp file of another write. It then replaces ``path``; a rename
-    replaces whatever sits there, a symlink included, without following it.
-    An interrupted write leaves neither a temp file nor a partial ``path``.
-    While Windows refuses to replace ``path``, because another thread or
-    program has it open, the rename is tried again for up to a second.
-
-    Args:
-        path (Path): The file to write; its directory must exist.
-        data (bytes): Its content, written as is (no newline translation).
-
-    Raises:
-        OSError: If the file cannot be written, or stays in use on Windows.
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by the file operations
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
-    temp = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        retry_while_in_use(temp.replace, path)
-    except BaseException:
-        # The error that stopped the write is the one to raise, Ctrl+C above
-        # all, even if the temp file cannot be removed.
-        with contextlib.suppress(OSError):
-            retry_while_in_use(temp.unlink, missing_ok=True)
-        raise
 
 
 def _read_regular(path: Path) -> bytes | None:
@@ -451,10 +431,10 @@ class Snapshot:
         if not _DIGEST.fullmatch(wanted):
             msg = f"The snapshot digest must be 64 hex digits; got {expected!r}."
             raise ValueError(msg)
-        actual = self.digest()
-        if actual != wanted:
+        digests = _digests(self)
+        if wanted not in digests:
             msg = (
-                f"The snapshot at {str(self.directory)!r} has digest {actual},"
+                f"The snapshot at {str(self.directory)!r} has digest {digests[0]},"
                 f" not the expected {wanted}: its answers differ from the ones"
                 " the digest was published for. Get the snapshot folder again"
                 " from the replication package."
@@ -637,10 +617,12 @@ class Snapshot:
         Raises:
             RuntimeError: In replay mode, which never writes.
             ValueError: If ``namespace`` or ``key`` is not a safe file name,
-                or ``retrieved_at`` is not an ISO 8601 UTC time; or if a
-                folder inside the snapshot that the answer goes in is a
-                symlink or not a folder (a write there could land outside
-                the snapshot).
+                ``namespace`` ends with a dot (Windows leaves it out of a
+                folder's name, so ``"pkg."`` would share the folder of
+                ``"pkg"``) or ``retrieved_at`` is not an ISO 8601 UTC time;
+                or if a folder inside the snapshot that the answer goes in is
+                a symlink, a Windows junction or not a folder (a write there
+                could land outside the snapshot).
             TypeError: If ``request`` is not JSON-serialisable (nothing is
                 written then).
             OSError: If a file cannot be written, or stays in use for a second
@@ -655,6 +637,9 @@ class Snapshot:
             )
             raise RuntimeError(msg)
         entry_path = self._entry_path(namespace, key)
+        if namespace.endswith("."):
+            msg = f"A snapshot namespace cannot end with a dot; got {namespace!r}."
+            raise ValueError(msg)
         answer = StoredAnswer(
             status=status,
             headers={str(k): str(v) for k, v in sorted(headers.items())},
@@ -683,15 +668,36 @@ class Snapshot:
         if _read_regular(obj) != answer.content:
             _make_folders(self.directory, obj.parent)
             try:
-                _write_atomic(obj, answer.content)
+                write_atomic(obj, answer.content)
             except OSError:
                 # Another thread or program with the same answer (an empty
                 # list, say) may have stored the object in the meantime.
                 if _read_regular(obj) != answer.content:
                     raise
         _make_folders(self.directory, entry_path.parent)
-        _write_atomic(entry_path, data)
+        write_atomic(entry_path, data)
+        name = (self.directory.resolve(), namespace, key)
+        _RECORDED[name] = (answer.status, answer.content_sha256)
         return answer
+
+    def recorded_in_this_run(self, namespace: str, key: str) -> tuple[int, str] | None:
+        """
+        This method tells which answer this process has already stored for a request.
+
+        Args:
+            namespace (str): The namespace.
+            key (str): The key.
+
+        Returns:
+            tuple[int, str] | None: The status and the SHA-256 digest of the
+            bytes that the last :meth:`put` of this process stored under the
+            two names in this folder, through any ``Snapshot``; ``None`` if it
+            stored none or the entry has been deleted since.
+        """
+        stored = _RECORDED.get((self.directory.resolve(), namespace, key))
+        if stored is None or not self._entry_path(namespace, key).is_file():
+            return None
+        return stored
 
     def entries(self) -> Iterator[tuple[str, str, StoredAnswer]]:
         """
@@ -725,6 +731,11 @@ class Snapshot:
         Entry files :meth:`get` would ignore are left out, so they change
         the digest too.
 
+        On Windows, wrapkit up to 0.11.9 sorted the namespaces without regard
+        to letter case. Where that is another order (``Zeta`` after
+        ``alpha``), it gave another digest. Every check against a published
+        digest accepts that one too.
+
         Returns:
             str: 64 lower-case hex digits.
 
@@ -732,20 +743,7 @@ class Snapshot:
             ValueError: If an entry's object is missing or does not match its
                 digest (see :meth:`get`).
         """  # ruff: ignore[extraneous-docstring-exception] - entries raises ValueError
-        digest = hashlib.sha256()
-        for namespace, key, answer in self.entries():
-            fields = [
-                namespace,
-                key,
-                answer.status,
-                answer.url,
-                sorted(answer.headers.items()),
-                answer.retrieved_at,
-                answer.content_sha256,
-            ]
-            line = json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
-            digest.update(line.encode("ascii") + b"\n")
-        return digest.hexdigest()
+        return _digests(self)[0]
 
     def verify(self) -> list[str]:
         """
@@ -787,7 +785,7 @@ class Snapshot:
         problem = "does not switch off git's conversion of line endings"
         try:
             if not path.exists(follow_symlinks=False):
-                _write_atomic(path, _GIT_ATTRIBUTES)
+                write_atomic(path, _GIT_ATTRIBUTES)
         except OSError as exc:
             problem = f"could not be written ({exc})"
         rules = _read_regular(path) or b""
@@ -875,7 +873,7 @@ class Snapshot:
             raise _UnreadableEntryError(msg)
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             msg = f"not UTF-8 JSON ({exc})"
             raise _UnreadableEntryError(msg) from None
         if not isinstance(data, dict):
@@ -952,17 +950,53 @@ class Snapshot:
         return problems
 
 
+def _digests(snapshot: Snapshot) -> tuple[str, str]:
+    """
+    This function returns a snapshot's digest and the one wrapkit up to 0.11.9 gave on Windows.
+
+    Args:
+        snapshot (Snapshot): The snapshot.
+
+    Returns:
+        tuple[str, str]: The two digests (see :meth:`Snapshot.digest`), equal
+        unless letter case changes the order of the namespaces.
+
+    Raises:
+        ValueError: If an entry's object is missing or does not match its
+            digest (see :meth:`Snapshot.get`).
+    """  # ruff: ignore[extraneous-docstring-exception] - entries raises ValueError
+    lines: list[tuple[str, bytes]] = []
+    for namespace, key, answer in snapshot.entries():
+        fields = [
+            namespace,
+            key,
+            answer.status,
+            answer.url,
+            sorted(answer.headers.items()),
+            answer.retrieved_at,
+            answer.content_sha256,
+        ]
+        line = json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
+        lines.append((namespace, line.encode("ascii") + b"\n"))
+    on_windows = sorted(lines, key=lambda item: item[0].lower())
+    current, older = (
+        hashlib.sha256(b"".join(line for _, line in order)).hexdigest()
+        for order in (lines, on_windows)
+    )
+    return current, older
+
+
 def _make_folders(top: Path, folder: Path) -> None:
     """
-    This function creates the folders from ``top`` down to ``folder``, refusing any that is a symlink.
+    This function creates the folders from ``top`` down to ``folder``, refusing any that is a link.
 
     Args:
         top (Path): The snapshot folder, trusted as it is.
         folder (Path): A folder inside it.
 
     Raises:
-        ValueError: If a folder between them exists as a symlink or as
-            something other than a folder.
+        ValueError: If a folder between them exists as a symlink, as a
+            Windows junction or as something other than a folder.
     """
     current = top
     for part in folder.relative_to(top).parts:
@@ -972,10 +1006,11 @@ def _make_folders(top: Path, folder: Path) -> None:
         except FileNotFoundError:
             current.mkdir(exist_ok=True)
             continue
-        if not stat.S_ISDIR(mode):
+        if not stat.S_ISDIR(mode) or current.is_junction():
             msg = (
                 f"The snapshot at {str(top)!r} holds {str(current)!r}, which is a"
-                " symlink or not a folder; nothing is written through it."
+                " junction, a symlink or not a folder; nothing is written through"
+                " it."
             )
             raise ValueError(msg)
 
@@ -1020,6 +1055,9 @@ def _subdirectories(directory: Path) -> list[Path]:
     """
     This function lists the real subdirectories of a directory, sorted by name.
 
+    The order is that of the characters, capitals before small letters. Paths
+    themselves are ordered differently on Windows, which ignores letter case.
+
     Args:
         directory (Path): The directory; it may be missing.
 
@@ -1032,7 +1070,40 @@ def _subdirectories(directory: Path) -> list[Path]:
     except OSError:
         return []
     return sorted(
-        p for p in children if _is_safe(p.name) and stat.S_ISDIR(p.lstat().st_mode)
+        (p for p in children if _is_safe(p.name) and stat.S_ISDIR(p.lstat().st_mode)),
+        key=lambda p: p.name,
+    )
+
+
+def _print(text: str, stream: TextIO | None = None) -> None:
+    """
+    This function prints a line, escaping what the stream cannot show.
+
+    On Windows a redirected output takes the characters of one code page only,
+    and printing any other raises an error.
+
+    Args:
+        text (str): The line.
+        stream (TextIO | None): Where to print it; ``sys.stdout`` when
+            ``None``.
+    """
+    out = sys.stdout if stream is None else stream
+    encoding = getattr(out, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "backslashreplace").decode(encoding), file=out)
+
+
+def _print_no_entries(snapshot: Snapshot) -> None:
+    """
+    This function prints that a folder is not a snapshot, or an empty one.
+
+    Args:
+        snapshot (Snapshot): The folder.
+    """
+    _print(
+        f"error: {str(snapshot.directory)!r} holds no snapshot entry that can be"
+        " read. Give the folder that holds 'entries' and 'objects'; if this is"
+        " it, nothing was recorded in it.",
+        sys.stderr,
     )
 
 
@@ -1044,10 +1115,12 @@ def _list(snapshot: Snapshot) -> int:
         snapshot (Snapshot): The snapshot.
 
     Returns:
-        int: ``0``, or ``1`` if an entry is damaged.
+        int: ``0``, or ``1`` if an entry is damaged or there is none.
     """
+    count = 0
     try:
         for namespace, key, answer in snapshot.entries():
+            count += 1
             fields = (
                 namespace,
                 key,
@@ -1056,9 +1129,12 @@ def _list(snapshot: Snapshot) -> int:
                 _printable(answer.retrieved_at),
                 _printable(answer.url),
             )
-            print("\t".join(fields))  # ruff: ignore[print]
+            _print("\t".join(fields))
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)  # ruff: ignore[print]
+        _print(f"error: {exc}", sys.stderr)
+        return 1
+    if not count:
+        _print_no_entries(snapshot)
         return 1
     return 0
 
@@ -1072,20 +1148,25 @@ def _verify(snapshot: Snapshot, expected: str | None = None) -> int:
         expected (str | None): The digest it must have, if any.
 
     Returns:
-        int: ``1`` if there are problems or the digest differs, else ``0``.
+        int: ``1`` if there are problems, no entry or another digest, else
+        ``0``.
     """
     problems = snapshot.verify()
     for problem in problems:
-        print(problem)  # ruff: ignore[print]
+        _print(problem)
     if problems:
         return 1
     count = sum(1 for _ in snapshot.entries())
-    digest = snapshot.digest()
-    if expected is not None and digest != expected.strip().lower():
-        print(f"Digest {digest} differs from the expected {expected.strip()}.")  # ruff: ignore[print]
+    if not count:
+        _print_no_entries(snapshot)
         return 1
-    print(f"OK: {count} entries")  # ruff: ignore[print]
-    print(f"Digest: {digest}")  # ruff: ignore[print]
+    digests = _digests(snapshot)
+    wanted = digests[0] if expected is None else expected.strip()
+    if wanted.lower() not in digests:
+        _print(f"Digest {digests[0]} differs from the expected {wanted}.")
+        return 1
+    _print(f"OK: {count} entries")
+    _print(f"Digest: {wanted.lower()}")
     return 0
 
 
@@ -1099,15 +1180,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     :meth:`Snapshot.verify` finds, or ``OK: N entries`` and then
     ``Digest: <hex>`` (:meth:`Snapshot.digest`), the value to publish.
     ``verify DIR --digest HEX`` also fails when the digest differs from
-    ``HEX``.
+    ``HEX``. Both fail for a folder without entries, such as the folder above
+    a snapshot.
 
     Args:
         argv (Sequence[str] | None): The arguments after the program name;
             ``sys.argv[1:]`` when ``None``.
 
     Returns:
-        int: The exit code: ``0`` on success, ``1`` if the folder is missing
-        or damaged.
+        int: The exit code: ``0`` on success, ``1`` if the folder is missing,
+        holds no entry or is damaged.
     """
     parser = argparse.ArgumentParser(
         prog="python -m wrapkit.snapshot",
@@ -1129,7 +1211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         snapshot = Snapshot(args.directory, "replay")
     except FileNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)  # ruff: ignore[print]
+        _print(f"error: {exc}", sys.stderr)
         return 1
     if args.command == "list":
         return _list(snapshot)

@@ -44,11 +44,10 @@ from wrapkit.http import (
     Throttle,  # For the throttles the retries wait on
     ThrottledRetry,  # For the urllib3 retry under test
 )
+from wrapkit.testing import ScriptedServer  # For a second local server
 
 if TYPE_CHECKING:
     from collections.abc import Mapping  # For the urllib3 argument and header hints
-
-    from wrapkit.testing import ScriptedServer  # For the local server's type
 
 pytest_plugins = ["wrapkit.testing"]
 
@@ -394,6 +393,41 @@ def test_gate_session_with_a_subclass_and_odd_sessions() -> None:
     assert bare.hooks == {}
 
 
+def test_gate_session_keeps_the_rules_of_a_wrapkit_session(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that gating a session adapter_session built only adds the throttle to its rules."""
+    server = wrapkit_http_server
+    policy = RetryPolicy(max_retries=1, jitter=False)
+    with http.adapter_session(None, policy, refused={502}) as session:
+        throttle = Throttle(None)
+        http.gate_session(session, throttle, refused={429})
+        retry = _retry_of(session)
+        assert (retry.policy, retry.throttle) == (policy, throttle)
+        assert retry.refused == frozenset({429, 502})
+        server.reply(503, headers={"Retry-After": "30 seconds"})
+        server.reply(503)
+        assert session.get(f"{server.url}/data").status_code == 503
+        server.reply(503, headers={"Retry-After": "300"})
+        assert session.get(f"{server.url}/data").status_code == 503
+        assert wrapkit_sleeps == [30.0]
+
+
+def test_gate_session_keeps_or_sets_the_longest_wait() -> None:
+    """This function checks that a wrapkit session's max_retry_after stays unless one is given, and its class too."""
+
+    class _Counting(ThrottledRetry):
+        """This class is a retry class of the session's own."""
+
+    args = {**ARGS, "max_retry_after": 3600.0}
+    with http.adapter_session(None, retry_args=args, retry_class=_Counting) as session:
+        http.gate_session(session, Throttle(None))
+        assert type(_retry_of(session)) is _Counting
+        assert _retry_of(session).max_retry_after == 3600.0
+        http.gate_session(session, Throttle(None), max_retry_after=60)
+        assert _retry_of(session).max_retry_after == 60
+
+
 # --------------------------------------------------------------------------- #
 # wrapkit.client: the "adapter" retry mode
 # --------------------------------------------------------------------------- #
@@ -484,6 +518,77 @@ def test_adapter_mode_throttles_redirects(
             assert client._send("GET", "start").text == "done"
         assert wrapkit_sleeps == expected
         wrapkit_sleeps.clear()
+
+
+def test_default_mode_throttles_redirects(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that throttle_redirects works in the default retry mode, on the request's own throttle."""
+    server = wrapkit_http_server
+    limit = RateLimit(requests_per_second=0.5)
+    seen: list[int] = []
+    for gated, expected in ((True, [2.0]), (False, [])):
+        cls = _client(server, throttle_redirects=gated)
+        theirs = requests.Session()
+        theirs.hooks["response"] = [
+            lambda resp, *_, **__: seen.append(resp.status_code)
+        ]
+        for session in (None, theirs):
+            server.reply(302, headers={"Location": "/next"})
+            server.reply(200, "done")
+            own = Throttle(limit=limit)
+            with cls(session=session) as client:
+                before = list(client.session.hooks["response"])
+                assert client._send("GET", "start", throttle=own).text == "done"
+                # Nothing is left on the session: another client may use it.
+                assert client.session.hooks["response"] == before
+            assert own._state.last is not None
+            assert wrapkit_sleeps == expected
+            wrapkit_sleeps.clear()
+        theirs.close()
+    assert seen == [302, 200] * 2  # the session's own hooks still run
+
+
+def test_key_stays_on_its_host_when_redirects_wait(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that a paced redirect within the host keeps the key header, and one to another host drops it."""
+    other = ScriptedServer()
+    try:
+        port = other.url.rsplit(":", 1)[1]
+        wrapkit_http_server.reply(302, headers={"Location": "/next"})
+        wrapkit_http_server.reply(
+            302, headers={"Location": f"http://localhost:{port}/"}
+        )
+        other.reply(200, "ok")
+        cls = _client(
+            wrapkit_http_server,
+            throttle_redirects=True,
+            key_header="X-Key",
+            key_params=(),
+        )
+        own = Throttle(limit=RateLimit(requests_per_second=0.5))
+        with cls(api_key="made-up-key-123") as client:
+            assert client._send("GET", "start", throttle=own).text == "ok"
+        kept = [r.headers.get("X-Key") for r in wrapkit_http_server.requests]
+        assert kept == ["made-up-key-123"] * 2
+        assert [r.headers.get("X-Key") for r in other.requests] == [None]
+        assert wrapkit_sleeps == [2.0, 2.0]
+    finally:
+        other.close()
+
+
+def test_default_mode_counts_only_followed_redirects(
+    wrapkit_http_server: ScriptedServer, wrapkit_sleeps: list[float]
+) -> None:
+    """This function checks that a redirect the caller does not follow takes no slot."""
+    server = wrapkit_http_server
+    server.reply(302, headers={"Location": "/next"})
+    cls = _client(server, throttle_redirects=True, _check=lambda *_, **__: None)
+    with cls(throttle=Throttle(0.5)) as client:
+        client._send("GET", "start", allow_redirects=False)
+    assert wrapkit_sleeps == []
+    assert len(server.requests) == 1
 
 
 def test_adapter_mode_from_the_policy(

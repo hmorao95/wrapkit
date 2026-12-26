@@ -1,12 +1,22 @@
-"""Tests for wrapkit._files: trying a file operation again while Windows refuses it."""
+"""Tests for wrapkit._files: retries while Windows refuses a file operation, and whole writes."""
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import contextlib  # For carrying on after a simulated Ctrl+C
+import dis  # For the names of the bytecodes a simulated Ctrl+C can follow
 import errno  # For the error numbers of the simulated refusals
+import os  # For the name of the system
+import stat  # For making a file read-only and checking modes
+import sys  # For the tests of what Windows itself refuses
+from typing import TYPE_CHECKING, Any  # For type hints
 
-import pytest  # For fixtures, parametrize and raises
+import pytest  # For fixtures, parametrize, skips and raises
 
 from wrapkit import _files  # ruff: ignore[import-private-name] - tests the private module itself
+
+if TYPE_CHECKING:
+    from pathlib import Path  # For the type of the files under test
+    from types import FrameType  # For the type of a trace function's argument
 
 
 class _Refused:
@@ -98,6 +108,33 @@ def test_a_lasting_refusal_is_raised_within_a_second(waits: list[float]) -> None
     assert 0.4 < sum(waits) <= 1.0
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows refuses these")
+@pytest.mark.parametrize(
+    ("target", "attempts"), [("read-only", 1), ("folder", 1), ("open", 16)]
+)
+def test_only_a_refusal_that_may_pass_is_waited_for(
+    tmp_path: Path, waits: list[float], target: str, attempts: int
+) -> None:
+    """This function checks that replacing a read-only file or a folder fails at once, and an open file does not."""
+    source, file = tmp_path / "new", tmp_path / "old"
+    source.write_text("new", encoding="utf-8")
+    if target == "folder":
+        file.mkdir()
+    else:
+        file.write_text("old", encoding="utf-8")
+    if target == "read-only":
+        file.chmod(stat.S_IREAD)
+    reader = file.open(encoding="utf-8") if target == "open" else None
+    try:
+        with pytest.raises(PermissionError):
+            _files.retry_while_in_use(source.replace, file)
+    finally:
+        if reader:
+            reader.close()
+    assert len(waits) == attempts - 1
+    assert source.read_text(encoding="utf-8") == "new"
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -124,4 +161,96 @@ def test_other_systems_raise_at_once(
     with pytest.raises(PermissionError):
         _files.retry_while_in_use(action)
     assert action.calls == 1
+    assert waits == []
+
+
+def test_write_atomic_replaces_a_file(tmp_path: Path) -> None:
+    """This function checks that the bytes are stored as they are, in a private file, with no temp file left."""
+    file = tmp_path / "k1.json"
+    for data in (b"a\nb\r\n", b"", b"second"):
+        _files.write_atomic(file, data)
+        assert file.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [file]
+    if os.name == "posix":
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+
+
+# A Ctrl+C right after open returns: Python itself closes the file, and says so.
+@pytest.mark.filterwarnings("ignore:unclosed file:ResourceWarning")
+def test_write_atomic_interrupted_anywhere_leaves_no_temp_file(tmp_path: Path) -> None:
+    """This function checks that a Ctrl+C at any moment of the write leaves the old file or the new one, and no other."""
+    file = tmp_path / "k1.json"
+    seen, stop = 0, -1
+    before: dict[FrameType, str] = {}  # the last bytecode of each function
+
+    def _trace(frame: FrameType, event: str, _arg: object) -> Any:
+        """
+        This function interrupts the module's code, or pathlib's, at one of the moments Python can.
+
+        Python looks for a Ctrl+C when a call returns and when a function starts.
+        """
+        nonlocal seen
+        name = frame.f_code.co_filename
+        if not name.endswith("_files.py") and "pathlib" not in name:
+            return None
+        frame.f_trace_opcodes = True
+        if event == "opcode":
+            seen += before.get(frame, "").startswith(("CALL", "RESUME"))
+            before[frame] = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+            if seen == stop:
+                raise KeyboardInterrupt
+        return _trace
+
+    def _write(data: bytes, moment: int = -1) -> None:
+        """This function writes the file under the trace function, then puts back a debugger's or coverage's own."""
+        nonlocal seen, stop
+        seen, stop = 0, moment
+        before.clear()
+        tracer = sys.gettrace()
+        sys.settrace(_trace)
+        try:
+            _files.write_atomic(file, data)
+        finally:
+            sys.settrace(tracer)
+
+    for _ in range(2):  # Python traces bytecodes from the second time on
+        _write(b"old")
+    moments = seen
+    assert moments > 20
+    for moment in range(1, moments + 1):
+        with contextlib.suppress(KeyboardInterrupt):
+            _write(b"new", moment)
+        assert list(tmp_path.iterdir()) == [file]
+        assert file.read_bytes() in {b"old", b"new"}
+    assert file.read_bytes() == b"new"
+
+
+def test_write_atomic_never_takes_a_name_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a file at the temp name is an error, and keeps its content."""
+    monkeypatch.setattr("wrapkit._files.secrets.token_urlsafe", lambda _: "drawn")
+    planted = tmp_path / "k1.json.drawn.tmp"
+    planted.write_text("CANARY", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        _files.write_atomic(tmp_path / "k1.json", b"x")
+    assert planted.read_text(encoding="utf-8") == "CANARY"
+    assert list(tmp_path.iterdir()) == [planted]
+
+
+def test_write_atomic_in_a_folder_that_refuses_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    """This function checks that a refusal to create the temp file is raised, not met with name after name."""
+    tried: list[str] = []
+
+    def _denied_open(path: Path, *_a: object, **_k: object) -> Any:
+        """This function refuses every new file, as Windows does in a folder without the right to write."""
+        tried.append(str(path))
+        raise PermissionError(errno.EACCES, "Access is denied", str(path))
+
+    monkeypatch.setattr(_files, "open", _denied_open, raising=False)
+    with pytest.raises(PermissionError):
+        _files.write_atomic(tmp_path / "k1.json", b"x")
+    assert len(tried) == 1
     assert waits == []

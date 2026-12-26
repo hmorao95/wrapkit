@@ -93,10 +93,16 @@ never sends requests faster than that. You may slow it down
 of one host share one budget. A daily quota (`per_day`) is counted over a
 rolling 24 hours in `~/.cache/wrapkit/rate_limits` and raises
 `QuotaExhausted` once used up; the count is exact within one process but not
-locked between processes running at the same time. Where a provider
-publishes no number, the wrapper picks a conservative rate and says so in
-`source` ("no published limit"). A robots.txt `Crawl-delay` counts as a
-limit.
+locked between processes running at the same time, which can miss each
+other's latest request. Use the same wrapkit version in every environment
+that shares a quota. If the file cannot be written, a warning says so and the
+quota holds only within one program. Where a provider publishes no number,
+the wrapper picks a conservative rate and says so in `source` ("no published
+limit"). A robots.txt `Crawl-delay` counts as a limit.
+
+A redirect is the one exception: the second request it leads to is sent at
+once and not counted, unless the wrapper sets `throttle_redirects` (for its
+`requests` client only).
 
 ### Keys, retries and caching
 
@@ -108,8 +114,10 @@ not sent on. A redirect that would repeat a request body holding the key on
 another host is an error, and a next-page link that an OData or CKAN service
 points at another host is refused. Rate-limit (429), server (5xx)
 and network errors are retried with a growing backoff, honouring
-`Retry-After`. Answers are cached on disk only when you pass a `cache_dir`. An
-answer that cannot be written there is still returned, with a warning.
+`Retry-After`. A request whose body can be read only once, such as a
+generator, is not sent again once it was read. Answers are cached on disk
+only when you pass a `cache_dir`. An answer that cannot be written there is
+still returned, with a warning.
 
 ### Where the data came from
 
@@ -179,6 +187,19 @@ may be an ordinary word or number. Before you publish the folder, search it for
 such a key, or for the key's longest run of letters and digits if it has other
 characters, which an answer may write in another way.
 
+No key is needed when the wrapper sends it in a header, in a parameter or a
+body field (at any depth) named in its `key_params`, or as the user name or
+password of the address. The same holds for a key in the path of the address,
+if the request has it nowhere else. Put anywhere else, in a parameter missing
+from `key_params` or in a body given as text, a replay needs the key the
+snapshot was recorded with. So does a snapshot recorded with wrapkit 0.11.9 or
+earlier whose requests had the key in the address or in a nested field: to
+replay it without, record it again in an empty folder.
+
+The tokens of an OAuth answer (`access_token`, `refresh_token` and `id_token`
+in JSON) are stored as `***` too. For a token of another name, the wrapper
+calls `_register_secret` in its `_on_answer` hook.
+
 Two requests to one address that ask for different formats or languages (their
 own `Accept` or `Accept-Language` headers) are stored apart. A snapshot
 recorded with wrapkit 0.11.8 or earlier still replays, but it holds only the
@@ -187,11 +208,24 @@ it again. Record into an empty folder, because recording into the old one
 leaves its answers there and an earlier wrapkit would replay them. Replay a
 snapshot with the wrapkit version that recorded it or a later one.
 
+The same holds, up to wrapkit 0.11.9, for requests that differ only in
+`allow_redirects=False`, in the body of a GET, or in the values of a numpy
+array or pandas Series that its printed text leaves out or rounds. Where the
+snapshot shows that an answer belongs to another of these requests, the replay
+stops with `SnapshotMiss`.
+
+A snapshot keeps one answer per request, the latest. When the build sends a
+request twice and the answers differ, a warning says so, because a replay
+gives the latest one both times; an error does not replace a good answer. Both
+hold within one Python process. To record a second time in the same process, in
+a notebook say, start with an empty folder: a good answer from the first time
+would otherwise stay where the second one got an error.
+
 A client also takes a `snapshot=Snapshot(directory, mode)` option, and
 `python -m wrapkit.snapshot verify snapshot` checks every stored answer
 against its hash and prints the snapshot's digest, one SHA-256 over every
-entry. Publish that digest with the paper: an entry edited together with its
-hash still passes `verify`, but not
+entry; it fails for a folder that holds no entry. Publish that digest with the
+paper: an entry edited together with its hash still passes `verify`, but not
 `verify snapshot --digest <published digest>`, and a replay run with
 `WRAPKIT_SNAPSHOT_DIGEST=<published digest>` stops before it uses any answer
 if the folder no longer matches. Check the provider's terms before publishing a snapshot:
