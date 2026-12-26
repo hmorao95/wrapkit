@@ -13,13 +13,15 @@ All notable changes to this project are documented here. The format follows
   the last row of every key and dropped the older vintages. They now raise
   `ValueError` and write nothing, on a dry run too, unless the vintage is a key
   column. That holds for a file kept under another `vintage_col` than the one
-  given, and for files of wrapkit 0.10.1 and earlier. The message says how to
-  start a file of the latest values only. **Files already updated this way have
-  lost vintages.** Such an update left `vintage` empty in every row it fetched.
-  So if a file was updated with `revisions="keep"` from its first run and has
-  rows without a vintage, restore it from a copy made before, as the source may
-  no longer publish the old values. (In a file that was started without
-  `"keep"`, the first rows never had a vintage.)
+  given, and for a file of wrapkit 0.10.1 or earlier (which has no
+  `<vintage_col>_kind` column) if `vintage_col` is right and the new rows have
+  no column of that name. The message says how to start a file of the latest
+  values only. **Files already updated this way have lost vintages.** Such an
+  update left `vintage` empty in every row it fetched. So if a file was updated
+  with `revisions="keep"` from its first run and has rows without a vintage,
+  restore it from a copy made before, as the source may no longer publish the
+  old values. (In a file that was started without `"keep"`, the first rows never
+  had a vintage.)
 - Rows with repeated labels, such as those of `pd.concat([a, b])` without
   `ignore_index=True`, no longer store false revisions. With
   `revisions="keep"`, one changed row brought along every row with the same

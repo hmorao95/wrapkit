@@ -983,9 +983,19 @@ def test_kept_vintages_under_a_forgotten_name_are_refused(
     stored = pd.read_csv(path)
     with pytest.raises(ValueError, match="vintage_col='known_at'"):
         incremental.upsert(stored, _gdp([1.7, 2.0]), KEYS)
-    # Columns the fresh rows bring along are the source's own.
-    own = _gdp([1.7, 2.0]).assign(known_at="2024-06-30", known_at_kind="published")
+    # The source may have started to send a column of that name.
+    named = _gdp([1.7, 2.0]).assign(known_at="2024-06-30")
+    with pytest.raises(ValueError, match="vintage_col='known_at'"):
+        incremental.upsert(stored, named, KEYS)
+    # With the kind column among them they are the source's own.
+    own = named.assign(known_at_kind="published")
     assert len(incremental.upsert(stored, own, KEYS)) == 2
+
+
+def test_a_kind_column_with_other_words_is_the_source_s_own() -> None:
+    """This test checks a source that stops sending its ``status`` and ``status_kind`` columns."""
+    stored = _gdp([1.0, 2.0]).assign(status="x", status_kind=["published", "draft"])
+    assert len(incremental.upsert(stored, _gdp([1.5, 2.0]), KEYS)) == 2
 
 
 def test_kept_vintages_without_a_kind_column_are_refused(tmp_path: Path) -> None:
@@ -999,6 +1009,12 @@ def test_kept_vintages_without_a_kind_column_are_refused(tmp_path: Path) -> None
     # One row for each key has no older vintage to lose.
     single = old.drop_duplicates(KEYS, keep="last")
     assert len(incremental.upsert(single, _gdp([1.7, 2.0]), KEYS)) == 2
+    # A key column the stored rows lack does not tell their vintages apart.
+    fresh = _gdp([1.7, 2.0]).assign(unit="EUR")
+    with pytest.raises(ValueError, match="would delete"):
+        incremental.upsert(old, fresh, [*KEYS, "unit"])
+    assert len(incremental.upsert(single, fresh, [*KEYS, "unit"])) == 4
+    assert len(incremental.upsert(old[["value", "vintage"]], fresh, KEYS)) == 3
 
 
 def test_the_advice_names_the_date_columns_of_the_update() -> None:
@@ -1022,7 +1038,8 @@ def test_import_vintages_keeps_two_updates_of_one_day(tmp_path: Path) -> None:
     stored = incremental.read_existing(path, _gdp([1.0, 2.0]), ["value"])
     repaired = incremental.import_vintages(stored, stored.iloc[:0], KEYS)
     assert repaired["value"].tolist() == [2.0, 1.0, 1.5, 1.7]
-    published = _gdp([1.8], ("PT",)).assign(vintage="2024-05-31")
+    # Of imported rows with one key and vintage the last counts.
+    published = _gdp([1.9, 1.8], ("PT", "PT")).assign(vintage="2024-05-31")
     merged = incremental.import_vintages(stored, published, KEYS)
     assert merged["value"].tolist() == [2.0, 1.8]
 
@@ -1077,6 +1094,7 @@ _ROW_LABELS = {
     "shuffled": pd.Index([2, 0, 3, 1]),
     "named": pd.RangeIndex(4, name="row"),
     "named as a column": pd.RangeIndex(4, name="date"),
+    "named with a number": pd.RangeIndex(4, name=0),
     "repeated dates": pd.DatetimeIndex(["2024-01-01", "2024-02-01"] * 2, name="date"),
     "two levels": pd.MultiIndex.from_tuples(
         [("PT", 1), ("PT", 1), ("ES", 1), ("ES", 2)], names=["code", "value"]
@@ -1240,10 +1258,11 @@ def test_a_new_key_with_the_values_of_the_last_stored_row_is_new(
     tmp_path: Path,
 ) -> None:
     """This test checks that a row is new by its key, whatever its values are."""
-    stored, fresh = _gdp([1.0, 2.0]), _gdp([1.0, 2.0, 2.0], ("PT", "ES", "FR"))
-    assert incremental.select_new(fresh, stored, KEYS, ["value"])["code"].tolist() == [
-        "FR"
-    ]
+    # The stored rows are sorted by code, so the last one is Portugal's.
+    stored = _gdp([2.0, 1.0], ("ES", "PT"))
+    fresh = _gdp([2.0, 1.0, 1.0], ("ES", "PT", "FR"))
+    selected = incremental.select_new(fresh, stored, KEYS, ["value"])
+    assert selected["code"].tolist() == ["FR"]
     path = tmp_path / "gdp.csv"
     _update(path, stored)
     assert _update(path, fresh).new == 1

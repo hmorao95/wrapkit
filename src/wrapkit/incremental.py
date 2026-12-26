@@ -360,8 +360,12 @@ def _matching_rows(keys: pd.DataFrame, stored_keys: pd.DataFrame) -> pd.Series:
         when there is none.
     """
     names = list(range(keys.shape[1]))
-    stored = stored_keys.set_axis(names, axis=1).assign(row=range(len(stored_keys)))
-    found = keys.set_axis(names, axis=1).merge(stored, on=names, how="left")["row"]
+    fresh, stored = (
+        frame.reset_index(drop=True).set_axis(names, axis=1)
+        for frame in (keys, stored_keys)
+    )
+    stored["row"] = range(len(stored))
+    found = fresh.merge(stored, on=names, how="left")["row"]
     return found.fillna(-1).astype("int64")
 
 
@@ -713,8 +717,10 @@ def _kept_vintage_col(
         if name == vintage_col and kinds.ne("").any():
             return name
         # Another column than the one named: the caller may have forgotten to
-        # name it again.
-        if name not in fresh.columns and kinds.isin(_KINDS).any():
+        # name it again. A source's own column would still arrive, or hold
+        # other words.
+        own = f"{name}{_KIND_SUFFIX}" in fresh.columns or not kinds.isin(_KINDS).all()
+        if len(kinds) and not own:
             return name
     if (
         vintage_col in stored.columns
@@ -723,9 +729,10 @@ def _kept_vintage_col(
     ):
         # wrapkit 0.10.1 and earlier wrote no kind column. Several rows of one
         # key tell its vintages from a column that no longer arrives.
-        text = _text_keys(key_cols, stored, fresh)
-        keys = key_strings(stored, key_cols, date_cols=date_cols, text_cols=text)
-        if keys.duplicated().any():
+        known = [c for c in key_cols if c in stored.columns]
+        text = _text_keys(known, stored, fresh)
+        keys = key_strings(stored, known, date_cols=date_cols, text_cols=text)
+        if known and keys.duplicated().any():
             return vintage_col
     return None
 
