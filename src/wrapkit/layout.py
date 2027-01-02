@@ -152,7 +152,7 @@ class Badge:
             full (case-insensitive), where ``{repository}`` stands for the
             ``[project.urls] Repository`` URL and ``{dist}`` for the
             distribution name.
-        pypi (bool): Whether the badge shows the PyPI release, so that a
+        pypi (bool): Whether the badge needs a PyPI project, so that a
             repository with ``pypi = false`` leaves it out.
     """
 
@@ -164,7 +164,6 @@ class Badge:
 #: The README badges every wrapper shows, in order, taken from wrapkit's own
 #: README (a test keeps them in step).
 STANDARD_BADGES: tuple[Badge, ...] = (
-    Badge("PyPI", r"https://pypi\.org/project/{dist}/?", pypi=True),
     Badge("Downloads", r"https://pepy\.tech/projects?/{dist}/?", pypi=True),
     Badge("GitHub release", r"{repository}/releases(?:/latest)?/?"),
     Badge("CI", r"{repository}/actions/workflows/ci\.yml"),
@@ -173,9 +172,8 @@ STANDARD_BADGES: tuple[Badge, ...] = (
     Badge("uv", r"https://github\.com/astral-sh/uv"),
     Badge("Ruff", r"https://github\.com/astral-sh/ruff"),
     Badge("Checked with mypy", r"https://mypy-lang\.org/?"),
+    Badge("ty", r"https://github\.com/astral-sh/ty"),
     Badge("pre-commit", r"https://github\.com/pre-commit/pre-commit"),
-    Badge("zizmor", r"https://zizmor\.sh/?"),
-    Badge("Keep a Changelog", r"https://keepachangelog\.com/?"),
     Badge("License: MIT", r"https://opensource\.org/licenses?/mit/?"),
 )
 
@@ -398,7 +396,7 @@ RULES: Mapping[str, Rule] = _rules(
             "extra, out of order or mislabelled."
         ),
     ),
-    ("G3", "W", "The README has the PyPI badge (unless `pypi = false`)."),
+    ("G3", "W", "The README has the Downloads badge (unless `pypi = false`)."),
     (
         "H1",
         "E",
@@ -576,7 +574,7 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
             " skips the D rules, B7 and B8."
         ),
     ),
-    ConfigKey("pypi", "true", "Whether the README needs the PyPI badge (G3)."),
+    ConfigKey("pypi", "true", "Whether the README needs the Downloads badge (G3)."),
     ConfigKey(
         "coverage-floor",
         "(none)",
@@ -790,7 +788,7 @@ class _Config:
         ignore (tuple[str, ...]): Rules ignored repository-wide.
         tool (bool): ``kind = "tool"``.
         wrapkit (bool): The repository depends on wrapkit.
-        pypi (bool): The PyPI badge is required.
+        pypi (bool): The Downloads badge is required.
         coverage_floor (int | None): The repository's own coverage floor.
         waivers (tuple[_Waiver, ...]): The exceptions.
     """
@@ -2642,7 +2640,7 @@ def _match_badges(
             )
         else:
             ctx.add(
-                "G3" if badge.label == "PyPI" else "G2",
+                "G3" if badge.label == "Downloads" else "G2",
                 "README.md",
                 f"The {badge.label!r} badge is missing.",
             )
