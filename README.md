@@ -40,6 +40,7 @@ Contents:
 - [Wrapper layout](#wrapper-layout)
 - [Shared workflows](#shared-workflows)
 - [Development](#development)
+- [Citation](#citation)
 - [Versioning](#versioning)
 
 ## Install
@@ -586,7 +587,7 @@ public.
 
 Pin the call to a commit, with the release tag in a comment, as with any
 action. `<sha>` is the commit the tag points to, which
-`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.11.10^{}'`
+`git ls-remote https://github.com/hmorao95/wrapkit 'refs/tags/v0.11.11^{}'`
 prints; Dependabot's `github-actions` updates move the pin and the comment to
 later releases.
 
@@ -605,7 +606,7 @@ permissions:
 
 jobs:
   ci:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.11.10
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-ci.yml@<sha> # v0.11.11
     with:
       python-versions: '["3.12", "3.13"]'
 ```
@@ -641,7 +642,7 @@ permissions:
 
 jobs:
   docs:
-    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.11.10
+    uses: hmorao95/wrapkit/.github/workflows/wrapper-docs.yml@<sha> # v0.11.11
     with:
       deploy: true
     permissions:
@@ -679,6 +680,13 @@ uv run pytest
 deptry, interrogate, mypy, ty and pytest with at least 95% coverage), the
 docs build, the conventions and the release steps. Tests never hit the
 network. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+## Citation
+
+If you use wrapkit, please cite it (see `CITATION.cff`):
+
+> Morão, H. (2027). *wrapkit* (v0.11.11) [Software].
+> https://pypi.org/project/wrapkit/
 
 ## Versioning
 

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.11] - 2027-01-02
+
+### Added
+
+- A citation file, `CITATION.cff`, and a citation section in the README.
+- Keywords for economics, statistics and the supported data platforms.
+
 ### Changed
 
 - The standard README badges of `wrapkit.layout` no longer include PyPI, zizmor
@@ -1841,7 +1848,8 @@ behaviour. These hooks and settings let such a client declare it instead.
 - `wrapkit.cli`: `resolve_out`, `as_text`, `bind_bool_flags`,
   `literal_keeping_codes`, `set_parse_fns`, `run`.
 
-[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.10...HEAD
+[Unreleased]: https://github.com/hmorao95/wrapkit/compare/v0.11.11...HEAD
+[0.11.11]: https://github.com/hmorao95/wrapkit/compare/v0.11.10...v0.11.11
 [0.11.10]: https://github.com/hmorao95/wrapkit/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/hmorao95/wrapkit/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/hmorao95/wrapkit/compare/v0.11.7...v0.11.8

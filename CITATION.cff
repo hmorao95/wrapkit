@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using these metadata."
+title: "wrapkit"
+abstract: >-
+  The shared core of a family of Python clients for economic and statistical data APIs: a client base class with request limits, retries, caching and key masking, provenance records and offline snapshots of every answer, tidy frames, incremental updates with vintages, reproducible file output, and parsers for SDMX, the .Stat Suite, OData, CKAN and Opendatasoft.
+type: software
+authors:
+  - family-names: "Morão"
+    given-names: "Hugo"
+    email: "132693995+hmorao95@users.noreply.github.com"
+    orcid: "https://orcid.org/0000-0002-6601-3061"
+version: "0.11.11"
+date-released: "2027-01-02"
+license: MIT
+repository-code: "https://github.com/hmorao95/wrapkit"
+url: "https://github.com/hmorao95/wrapkit"
+keywords:
+  - api
+  - api-client
+  - wrapper
+  - economics
+  - statistics
+  - open data
+  - sdmx
+  - odata
+  - ckan
+  - pandas
+  - provenance
+  - reproducible research
+  - cache
+  - retry
+  - logging
