@@ -1814,7 +1814,7 @@ def test_kind_tool(tmp_path: Path) -> None:
 
 def test_without_wrapkit(tmp_path: Path) -> None:
     """This function checks that with wrapkit = false the D rules, B7 and B8 are skipped."""
-    edits = config(
+    edits: Edits = config(
         """
         [tool.wrapkit.layout]
         wrapkit = false

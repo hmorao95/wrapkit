@@ -1791,7 +1791,7 @@ def _vintage_times(values: pd.Series, tz: str = "UTC") -> pd.Series:
     dated = text.str.fullmatch(r"\d{4}-\d{2}-\d{2}").fillna(value=False).astype(bool)
     # A copy: pandas 2 warns about assigning to what ``.dt`` returns.
     times: pd.Series = _read_dates(text.where(~dated), utc=True)
-    times = times.dt.as_unit("us").copy()
+    times = cast("pd.Series", times.dt.as_unit("us").copy())
     if dated.any():
         zone = _zone(tz)
         days = {
