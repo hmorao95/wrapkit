@@ -87,7 +87,6 @@ No network.
     "README.md": f"""\
 # example-client
 
-[![PyPI](https://img.shields.io/pypi/v/example-client.svg)](https://pypi.org/project/example-client/)
 [![Downloads](https://static.pepy.tech/badge/example-client/month)](https://pepy.tech/projects/example-client)
 [![GitHub release](https://img.shields.io/github/v/release/example/example-client)]({REPO}/releases)
 [![CI]({REPO}/actions/workflows/ci.yml/badge.svg)]({REPO}/actions/workflows/ci.yml)
@@ -96,9 +95,8 @@ No network.
 [![uv](https://img.shields.io/badge/uv-blue.svg)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/badge/ruff-blue.svg)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://img.shields.io/badge/mypy-checked-blue.svg)](https://mypy-lang.org/)
+[![ty](https://img.shields.io/badge/ty-blue.svg)](https://github.com/astral-sh/ty)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-green.svg)](https://github.com/pre-commit/pre-commit)
-[![zizmor](https://img.shields.io/badge/zizmor-white.svg)](https://zizmor.sh/)
-[![Keep a Changelog](https://img.shields.io/badge/changelog-orange.svg)](https://keepachangelog.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/license/mit)
 
 A wrapper for a made-up API, built on wrapkit (`wrapkit{RANGE}`).
@@ -990,7 +988,15 @@ FAILING: list[tuple[str, Edits]] = [
             )
         },
     ),
-    ("G1", {"README.md": ("pypi/v/example-client.svg", "pypi/v/other-client.svg")}),
+    (
+        "G1",
+        {
+            "README.md": (
+                "A wrapper for",
+                "[![PyPI](https://img.shields.io/pypi/v/other-client.svg)](https://pypi.org/project/other-client/)\n\nA wrapper for",
+            )
+        },
+    ),
     (
         "G1",
         {
@@ -1041,8 +1047,8 @@ FAILING: list[tuple[str, Edits]] = [
         "G2",
         {
             "README.md": (
-                "[![zizmor]",
-                "[![Extra](https://example.org/x.svg)](https://example.org)\n[![zizmor]",
+                "[![pre-commit]",
+                "[![Extra](https://example.org/x.svg)](https://example.org)\n[![pre-commit]",
             )
         },
     ),
@@ -1060,12 +1066,12 @@ FAILING: list[tuple[str, Edits]] = [
         {
             "README.md": [
                 (
-                    "[![PyPI](https://img.shields.io/pypi/v/example-client.svg)](https://pypi.org/project/example-client/)\n",
+                    "[![Downloads](https://static.pepy.tech/badge/example-client/month)](https://pepy.tech/projects/example-client)\n",
                     "",
                 ),
                 (
                     "[![Python]",
-                    "[![PyPI](https://img.shields.io/pypi/v/example-client.svg)](https://pypi.org/project/example-client/)\n[![Python]",
+                    "[![Downloads](https://static.pepy.tech/badge/example-client/month)](https://pepy.tech/projects/example-client)\n[![Python]",
                 ),
             ]
         },
@@ -1074,7 +1080,7 @@ FAILING: list[tuple[str, Edits]] = [
         "G3",
         {
             "README.md": (
-                "[![PyPI](https://img.shields.io/pypi/v/example-client.svg)](https://pypi.org/project/example-client/)\n",
+                "[![Downloads](https://static.pepy.tech/badge/example-client/month)](https://pepy.tech/projects/example-client)\n",
                 "",
             )
         },
@@ -1824,7 +1830,6 @@ def test_without_wrapkit(tmp_path: Path) -> None:
     )
     findings = run(tmp_path, edits)
     assert [(finding.rule, finding.message) for finding in findings] == [
-        ("G2", "The 'PyPI' badge is not in the standard set."),
         ("G2", "The 'Downloads' badge is not in the standard set."),
     ]
 

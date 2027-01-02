@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The standard README badges of `wrapkit.layout` no longer include PyPI, zizmor
+  and Keep a Changelog, and now include ty, after mypy. Rules G2 and G3 report a
+  README that still shows the old set; G3 now asks for the Downloads badge.
+
 ## [0.11.10] - 2026-12-26
 
 ### Added
